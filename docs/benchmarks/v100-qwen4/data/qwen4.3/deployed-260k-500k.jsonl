@@ -1,0 +1,2 @@
+{"phase": "cold", "length": "261k", "wall_s": 46.824, "prompt_n": 260108, "cache_n": 0, "ttft_s": 44.354, "prefill_tps": 5864.4, "decode_tps": 108.1, "completion": 256, "tag": true, "vram_mib": 31592, "power_w": 46.71, "temp_c": 51}
+{"phase": "cold", "length": "512k", "wall_s": 96.864, "prompt_n": 499837, "cache_n": 0, "ttft_s": 94.672, "prefill_tps": 5279.7, "decode_tps": 126.8, "completion": 256, "tag": true, "vram_mib": 31518, "power_w": 49.74, "temp_c": 56}

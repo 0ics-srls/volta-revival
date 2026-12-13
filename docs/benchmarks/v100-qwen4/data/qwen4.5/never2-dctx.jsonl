@@ -1,0 +1,65 @@
+{"phase": "ctx-read", "length": "2k", "prompt_n": 2090, "ttft_s": 0.848, "prefill_tps": 2464.9, "vram_mib": 31236, "power_w": 51.1, "temp_c": 58}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 0, "prompt_n": 35, "cache_n": 2091, "completion": 256, "decode_tps": 187.0}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 1, "prompt_n": 48, "cache_n": 2083, "completion": 256, "decode_tps": 228.2}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 2, "prompt_n": 39, "cache_n": 2083, "completion": 256, "decode_tps": 264.6}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 3, "prompt_n": 40, "cache_n": 2083, "completion": 256, "decode_tps": 153.5}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 4, "prompt_n": 43, "cache_n": 2083, "completion": 256, "decode_tps": 199.9}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 5, "prompt_n": 35, "cache_n": 2083, "completion": 256, "decode_tps": 188.2}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 6, "prompt_n": 45, "cache_n": 2083, "completion": 61, "decode_tps": 161.5}
+{"phase": "ctx-decode", "length": "2k", "case": "varied", "index": 7, "prompt_n": 39, "cache_n": 2083, "completion": 256, "decode_tps": 168.0}
+{"phase": "ctx-decode", "length": "2k", "case": "edit", "index": 0, "prompt_n": 1107, "cache_n": 2083, "completion": 1058, "decode_tps": 556.4, "edit_exact": true}
+{"phase": "ctx-decode", "length": "2k", "case": "code", "index": 0, "prompt_n": 54, "cache_n": 2083, "completion": 512, "decode_tps": 220.1}
+{"phase": "ctx-decode", "length": "2k", "case": "math", "index": 0, "prompt_n": 2147, "cache_n": 0, "completion": 512, "decode_tps": 201.2}
+{"phase": "ctx-decode", "length": "2k", "case": "story", "index": 0, "prompt_n": 55, "cache_n": 2083, "completion": 512, "decode_tps": 129.7}
+{"phase": "ctx-read", "length": "30k", "prompt_n": 30614, "ttft_s": 4.627, "prefill_tps": 6616.2, "vram_mib": 31236, "power_w": 51.1, "temp_c": 58}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 0, "prompt_n": 35, "cache_n": 30615, "completion": 256, "decode_tps": 158.9}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 1, "prompt_n": 48, "cache_n": 30607, "completion": 256, "decode_tps": 216.1}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 2, "prompt_n": 39, "cache_n": 30607, "completion": 256, "decode_tps": 230.2}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 3, "prompt_n": 40, "cache_n": 30607, "completion": 189, "decode_tps": 181.1}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 4, "prompt_n": 43, "cache_n": 30607, "completion": 256, "decode_tps": 224.9}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 5, "prompt_n": 35, "cache_n": 30607, "completion": 256, "decode_tps": 171.5}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 6, "prompt_n": 45, "cache_n": 30607, "completion": 165, "decode_tps": 150.9}
+{"phase": "ctx-decode", "length": "30k", "case": "varied", "index": 7, "prompt_n": 39, "cache_n": 30607, "completion": 256, "decode_tps": 165.2}
+{"phase": "ctx-decode", "length": "30k", "case": "edit", "index": 0, "prompt_n": 1107, "cache_n": 30607, "completion": 1058, "decode_tps": 549.6, "edit_exact": true}
+{"phase": "ctx-decode", "length": "30k", "case": "code", "index": 0, "prompt_n": 54, "cache_n": 30607, "completion": 512, "decode_tps": 188.7}
+{"phase": "ctx-decode", "length": "30k", "case": "math", "index": 0, "prompt_n": 30671, "cache_n": 0, "completion": 512, "decode_tps": 208.3}
+{"phase": "ctx-decode", "length": "30k", "case": "story", "index": 0, "prompt_n": 55, "cache_n": 30607, "completion": 512, "decode_tps": 134.2}
+{"phase": "ctx-read", "length": "121k", "prompt_n": 121660, "ttft_s": 18.159, "prefill_tps": 6699.7, "vram_mib": 31502, "power_w": 49.82, "temp_c": 59}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 0, "prompt_n": 35, "cache_n": 121661, "completion": 256, "decode_tps": 159.1}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 1, "prompt_n": 48, "cache_n": 121653, "completion": 256, "decode_tps": 155.6}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 2, "prompt_n": 39, "cache_n": 121653, "completion": 256, "decode_tps": 229.6}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 3, "prompt_n": 40, "cache_n": 121653, "completion": 256, "decode_tps": 139.6}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 4, "prompt_n": 43, "cache_n": 121653, "completion": 256, "decode_tps": 156.5}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 5, "prompt_n": 35, "cache_n": 121653, "completion": 256, "decode_tps": 169.7}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 6, "prompt_n": 45, "cache_n": 121653, "completion": 134, "decode_tps": 150.3}
+{"phase": "ctx-decode", "length": "121k", "case": "varied", "index": 7, "prompt_n": 39, "cache_n": 121653, "completion": 256, "decode_tps": 170.2}
+{"phase": "ctx-decode", "length": "121k", "case": "edit", "index": 0, "prompt_n": 1107, "cache_n": 121653, "completion": 1058, "decode_tps": 505.0, "edit_exact": true}
+{"phase": "ctx-decode", "length": "121k", "case": "code", "index": 0, "prompt_n": 54, "cache_n": 121653, "completion": 512, "decode_tps": 191.2}
+{"phase": "ctx-decode", "length": "121k", "case": "math", "index": 0, "prompt_n": 121717, "cache_n": 0, "completion": 512, "decode_tps": 185.2}
+{"phase": "ctx-decode", "length": "121k", "case": "story", "index": 0, "prompt_n": 55, "cache_n": 121653, "completion": 512, "decode_tps": 128.8}
+{"phase": "ctx-read", "length": "261k", "prompt_n": 260079, "ttft_s": 41.981, "prefill_tps": 6195.2, "vram_mib": 31530, "power_w": 49.93, "temp_c": 60}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 0, "prompt_n": 35, "cache_n": 260080, "completion": 256, "decode_tps": 128.2}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 1, "prompt_n": 48, "cache_n": 260072, "completion": 256, "decode_tps": 155.9}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 2, "prompt_n": 39, "cache_n": 260072, "completion": 256, "decode_tps": 189.9}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 3, "prompt_n": 40, "cache_n": 260072, "completion": 256, "decode_tps": 133.5}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 4, "prompt_n": 43, "cache_n": 260072, "completion": 256, "decode_tps": 151.6}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 5, "prompt_n": 35, "cache_n": 260072, "completion": 256, "decode_tps": 133.4}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 6, "prompt_n": 45, "cache_n": 260072, "completion": 97, "decode_tps": 136.5}
+{"phase": "ctx-decode", "length": "261k", "case": "varied", "index": 7, "prompt_n": 39, "cache_n": 260072, "completion": 256, "decode_tps": 136.4}
+{"phase": "ctx-decode", "length": "261k", "case": "edit", "index": 0, "prompt_n": 1107, "cache_n": 260072, "completion": 1058, "decode_tps": 393.0, "edit_exact": true}
+{"phase": "ctx-decode", "length": "261k", "case": "code", "index": 0, "prompt_n": 54, "cache_n": 260072, "completion": 512, "decode_tps": 153.3}
+{"phase": "ctx-decode", "length": "261k", "case": "math", "index": 0, "prompt_n": 260136, "cache_n": 0, "completion": 512, "decode_tps": 153.6}
+{"phase": "ctx-decode", "length": "261k", "case": "story", "index": 0, "prompt_n": 55, "cache_n": 260072, "completion": 512, "decode_tps": 115.7}
+{"phase": "ctx-read", "length": "512k", "prompt_n": 499805, "ttft_s": 92.549, "prefill_tps": 5400.4, "vram_mib": 31574, "power_w": 49.25, "temp_c": 59}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 0, "prompt_n": 35, "cache_n": 499806, "completion": 256, "decode_tps": 64.0}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 1, "prompt_n": 48, "cache_n": 499798, "completion": 256, "decode_tps": 101.4}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 2, "prompt_n": 39, "cache_n": 499798, "completion": 256, "decode_tps": 142.3}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 3, "prompt_n": 40, "cache_n": 499798, "completion": 256, "decode_tps": 85.9}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 4, "prompt_n": 43, "cache_n": 499798, "completion": 256, "decode_tps": 89.3}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 5, "prompt_n": 35, "cache_n": 499798, "completion": 256, "decode_tps": 109.7}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 6, "prompt_n": 45, "cache_n": 499798, "completion": 66, "decode_tps": 67.7}
+{"phase": "ctx-decode", "length": "512k", "case": "varied", "index": 7, "prompt_n": 39, "cache_n": 499798, "completion": 256, "decode_tps": 101.5}
+{"phase": "ctx-decode", "length": "512k", "case": "edit", "index": 0, "prompt_n": 1107, "cache_n": 499798, "completion": 1058, "decode_tps": 228.6, "edit_exact": true}
+{"phase": "ctx-decode", "length": "512k", "case": "code", "index": 0, "prompt_n": 54, "cache_n": 499798, "completion": 512, "decode_tps": 105.9}
+{"phase": "ctx-decode", "length": "512k", "case": "math", "index": 0, "prompt_n": 499862, "cache_n": 0, "completion": 512, "decode_tps": 85.7}
+{"phase": "ctx-decode", "length": "512k", "case": "story", "index": 0, "prompt_n": 55, "cache_n": 499798, "completion": 512, "decode_tps": 68.6}

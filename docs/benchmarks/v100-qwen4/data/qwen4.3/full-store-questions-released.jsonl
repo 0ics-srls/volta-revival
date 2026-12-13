@@ -1,0 +1,17 @@
+{"step": "oneoff", "i": 0, "processed": 59953, "cached": 0, "ttft_s": 12.083}
+{"step": "oneoff", "i": 1, "processed": 59957, "cached": 0, "ttft_s": 11.016}
+{"step": "oneoff", "i": 2, "processed": 59952, "cached": 0, "ttft_s": 10.293}
+{"step": "oneoff", "i": 3, "processed": 59957, "cached": 0, "ttft_s": 10.348}
+{"step": "oneoff", "i": 4, "processed": 59952, "cached": 0, "ttft_s": 10.283}
+{"step": "oneoff", "i": 5, "processed": 59955, "cached": 0, "ttft_s": 10.385}
+{"step": "read", "processed": 30610, "cached": 0, "ttft_s": 4.089}
+{"step": "question", "i": 0, "processed": 30646, "cached": 0, "ttft_s": 4.134}
+{"step": "question", "i": 1, "processed": 30651, "cached": 0, "ttft_s": 4.138}
+{"step": "question", "i": 2, "processed": 30642, "cached": 0, "ttft_s": 4.131}
+{"step": "question", "i": 3, "processed": 30643, "cached": 0, "ttft_s": 4.135}
+{"step": "question", "i": 4, "processed": 30646, "cached": 0, "ttft_s": 4.137}
+{"step": "question", "i": 5, "processed": 30638, "cached": 0, "ttft_s": 4.14}
+{"step": "question", "i": 6, "processed": 30648, "cached": 0, "ttft_s": 4.156}
+{"step": "question", "i": 7, "processed": 30642, "cached": 0, "ttft_s": 4.141}
+{"step": "question", "i": 8, "processed": 30639, "cached": 0, "ttft_s": 4.168}
+{"step": "question", "i": 9, "processed": 30642, "cached": 0, "ttft_s": 4.145}

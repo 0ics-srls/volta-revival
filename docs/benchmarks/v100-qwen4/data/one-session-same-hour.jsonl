@@ -1,0 +1,7 @@
+{"phase": "decode", "case": "math", "trial": 0, "prompt_n": 67, "cache_n": 0, "completion": 512, "decode_tps": 235.1}
+{"phase": "decode", "case": "edit", "trial": 0, "prompt_n": 1110, "cache_n": 0, "completion": 1058, "decode_tps": 563.6, "edit_exact": true}
+{"phase": "decode", "case": "code", "trial": 0, "prompt_n": 57, "cache_n": 0, "completion": 512, "decode_tps": 193.6}
+{"phase": "decode", "case": "story", "trial": 0, "prompt_n": 58, "cache_n": 0, "completion": 512, "decode_tps": 137.7}
+{"phase": "cold", "length": "30k", "wall_s": 6.234, "prompt_n": 30645, "cache_n": 0, "ttft_s": 4.612, "prefill_tps": 6644.1, "decode_tps": 161.7, "completion": 256, "tag": true, "vram_mib": 31104, "power_w": 47.31, "temp_c": 43}
+{"phase": "cold", "length": "261k", "wall_s": 51.693, "prompt_n": 260109, "cache_n": 0, "ttft_s": 49.748, "prefill_tps": 5228.5, "decode_tps": 140.2, "completion": 256, "tag": true, "vram_mib": 31790, "power_w": 47.51, "temp_c": 50}
+{"phase": "cold", "length": "512k", "wall_s": 109.73, "prompt_n": 499834, "cache_n": 0, "ttft_s": 107.498, "prefill_tps": 4649.7, "decode_tps": 124.0, "completion": 256, "tag": true, "vram_mib": 31834, "power_w": 46.64, "temp_c": 51}

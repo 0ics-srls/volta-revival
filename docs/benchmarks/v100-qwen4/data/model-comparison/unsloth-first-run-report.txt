@@ -1,0 +1,33 @@
+# Report printed by tools/v100/qwen4_bench.py for the first run of the Unsloth UD-Q6_K_XL file (2026-12-11,
+# two-sessions profile, test server on the same card, NVMe checkpoint tier on, wikitext-2 test split).
+# Its JSON records were not kept; these are the tool's own printed tables.
+
+| decode case | tok/s (warm trials) | exact |
+|---|---|---|
+| math | 188.5-190.3 |  |
+| edit | 570.6-570.8 | yes |
+| code | 202.0-203.8 |  |
+| story | 127.1-127.8 |  |
+
+| prompt tokens | time to first token | prompt tok/s | TFLOPS | decode tok/s | reply |
+|---|---|---|---|---|---|
+| 2,126 | 0.67 s | 3,188 | 19.1 | 183 | correct |
+| 8,033 | 1.36 s | 5,901 | 35.3 | 205 | correct |
+| 30,645 | 4.38 s | 6,989 | 41.8 | 162 | correct |
+| 59,957 | 8.60 s | 6,973 | 41.7 | 150 | correct |
+| 121,694 | 18.41 s | 6,610 | 39.5 | 134 | correct |
+| 260,104 | 50.57 s | 5,144 | 30.8 | 157 | correct |
+| 499,835 | 121.58 s | 4,111 | 24.6 | 109 | correct |
+
+warm turn on a 30,898-token cached conversation: 3,881 new tokens, 1.04 s to the first token
+
+| prompt tokens each | sessions | first token, each | prompt tok/s, all | TFLOPS | decode tok/s, each | decode tok/s, all | replies |
+|---|---|---|---|---|---|---|---|
+| 2,048 | 1 | 0.5 s | 4,274 | 25.6 | 178 | 178 | 1/1 correct |
+| 2,048 | 2 | 0.8 / 0.8 s | 5,049 | 30.2 | 72 / 72 | 143 | 2/2 correct |
+| 30,000 | 1 | 4.6 s | 6,709 | 40.1 | 163 | 163 | 1/1 correct |
+| 30,000 | 2 | 8.3 / 9.6 s | 6,414 | 38.4 | 60 / 80 | 140 | 2/2 correct |
+| 121,000 | 1 | 18.2 s | 6,681 | 40.0 | 144 | 144 | 1/1 correct |
+| 121,000 | 2 | 38.9 / 38.9 s | 6,252 | 37.4 | 65 / 65 | 130 | 2/2 correct |
+| 500,000 | 1 | 108.2 s | 4,622 | 27.6 | 119 | 119 | 1/1 correct |
+| 500,000 | 2 | 406.6 / 406.4 s | 2,459 | 14.7 | 26 / 25 | 51 | 2/2 correct |

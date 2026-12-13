@@ -1,0 +1,4 @@
+{"step": "read", "prompt": 258805, "cached": 0, "ttft_s": 53.562, "wall_s": 53.76}
+{"step": "question", "i": 0, "prompt": 35, "cached": 258806, "ttft_s": 3.325, "wall_s": 4.56}
+{"step": "question", "i": 1, "prompt": 48, "cached": 258798, "ttft_s": 3.539, "wall_s": 5.27}
+{"step": "question", "i": 2, "prompt": 39, "cached": 258798, "ttft_s": 3.246, "wall_s": 4.28}

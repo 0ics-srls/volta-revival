@@ -1,0 +1,6 @@
+{"phase": "cold", "length": "261k", "wall_s": 47.377, "prompt_n": 260106, "cache_n": 0, "ttft_s": 44.916, "prefill_tps": 5790.9, "decode_tps": 109.1, "completion": 256, "tag": true}
+{"phase": "cold", "length": "512k", "wall_s": 97.793, "prompt_n": 499837, "cache_n": 0, "ttft_s": 95.5, "prefill_tps": 5233.9, "decode_tps": 121.7, "completion": 256, "tag": true}
+{"phase": "cold", "length": "261k", "wall_s": 55.3, "prompt_n": 260106, "cache_n": 0, "ttft_s": 53.062, "prefill_tps": 4901.9, "decode_tps": 120.1, "completion": 256, "tag": true}
+{"phase": "cold", "length": "512k", "wall_s": 114.108, "prompt_n": 499837, "cache_n": 0, "ttft_s": 111.437, "prefill_tps": 4485.4, "decode_tps": 103.8, "completion": 256, "tag": true}
+{"phase": "warm-first", "length": "30k", "wall_s": 10.357, "prompt_n": 30642, "cache_n": 0, "ttft_s": 8.662, "prefill_tps": 3537.5, "decode_tps": 153.9, "completion": 256, "tag": true}
+{"phase": "warm-turn", "length": "30k", "wall_s": 2.584, "prompt_n": 3881, "cache_n": 30897, "ttft_s": 1.553, "prefill_tps": 2498.6, "decode_tps": 129.8, "completion": 128}

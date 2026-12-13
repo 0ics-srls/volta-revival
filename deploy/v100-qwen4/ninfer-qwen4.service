@@ -1,0 +1,30 @@
+# systemd unit for Qwen4-35B-A3B on a Tesla V100 (the two-session profile).
+# Install: copy to /etc/systemd/system/, edit the paths, the user and the key file, then
+#   systemctl daemon-reload && systemctl enable --now ninfer-qwen4
+[Unit]
+Description=NInfer: Qwen4-35B-A3B on a Tesla V100 (two sessions of 524,288 tokens)
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ninfer
+# /etc/ninfer/qwen4.env holds NINFER_API_KEY=... (mode 0600), so the key is not in this file.
+EnvironmentFile=/etc/ninfer/qwen4.env
+Environment=NINFER_MODEL=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ninfer
+Environment=NINFER_NGRAM_VOLUME=/srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ngram
+Environment=NINFER_CONTEXT_DIR=/srv/ninfer/context
+Environment=NINFER_HOST=0.0.0.0
+Environment=NINFER_PORT=8080
+# Environment=NINFER_GPU=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   (needed when the host has several V100s)
+ExecStart=/opt/ninfer/deploy/v100-qwen4/serve.sh two-sessions
+# The n-gram table sits in pageable RAM: keep the kernel from swapping it out.
+MemorySwapMax=0
+Restart=on-failure
+RestartSec=20
+# A start takes about a minute; a stop lets a request in flight finish.
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

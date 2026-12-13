@@ -1,0 +1,406 @@
+#include "serve/translate.h"
+#include "serve/request_json.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer::serve {
+namespace {
+
+std::uint64_t random_seed() {
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    return rng();
+}
+
+[[noreturn]] void invalid_sampling(std::string message, std::string param) {
+    ApiError error;
+    error.message = std::move(message);
+    error.param   = std::move(param);
+    throw ApiException(std::move(error));
+}
+
+[[noreturn]] void invalid_prompt_option(std::string message, std::string param, std::string code) {
+    ApiError error;
+    error.message = std::move(message);
+    error.param   = std::move(param);
+    error.code    = std::move(code);
+    throw ApiException(std::move(error));
+}
+
+ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& request,
+                                                     const ServeOptions& server) {
+    ninfer::SamplingOverrides sampling = server.sampling_overrides;
+    if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
+    if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
+    if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
+    if (request.top_k) { sampling.top_k = static_cast<std::int32_t>(*request.top_k); }
+    if (request.presence_penalty) {
+        sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
+    }
+    if (request.frequency_penalty) {
+        sampling.frequency_penalty = static_cast<float>(*request.frequency_penalty);
+    }
+    if (request.relaxed_drafting) {
+        sampling.relaxed_drafting = static_cast<float>(*request.relaxed_drafting);
+    }
+    if (request.seed) {
+        sampling.seed = *request.seed;
+    } else if (server.sampling_overrides.seed) {
+        sampling.seed = *server.sampling_overrides.seed;
+    } else {
+        sampling.seed = random_seed();
+    }
+
+    const auto finite = [](const std::optional<float>& value) {
+        return !value || std::isfinite(*value);
+    };
+    if (!finite(sampling.temperature) || !finite(sampling.top_p) || !finite(sampling.min_p) ||
+        !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty)) {
+        invalid_sampling("sampling parameters must be finite", "sampling");
+    }
+    if (sampling.temperature && (*sampling.temperature < 0.0F || *sampling.temperature > 2.0F)) {
+        invalid_sampling("temperature must be in [0,2]", "temperature");
+    }
+    if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
+        invalid_sampling("top_p must be in [0,1]", "top_p");
+    }
+    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 20)) {
+        invalid_sampling("top_k must be in [0,20]", "top_k");
+    }
+    if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
+        invalid_sampling("min_p must be in [0,1]", "min_p");
+    }
+    if (sampling.presence_penalty &&
+        (*sampling.presence_penalty < -2.0F || *sampling.presence_penalty > 2.0F)) {
+        invalid_sampling("presence_penalty must be in [-2,2]", "presence_penalty");
+    }
+    if (sampling.frequency_penalty &&
+        (*sampling.frequency_penalty < -2.0F || *sampling.frequency_penalty > 2.0F)) {
+        invalid_sampling("frequency_penalty must be in [-2,2]", "frequency_penalty");
+    }
+    // Only a server started with --relaxed-drafting runs the relaxed acceptance kernels.
+    if (sampling.relaxed_drafting && *sampling.relaxed_drafting > 0.0F && !server.relaxed_drafting) {
+        invalid_prompt_option("relaxed_drafting needs the server to be started with "
+                              "--relaxed-drafting",
+                              "relaxed_drafting", "relaxed_drafting_not_enabled");
+    }
+    if (server.greedy) { sampling.temperature = 0.0F; }
+    return sampling;
+}
+
+// Clients carry a wider effort vocabulary than the Qwen templates expose: OpenAI and Claude Code
+// send 'high', pi sends 'minimal' and 'max'. The maintained templates offer three rungs (low,
+// medium, xhigh) and raise on anything else, so the outer values collapse onto the nearest rung
+// rather than failing the request -- rejecting 'high' is what makes Claude Code unusable against a
+// stock Qwen3.8 template (QwenLM/Qwen3.8#217).
+ninfer::ReasoningEffort template_reasoning_effort(RequestedReasoningEffort effort) {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+        return ninfer::ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal:
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+        return ninfer::ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High:
+    case RequestedReasoningEffort::XHigh:
+    case RequestedReasoningEffort::Max:
+        return ninfer::ReasoningEffort::XHigh;
+    }
+    throw std::logic_error("invalid requested reasoning effort");
+}
+
+} // namespace
+
+std::string render_tool_definition(const ToolDefinition& tool) {
+    using Json  = RequestJson;
+    Json schema = Json::parse(tool.input_schema_json);
+    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
+    if (!tool.description.empty()) { function["description"] = tool.description; }
+    if (tool.input_examples_json) {
+        function["input_examples"] = Json::parse(*tool.input_examples_json);
+    }
+    return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
+}
+
+ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
+                                                 const ServeOptions& server) {
+    using Json  = RequestJson;
+    Json kwargs = request.chat_template_kwargs_json.empty()
+                      ? Json::object()
+                      : Json::parse(request.chat_template_kwargs_json);
+    if (!kwargs.is_object())
+        invalid_prompt_option("chat_template_kwargs must be an object", "chat_template_kwargs",
+                              "invalid_template_option");
+    auto merge_boolean = [&](const char* key, std::optional<bool> typed) {
+        if (!kwargs.contains(key) || kwargs[key].is_null()) {
+            kwargs.erase(key);
+            return typed;
+        }
+        if (!kwargs[key].is_boolean())
+            invalid_prompt_option(std::string(key) + " must be a boolean", key,
+                                  "invalid_template_option");
+        const bool nested = kwargs[key].get<bool>();
+        if (typed && *typed != nested)
+            invalid_prompt_option(std::string("conflicting ") + key + " values", key,
+                                  "conflicting_template_option");
+        kwargs.erase(key);
+        return std::optional<bool>(nested);
+    };
+    auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
+    auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
+    auto effort   = request.reasoning_effort;
+    if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
+        if (!kwargs["reasoning_effort"].is_string())
+            invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
+                                  "invalid_template_option");
+        const auto nested =
+            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+        if (!nested)
+            invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
+                                  "invalid_template_option");
+        if (effort && effort != nested)
+            invalid_prompt_option("conflicting reasoning_effort values", "reasoning_effort",
+                                  "conflicting_template_option");
+        effort = nested;
+    }
+    kwargs.erase("reasoning_effort");
+    ResolvedPromptSemantics result{
+        .enable_thinking             = thinking ? thinking : server.enable_thinking,
+        .preserve_thinking           = preserve ? preserve : server.preserve_thinking,
+        .requested_preserve_thinking = preserve,
+        .chat_template_kwargs_json   = kwargs.dump(),
+    };
+    if (effort) {
+        const bool enables = *effort != RequestedReasoningEffort::None;
+        if (thinking && *thinking != enables)
+            invalid_prompt_option("reasoning effort conflicts with enable_thinking",
+                                  "reasoning_effort", "conflicting_template_option");
+        // A request effort overrides the server's thinking default.
+        result.enable_thinking            = enables;
+        result.reasoning_effort           = template_reasoning_effort(*effort);
+        result.requested_reasoning_effort = *effort;
+    } else if (server.default_reasoning_effort && result.enable_thinking != false &&
+               request.continuation != ninfer::PromptContinuationMode::ContinueFinalAssistant) {
+        // The server default only shapes requests that think; it never turns thinking on, and an
+        // assistant prefill opens no new reasoning turn for it to shape.
+        result.reasoning_effort = template_reasoning_effort(*server.default_reasoning_effort);
+    }
+    // An unset request field takes the server default; an explicit empty name opts out of it.
+    const std::string& graft = request.graft ? *request.graft : server.default_graft;
+    if (!graft.empty()) {
+        // One name, or several joined by '+'; which kinds may combine is the model's to decide.
+        for (const std::string& name : graft_selection_names(graft)) {
+            const bool loaded = std::any_of(
+                server.grafts.begin(), server.grafts.end(),
+                [&](const ninfer::GraftSource& source) { return source.name == name; });
+            if (!loaded) {
+                invalid_prompt_option("graft '" + name + "' is not loaded on this server", "graft",
+                                      "unknown_graft");
+            }
+        }
+        result.graft = graft;
+    }
+    const std::string& lora = request.lora ? *request.lora : server.default_lora;
+    if (!lora.empty()) {
+        const bool loaded =
+            std::any_of(server.loras.begin(), server.loras.end(),
+                        [&](const ninfer::LoraSource& source) { return source.name == lora; });
+        if (!loaded) {
+            invalid_prompt_option("LoRA adapter '" + lora + "' is not loaded on this server",
+                                  "lora", "unknown_lora");
+        }
+        result.lora = lora;
+    }
+    if (request.continuation == ninfer::PromptContinuationMode::ContinueFinalAssistant &&
+        result.enable_thinking == true) {
+        invalid_prompt_option("assistant prefill cannot be combined with enabled thinking",
+                              "messages", "assistant_prefill_not_supported");
+    }
+    return result;
+}
+
+ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
+                                    const ResolvedPromptSemantics& semantics,
+                                    const MediaAcquirer& acquire_media) {
+    ninfer::PromptInput input;
+    input.messages.reserve(request.messages.size());
+    for (std::size_t turn_index = 0; turn_index < request.messages.size(); ++turn_index) {
+        const ChatTurn& turn = request.messages[turn_index];
+        ninfer::ChatMessage message;
+        message.role              = turn.role;
+        message.reasoning_content = turn.reasoning_content;
+        message.tool_call_id      = turn.tool_call_id;
+        message.tool_calls.reserve(turn.tool_calls.size());
+        for (const ToolCall& call : turn.tool_calls) {
+            message.tool_calls.push_back(ninfer::ToolCall{call.id, call.name, call.arguments_json});
+        }
+
+        if (turn.role == ChatRole::Tool && turn.tool_result_is_error) {
+            ninfer::MessagePart error;
+            error.text = "[tool_error]\n";
+            message.parts.push_back(std::move(error));
+        }
+
+        std::uint64_t text_bytes = 0;
+        for (std::size_t part_index = 0; part_index < turn.content.size(); ++part_index) {
+            const ContentPart& part = turn.content[part_index];
+            if (part.kind == ContentKind::Text) {
+                ninfer::MessagePart text;
+                text.text = part.text;
+                message.parts.push_back(std::move(text));
+                if (part.text.size() > std::numeric_limits<std::uint32_t>::max() - text_bytes) {
+                    throw std::invalid_argument("cacheable instruction text exceeds uint32");
+                }
+                text_bytes += part.text.size();
+            } else if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) {
+                if (!acquire_media) {
+                    throw std::logic_error("media acquisition callback is not configured");
+                }
+                ninfer::MessagePart media;
+                media.kind  = ninfer::MessagePartKind::Media;
+                media.media = acquire_media(part);
+                message.parts.push_back(std::move(media));
+            } else {
+                ApiError error;
+                error.message = "content type '" + part.type_raw + "' is not supported";
+                error.param   = "messages";
+                error.code    = "modality_not_supported";
+                throw ApiException(std::move(error));
+            }
+            if (part.cache_boundary_after) {
+                if (turn_index >= std::numeric_limits<std::uint32_t>::max() ||
+                    part_index >= std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::overflow_error("conversation cache boundary exceeds uint32");
+                }
+                const bool leading_instruction =
+                    turn_index == 0 &&
+                    (turn.role == ChatRole::System || turn.role == ChatRole::Developer) &&
+                    part.kind == ContentKind::Text;
+                if (leading_instruction) {
+                    input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                        .kind     = part.cache_boundary_after->kind,
+                        .evidence = part.cache_boundary_after->evidence,
+                        .location = ninfer::PromptCacheMarkerLocation::LeadingInstructionBoundary,
+                        .leading_instruction_bytes = static_cast<std::uint32_t>(text_bytes),
+                    });
+                } else {
+                    input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                        .after_message_count = static_cast<std::uint32_t>(turn_index + 1U),
+                        .kind                = part.cache_boundary_after->kind,
+                        .evidence            = part.cache_boundary_after->evidence,
+                        .location = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+                        .after_message_part_count =
+                            static_cast<std::uint32_t>(message.parts.size()),
+                    });
+                }
+            }
+        }
+        input.messages.push_back(std::move(message));
+        if (turn.cache_boundary_after) {
+            if (input.messages.size() > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::overflow_error("conversation cache boundary exceeds uint32");
+            }
+            input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                .after_message_count = static_cast<std::uint32_t>(input.messages.size()),
+                .kind                = turn.cache_boundary_after->kind,
+                .evidence            = turn.cache_boundary_after->evidence,
+                .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+            });
+        }
+    }
+
+    input.options.continuation              = request.continuation;
+    input.options.enable_thinking           = semantics.enable_thinking;
+    input.options.reasoning_effort          = semantics.reasoning_effort;
+    input.options.preserve_thinking         = semantics.preserve_thinking;
+    input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
+    input.options.graft                     = semantics.graft;
+    input.options.lora                      = semantics.lora;
+    input.options.add_vision_id             = false;
+    const auto& tools                       = request.tools;
+    input.options.tool_jsons.reserve(tools.size());
+    for (std::size_t index = 0; index < tools.size(); ++index) {
+        if (tools[index].loaded_on_demand) {
+            input.options.loaded_tool_jsons.push_back(render_tool_definition(tools[index]));
+            continue;
+        }
+        if (!input.options.loaded_tool_jsons.empty()) {
+            throw std::logic_error("loaded-on-demand tools must follow every other tool");
+        }
+        input.options.tool_jsons.push_back(render_tool_definition(tools[index]));
+        if (tools[index].cache_boundary_after) {
+            input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                .kind             = tools[index].cache_boundary_after->kind,
+                .evidence         = tools[index].cache_boundary_after->evidence,
+                .location         = ninfer::PromptCacheMarkerLocation::ToolBoundary,
+                .after_tool_count = static_cast<std::uint32_t>(index + 1U),
+            });
+        }
+    }
+    input.context_cache.allow_engine_automatic_shared_prefixes =
+        request.allow_engine_automatic_shared_prefixes;
+    if (request.private_cache_boundary_at_prompt_end && !input.messages.empty()) {
+        const ninfer::PromptCacheMarker automatic{
+            .after_message_count = static_cast<std::uint32_t>(input.messages.size()),
+            .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+        };
+        input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
+    }
+    return input;
+}
+
+ninfer::RequestOptions to_request_options(const GenerationRequest& request,
+                                          const ServeOptions& server,
+                                          const ResolvedPromptSemantics& semantics,
+                                          bool allow_prefix_reuse) {
+    ninfer::RequestOptions options;
+    options.constraint                        = request.constraint;
+    options.tool_choice                       = request.tool_choice;
+    options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
+    options.execution.allow_prefix_reuse      = allow_prefix_reuse;
+    options.execution.logprobs_top_k          = request.logprobs_top_k;
+    if (semantics.enable_thinking != false) {
+        options.execution.thinking.budget =
+            request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
+        // Constrained requests too: the guard's control span goes through the same grammar-checked
+        // path a reached thinking budget uses.
+        options.execution.thinking.loop = server.reasoning_loop;
+    }
+    options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
+    options.output.raw                     = false;
+    options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
+                                             (request.uses_tools() || request.has_tool_history());
+    options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
+    options.output.tolerant_tool_calls  = server.tolerant_tool_calls;
+    options.stop.include_model_defaults = !request.ignore_eos;
+    options.stop.strings.reserve(request.stop_strings.size() *
+                                 (request.stop_strings_apply_to_reasoning ? 2U : 1U));
+    for (const std::string& stop : request.stop_strings) {
+        if (!stop.empty()) {
+            options.stop.strings.push_back(
+                ninfer::StopString{.text              = stop,
+                                   .channel           = ninfer::OutputChannel::Content,
+                                   .include_in_output = false});
+            if (request.stop_strings_apply_to_reasoning) {
+                options.stop.strings.push_back(
+                    ninfer::StopString{.text              = stop,
+                                       .channel           = ninfer::OutputChannel::Reasoning,
+                                       .include_in_output = false});
+            }
+        }
+    }
+    return options;
+}
+
+} // namespace ninfer::serve

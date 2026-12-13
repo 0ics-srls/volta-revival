@@ -1,0 +1,119 @@
+0.01.442.172 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+0.01.476.062 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.476.067 W model has unused tensor blk.40.hc_attn_up.weight (size = 2228224 bytes) -- ignoring
+0.01.476.081 W model has unused tensor blk.40.hc_attn_down_inject.weight (size = 2263040 bytes) -- ignoring
+0.01.476.121 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.476.125 W model has unused tensor blk.40.hc_ffn_up.weight (size = 2228224 bytes) -- ignoring
+0.01.476.139 W model has unused tensor blk.40.hc_ffn_down_inject.weight (size = 2263040 bytes) -- ignoring
+0.01.476.194 W model has unused tensor blk.40.attn_q.weight (size = 17825792 bytes) -- ignoring
+0.01.476.210 W model has unused tensor blk.40.attn_k.weight (size = 1114112 bytes) -- ignoring
+0.01.476.223 W model has unused tensor blk.40.attn_v.weight (size = 1114112 bytes) -- ignoring
+0.01.476.243 W model has unused tensor blk.40.attn_output.weight (size = 8912896 bytes) -- ignoring
+0.01.476.259 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.01.476.261 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.01.476.264 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.01.476.278 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.01.476.292 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.01.476.296 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.01.476.298 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.01.476.312 W model has unused tensor blk.40.ffn_down_exps.weight (size = 285212672 bytes) -- ignoring
+0.01.476.338 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 285212672 bytes) -- ignoring
+0.01.476.353 W model has unused tensor blk.40.ffn_up_exps.weight (size = 285212672 bytes) -- ignoring
+0.01.476.367 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.01.476.383 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 1114112 bytes) -- ignoring
+0.01.476.401 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 1114112 bytes) -- ignoring
+0.01.476.415 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 1114112 bytes) -- ignoring
+0.01.476.431 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 8912896 bytes) -- ignoring
+0.01.476.446 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.01.476.450 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.01.476.453 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.01.476.456 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 2228224 bytes) -- ignoring
+0.01.476.470 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 2228224 bytes) -- ignoring
+1.51.387.672 I cmn          init: llama threadpool init, n_threads = 16
+1.52.970.450 I 
+1.52.978.493 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | CUDA : ARCHS = 500,610,700,750,800,860,890,900,1200 | USE_GRAPHS = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+1.53.132.519 I kl_divergence: computing over 40 chunks, n_ctx=1024, batch_size=1024, n_seq=1
+2.11.601.949 I kl_divergence: 18.47 seconds per pass - ETA 12.30 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       3.3747 ±    0.3296      -0.00195 ±    0.00799       0.00848 ±    0.00083     2.813 ±  0.328 %    97.847 ±  0.643 %
+   2       4.9284 ±    0.3590      -0.00274 ±    0.00707       0.01579 ±    0.00136     3.587 ±  0.329 %    96.086 ±  0.607 %
+   3       5.7585 ±    0.3513      -0.00425 ±    0.00583       0.01755 ±    0.00118     3.619 ±  0.261 %    95.434 ±  0.533 %
+   4       6.2117 ±    0.3338      -0.00549 ±    0.00519       0.01887 ±    0.00116     3.521 ±  0.210 %    94.423 ±  0.508 %
+   5       7.0354 ±    0.3457      -0.00523 ±    0.00463       0.01891 ±    0.00105     3.437 ±  0.190 %    94.521 ±  0.450 %
+   6       6.9613 ±    0.3095      -0.00631 ±    0.00423       0.01910 ±    0.00095     3.525 ±  0.211 %    94.390 ±  0.416 %
+   7       7.1010 ±    0.2993      -0.00383 ±    0.00414       0.01945 ±    0.00088     3.494 ±  0.186 %    94.101 ±  0.394 %
+   8       7.0299 ±    0.2771      -0.00449 ±    0.00386       0.01922 ±    0.00081     3.419 ±  0.169 %    94.251 ±  0.364 %
+   9       6.6576 ±    0.2463      -0.00520 ±    0.00361       0.01836 ±    0.00073     3.343 ±  0.154 %    94.325 ±  0.341 %
+  10       6.4137 ±    0.2263      -0.00716 ±    0.00358       0.01949 ±    0.00079     3.681 ±  0.173 %    94.462 ±  0.320 %
+  11       6.2000 ±    0.2069      -0.00612 ±    0.00341       0.01947 ±    0.00074     3.800 ±  0.171 %    94.645 ±  0.300 %
+  12       5.8153 ±    0.1835      -0.00617 ±    0.00333       0.02044 ±    0.00075     3.858 ±  0.158 %    94.814 ±  0.283 %
+  13       5.5886 ±    0.1679      -0.00637 ±    0.00323       0.02053 ±    0.00072     3.906 ±  0.149 %    94.897 ±  0.270 %
+  14       5.4080 ±    0.1559      -0.00509 ±    0.00312       0.02072 ±    0.00069     3.926 ±  0.142 %    94.884 ±  0.261 %
+  15       5.4076 ±    0.1508      -0.00489 ±    0.00304       0.02079 ±    0.00067     3.960 ±  0.136 %    94.951 ±  0.250 %
+  16       5.4926 ±    0.1489      -0.00448 ±    0.00305       0.02192 ±    0.00067     4.048 ±  0.130 %    94.814 ±  0.245 %
+  17       5.4923 ±    0.1448      -0.00402 ±    0.00299       0.02223 ±    0.00066     4.069 ±  0.128 %    94.636 ±  0.242 %
+  18       5.6206 ±    0.1454      -0.00349 ±    0.00292       0.02276 ±    0.00066     4.085 ±  0.123 %    94.455 ±  0.239 %
+  19       5.7687 ±    0.1455      -0.00412 ±    0.00288       0.02298 ±    0.00063     4.077 ±  0.121 %    94.315 ±  0.235 %
+  20       5.7837 ±    0.1424      -0.00243 ±    0.00281       0.02263 ±    0.00061     4.084 ±  0.124 %    94.276 ±  0.230 %
+  21       5.8160 ±    0.1397      -0.00179 ±    0.00273       0.02241 ±    0.00059     4.041 ±  0.120 %    94.288 ±  0.224 %
+  22       5.8781 ±    0.1386      -0.00203 ±    0.00266       0.02237 ±    0.00059     4.029 ±  0.116 %    94.218 ±  0.220 %
+  23       5.8252 ±    0.1337      -0.00154 ±    0.00257       0.02216 ±    0.00056     3.996 ±  0.112 %    94.257 ±  0.215 %
+  24       5.9152 ±    0.1336      -0.00125 ±    0.00252       0.02218 ±    0.00055     4.008 ±  0.111 %    94.227 ±  0.211 %
+  25       5.9623 ±    0.1324      -0.00087 ±    0.00250       0.02230 ±    0.00054     4.006 ±  0.108 %    94.184 ±  0.207 %
+  26       6.0221 ±    0.1313      -0.00138 ±    0.00242       0.02196 ±    0.00052     3.982 ±  0.105 %    94.219 ±  0.202 %
+  27       6.0670 ±    0.1299      -0.00177 ±    0.00236       0.02182 ±    0.00051     3.962 ±  0.103 %    94.173 ±  0.199 %
+  28       6.0732 ±    0.1276      -0.00161 ±    0.00230       0.02188 ±    0.00050     3.986 ±  0.104 %    94.101 ±  0.197 %
+  29       6.0968 ±    0.1259      -0.00130 ±    0.00227       0.02213 ±    0.00052     3.989 ±  0.101 %    94.116 ±  0.193 %
+  30       6.1470 ±    0.1247      -0.00169 ±    0.00222       0.02193 ±    0.00051     3.973 ±  0.099 %    94.129 ±  0.190 %
+  31       6.1868 ±    0.1237      -0.00156 ±    0.00217       0.02175 ±    0.00049     3.953 ±  0.097 %    94.161 ±  0.186 %
+  32       6.2564 ±    0.1231      -0.00162 ±    0.00212       0.02158 ±    0.00048     3.932 ±  0.094 %    94.111 ±  0.184 %
+  33       6.3759 ±    0.1240      -0.00173 ±    0.00209       0.02155 ±    0.00047     3.909 ±  0.092 %    94.076 ±  0.182 %
+  34       6.4488 ±    0.1239      -0.00186 ±    0.00205       0.02158 ±    0.00046     3.910 ±  0.090 %    94.043 ±  0.180 %
+  35       6.4805 ±    0.1229      -0.00196 ±    0.00202       0.02181 ±    0.00046     3.920 ±  0.088 %    93.967 ±  0.178 %
+  36       6.4558 ±    0.1207      -0.00228 ±    0.00198       0.02179 ±    0.00045     3.940 ±  0.089 %    93.977 ±  0.175 %
+  37       6.4889 ±    0.1194      -0.00224 ±    0.00195       0.02180 ±    0.00044     3.953 ±  0.089 %    93.949 ±  0.173 %
+  38       6.4506 ±    0.1172      -0.00225 ±    0.00191       0.02152 ±    0.00043     3.925 ±  0.087 %    94.047 ±  0.170 %
+  39       6.4180 ±    0.1153      -0.00183 ±    0.00188       0.02131 ±    0.00042     3.912 ±  0.086 %    94.089 ±  0.167 %
+  40       6.4054 ±    0.1139      -0.00181 ±    0.00185       0.02104 ±    0.00041     3.885 ±  0.085 %    94.154 ±  0.164 %
+
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   6.405382 ±   0.113888
+Mean PPL(base)                :   6.416982 ±   0.113918
+Cor(ln(PPL(Q)), ln(PPL(base))):  99.46%
+Mean ln(PPL(Q)/PPL(base))     :  -0.001809 ±   0.001847
+Mean PPL(Q)/PPL(base)         :   0.998192 ±   0.001844
+Mean PPL(Q)-PPL(base)         :  -0.011600 ±   0.011843
+
+====== KL divergence statistics ======
+Mean    KLD:   0.021040 ±   0.000413
+Maximum KLD:   1.766041
+99.9%   KLD:   0.817140
+99.0%   KLD:   0.225945
+95.0%   KLD:   0.078247
+90.0%   KLD:   0.047440
+Median  KLD:   0.006909
+10.0%   KLD:   0.000020
+ 5.0%   KLD:   0.000003
+ 1.0%   KLD:  -0.000001
+ 0.1%   KLD:  -0.000006
+Minimum KLD:  -0.000076
+
+====== Token probability statistics ======
+Mean    Δp:  0.063 ± 0.027 %
+Maximum Δp: 56.769%
+99.9%   Δp: 30.789%
+99.0%   Δp: 12.377%
+95.0%   Δp:  4.874%
+90.0%   Δp:  2.526%
+75.0%   Δp:  0.476%
+Median  Δp:  0.000%
+25.0%   Δp: -0.414%
+10.0%   Δp: -2.452%
+ 5.0%   Δp: -4.579%
+ 1.0%   Δp: -11.856%
+ 0.1%   Δp: -28.266%
+Minimum Δp: -61.407%
+RMS Δp    :  3.885 ± 0.085 %
+Same top p: 94.154 ± 0.164 %
+

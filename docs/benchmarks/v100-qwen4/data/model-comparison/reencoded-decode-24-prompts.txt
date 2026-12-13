@@ -1,0 +1,25 @@
+  188.8 tok/s   256 tokens  Explain how a B-tree keeps itself balanced when keys are ins
+  227.9 tok/s   256 tokens  Write a Python function that parses ISO 8601 durations such 
+  269.7 tok/s   256 tokens  Derive the closed form of the sum of the first n cubes and p
+  154.0 tok/s   256 tokens  Summarise the causes and consequences of the 1973 oil crisis
+  192.5 tok/s   256 tokens  Write a Rust implementation of a lock-free single-producer s
+  179.0 tok/s   256 tokens  Describe step by step how TCP congestion control reacts to a
+  169.7 tok/s    57 tokens  Translate into French and then into German: 'The committee p
+  179.2 tok/s   256 tokens  Give a recipe for a three-course vegetarian dinner for six, 
+  235.4 tok/s   256 tokens  Write a SQL schema for a library lending system and five exa
+  202.4 tok/s   256 tokens  Explain the difference between variance and bias in machine 
+  138.1 tok/s   256 tokens  Write a short story of about 300 words about a lighthouse ke
+  273.4 tok/s   256 tokens  Compute the determinant and inverse of the matrix [[2,1,0],[
+  217.8 tok/s   256 tokens  Write a Bash script that rotates log files older than seven 
+  187.9 tok/s   256 tokens  Explain how public-key certificates are validated in a TLS h
+  175.8 tok/s   256 tokens  List and explain ten common causes of memory leaks in long-r
+  212.1 tok/s   256 tokens  Write a Go HTTP middleware that rate-limits clients by IP wi
+  163.1 tok/s   256 tokens  Describe the life cycle of a star of one solar mass from clo
+  168.8 tok/s   256 tokens  Write a formal business email declining a vendor's proposal 
+  184.5 tok/s   256 tokens  Explain Dijkstra's algorithm and then trace it on a graph wi
+  188.4 tok/s   256 tokens  Write a JavaScript function that debounces another function,
+  267.7 tok/s   256 tokens  Solve: a tank fills through two pipes in 6 and 9 hours and d
+  213.0 tok/s   256 tokens  Write unit tests in pytest for a function that validates IBA
+  172.0 tok/s   256 tokens  Explain what a monad is to a programmer who knows Java, usin
+  183.4 tok/s   256 tokens  Describe how to diagnose a Linux server whose load average i
+MEAN 197.7  MEDIAN 188.2  MIN 138.1  MAX 273.4  (harmonic mean 192.0)

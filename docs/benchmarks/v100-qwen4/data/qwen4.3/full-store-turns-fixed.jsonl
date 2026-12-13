@@ -1,0 +1,17 @@
+{"step": "oneoff", "i": 0, "processed": 59957, "cached": 0, "ttft_s": 20.762}
+{"step": "oneoff", "i": 1, "processed": 59954, "cached": 0, "ttft_s": 10.767}
+{"step": "oneoff", "i": 2, "processed": 59956, "cached": 0, "ttft_s": 10.362}
+{"step": "oneoff", "i": 3, "processed": 59957, "cached": 0, "ttft_s": 10.291}
+{"step": "oneoff", "i": 4, "processed": 59953, "cached": 0, "ttft_s": 10.282}
+{"step": "oneoff", "i": 5, "processed": 59954, "cached": 0, "ttft_s": 10.278}
+{"step": "read", "processed": 30612, "cached": 0, "ttft_s": 4.087}
+{"step": "turn", "i": 0, "processed": 30648, "cached": 0, "ttft_s": 4.217}
+{"step": "turn", "i": 1, "processed": 41, "cached": 30679, "ttft_s": 0.171}
+{"step": "turn", "i": 2, "processed": 32, "cached": 30751, "ttft_s": 0.166}
+{"step": "turn", "i": 3, "processed": 33, "cached": 30814, "ttft_s": 0.169}
+{"step": "turn", "i": 4, "processed": 36, "cached": 30878, "ttft_s": 0.171}
+{"step": "turn", "i": 5, "processed": 66, "cached": 30907, "ttft_s": 0.203}
+{"step": "turn", "i": 6, "processed": 38, "cached": 31004, "ttft_s": 0.173}
+{"step": "turn", "i": 7, "processed": 32, "cached": 31073, "ttft_s": 0.17}
+{"step": "turn", "i": 8, "processed": 29, "cached": 31136, "ttft_s": 0.163}
+{"step": "turn", "i": 9, "processed": 32, "cached": 31196, "ttft_s": 0.164}

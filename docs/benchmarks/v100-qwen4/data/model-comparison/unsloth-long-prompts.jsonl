@@ -1,0 +1,3 @@
+{"phase": "cold", "length": "30k", "wall_s": 5.668, "prompt_n": 30642, "cache_n": 0, "ttft_s": 4.186, "prefill_tps": 7320.6, "decode_tps": 174.8, "completion": 256, "tag": true, "vram_mib": 31188, "power_w": 55.66, "temp_c": 51}
+{"phase": "cold", "length": "261k", "wall_s": 52.537, "prompt_n": 260106, "cache_n": 0, "ttft_s": 50.581, "prefill_tps": 5142.4, "decode_tps": 137.5, "completion": 256, "tag": true, "vram_mib": 31546, "power_w": 51.75, "temp_c": 52}
+{"phase": "cold", "length": "512k", "wall_s": 172.339, "prompt_n": 499840, "cache_n": 0, "ttft_s": 169.513, "prefill_tps": 2948.7, "decode_tps": 95.7, "completion": 256, "tag": true, "vram_mib": 31526, "power_w": 43.92, "temp_c": 41}

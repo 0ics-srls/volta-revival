@@ -1,0 +1,17 @@
+{"phase": "decode", "case": "math", "trial": 0, "prompt_n": 67, "cache_n": 0, "completion": 512, "decode_tps": 234.2}
+{"phase": "decode", "case": "math", "trial": 1, "prompt_n": 67, "cache_n": 0, "completion": 512, "decode_tps": 243.1}
+{"phase": "decode", "case": "math", "trial": 2, "prompt_n": 67, "cache_n": 0, "completion": 512, "decode_tps": 243.0}
+{"phase": "decode", "case": "math", "trial": 3, "prompt_n": 67, "cache_n": 0, "completion": 512, "decode_tps": 243.1}
+{"phase": "decode", "case": "edit", "trial": 0, "prompt_n": 1110, "cache_n": 0, "completion": 1058, "decode_tps": 555.8, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 1, "prompt_n": 7, "cache_n": 1103, "completion": 1058, "decode_tps": 568.2, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 2, "prompt_n": 7, "cache_n": 1103, "completion": 1058, "decode_tps": 570.6, "edit_exact": true}
+{"phase": "decode", "case": "edit", "trial": 3, "prompt_n": 7, "cache_n": 1103, "completion": 1058, "decode_tps": 569.9, "edit_exact": true}
+{"phase": "decode", "case": "code", "trial": 0, "prompt_n": 57, "cache_n": 0, "completion": 512, "decode_tps": 186.5}
+{"phase": "decode", "case": "code", "trial": 1, "prompt_n": 57, "cache_n": 0, "completion": 512, "decode_tps": 203.3}
+{"phase": "decode", "case": "code", "trial": 2, "prompt_n": 57, "cache_n": 0, "completion": 512, "decode_tps": 203.1}
+{"phase": "decode", "case": "code", "trial": 3, "prompt_n": 57, "cache_n": 0, "completion": 512, "decode_tps": 203.4}
+{"phase": "decode", "case": "story", "trial": 0, "prompt_n": 58, "cache_n": 0, "completion": 512, "decode_tps": 123.9}
+{"phase": "decode", "case": "story", "trial": 1, "prompt_n": 58, "cache_n": 0, "completion": 512, "decode_tps": 138.0}
+{"phase": "decode", "case": "story", "trial": 2, "prompt_n": 58, "cache_n": 0, "completion": 512, "decode_tps": 138.0}
+{"phase": "decode", "case": "story", "trial": 3, "prompt_n": 58, "cache_n": 0, "completion": 512, "decode_tps": 137.8}
+{"phase": "cold", "length": "30k", "wall_s": 6.105, "prompt_n": 30638, "cache_n": 0, "ttft_s": 4.603, "prefill_tps": 6656.8, "decode_tps": 174.9, "completion": 256, "tag": true, "vram_mib": 31188, "power_w": 48.97, "temp_c": 48}

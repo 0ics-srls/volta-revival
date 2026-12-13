@@ -1,0 +1,84 @@
+# Example: Qwen4-35B-A3B on a Tesla V100 as a Kubernetes Deployment (the two-session profile).
+# Edit before use: the node name, the host paths, the GPU UUID and the Secret. The pod takes one whole GPU.
+#
+# The device plugin hands a pod any free GPU of the node. On a node with other cards, pin the pod to its
+# V100: the start script below refuses any card but the one named in V100_UUID before anything touches CUDA
+# (the pod then restarts and is assigned again). Find the UUID with:
+#   nvidia-smi --query-gpu=index,name,uuid --format=csv
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ninfer-qwen4
+type: Opaque
+stringData:
+  api-key: change-me
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ninfer-qwen4
+  labels: {app: ninfer-qwen4}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}          # never two servers on one card
+  selector:
+    matchLabels: {app: ninfer-qwen4}
+  template:
+    metadata:
+      labels: {app: ninfer-qwen4}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: your-v100-node
+      containers:
+      - name: ninfer
+        image: nvcr.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
+        command: ["/bin/bash", "-lc"]
+        args:
+        - |
+          set -euo pipefail
+          got=$(nvidia-smi --query-gpu=uuid --format=csv,noheader | tr -d ' ' | paste -sd,)
+          if [ -n "${V100_UUID:-}" ] && [ "$got" != "$V100_UUID" ]; then
+            echo "GPU guard: this pod was given $got, not $V100_UUID; refusing to start"
+            sleep 20
+            exit 1
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends libavcodec60 libavformat60 libavutil58 libswscale7 libcurl4t64 libgomp1 ca-certificates
+          rm -rf /var/lib/apt/lists/*
+          exec /opt/ninfer/deploy/v100-qwen4/serve.sh two-sessions
+        env:
+        - {name: V100_UUID, value: "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"}
+        - {name: NINFER_MODEL, value: /srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ninfer}
+        - {name: NINFER_NGRAM_VOLUME, value: /srv/ninfer/models/qwen4_35b_a3b_ud_q6_k_xl.ngram}
+        - {name: NINFER_CONTEXT_DIR, value: /srv/ninfer/context}
+        - {name: NINFER_HOST, value: 0.0.0.0}
+        - {name: NINFER_ALLOWED_HOST, value: ninfer-qwen4.default.svc.cluster.local}
+        - name: NINFER_API_KEY
+          valueFrom: {secretKeyRef: {name: ninfer-qwen4, key: api-key}}
+        ports:
+        - {name: http, containerPort: 8080}
+        readinessProbe:
+          httpGet: {path: /health, port: http}
+          initialDelaySeconds: 20
+          periodSeconds: 10
+          failureThreshold: 36
+        resources:
+          limits:
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - {name: ninfer, mountPath: /opt/ninfer, readOnly: true}
+        - {name: data, mountPath: /srv/ninfer}
+      volumes:
+      - name: ninfer                   # this checkout, built with scripts/v100_build.sh
+        hostPath: {path: /opt/ninfer, type: Directory}
+      - name: data                     # models/ and context/ on an NVMe drive
+        hostPath: {path: /srv/ninfer, type: Directory}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ninfer-qwen4
+spec:
+  selector: {app: ninfer-qwen4}
+  ports:
+  - {name: http, port: 8080, targetPort: http}

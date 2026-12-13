@@ -1,0 +1,32 @@
+NInfer for Tesla V100: Qwen4-35B-A3B
+Version 0.24.0-v100-qwen4.2
+
+This project is built on the source code of NInfer-3090
+(https://github.com/ashalliants/ninfer-3090, Apache License 2.0), as of its commit 10fb655c4
+of 2026-12-06 (after release 0.24.0-rtx3090), and modifies it. NInfer-3090 derives from NInfer
+(https://github.com/Neroued/ninfer, Apache License 2.0). Parts of the Qwen4 model code are adapted from
+Infernix (https://github.com/wallawalla47/infernix, Apache License 2.0), as the headers of those files state.
+The copyright in the original work remains with its authors.
+
+Changes made in this repository, in summary (Apache License 2.0, section 4(b)):
+
+  * Tesla V100 (sm_70) kernels and routes for Qwen4-35B-A3B: the expert MoE (Q6_K and Q8_0), query-sparse
+    attention, dense linears on the FP16 tensor cores, hyper-connections, the gated delta net, the router
+    projection and the causal convolution (src/ops/..., src/models/qwen4_exp/...).
+  * Prompt processing for Qwen4: wide calls on a full expert cache, workspace sizing, the n-gram table in RAM
+    and in unused expert RAM slots, the cold n-gram ramp, wider drafter cells, deferred checkpoint copies
+    (src/models/qwen4_exp/program/, src/models/qwen4_exp/execution/).
+  * Serving for Qwen4: copy drafts of up to 15 tokens on sm_70, copy drafts with several lanes, the DFlash2 / MTP
+    round-cost arbiter, start-up sizing for eight lanes (src/runtime/engine/qwen4_exp_instance.cpp and the
+    files above).
+  * Tests for the above (tests/ops, tests/models/qwen4_exp).
+  * The expert re-quantisation tool and its test and documentation were taken from NInfer-3090's later commit
+    01b157913 (pull request 750), unchanged.
+  * New files: README.md, BENCHMARKS.md, LLM_SETUP.md, deploy/v100-qwen4/, tools/v100/, tools/volta-lab/,
+    docs/benchmarks/v100-qwen4/, docs/release-notes/RELEASE_NOTES_0.24.0-v100-qwen4.*.md.
+  * NInfer-3090's README.md is kept as README.ninfer-3090.md. Its contributor-instruction files were merged
+    into docs/maintainer/project-rules.md and docs/maintainer/shared-gpu.md, and maintainer notes that
+    referred to them were updated. Workflows that publish to NInfer-3090's own accounts, its internal task list and its notes on
+    cutting releases from its own machines were removed.
+
+The engineering notes of the Tesla V100 work, one entry per change, are in docs/maintainer/volta-port.md.
