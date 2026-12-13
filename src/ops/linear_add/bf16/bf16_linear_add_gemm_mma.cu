@@ -26,7 +26,6 @@ void bf16_linear_add_aggregate_mma_launch(const Tensor& x, const Weight& weight,
 
 void bf16_linear_add_mma_launch(const Tensor& x, const Weight& weight, Tensor& residual,
                                 cudaStream_t stream) {
-    auto* data     = static_cast<__nv_bfloat16*>(residual.data);
     const auto p   = bf16_a16_operands(x, weight);
 #if defined(NINFER_SM8X_COMPAT)
     // sm_80/86/89 have no TMA: every TMA slot runs the cp.async 64x128 tile this fork used for
@@ -37,6 +36,7 @@ void bf16_linear_add_mma_launch(const Tensor& x, const Weight& weight, Tensor& r
             x, weight, residual, stream);
     };
 #else
+    auto* data     = static_cast<__nv_bfloat16*>(residual.data);
     const auto tma = [&]<class S>() {
         launch_bf16_a16_tma_mma<Bf16ScheduleInstance<S, 6144>>(
             p, LinearBf16Output{data, weight.n}, LinearResidualAddEpilogue{{data, weight.n}},

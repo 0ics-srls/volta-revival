@@ -143,6 +143,12 @@ __global__ void dequantise_row_to_int8(const std::uint8_t* __restrict__ codes,
     }
 }
 
+// The group sizes of the FP16 route's Q8_G32_FP16 and T2_G128_FP16 weights; the admission checks read
+// them on every architecture.
+constexpr int kQ8Group = 32;
+constexpr int kT2Group = 128;
+
+#if defined(NINFER_SM70) // kFp16Route: the weight kernels of the FP16 route, launched only there
 // The FP16 route's weight: one block per row, each thread turning eight packed codes (and their high
 // bits) into eight FP16 values code * group_scale, written as one 16-byte store. The row scale the
 // shared epilogues apply is 1.
@@ -238,7 +244,6 @@ __global__ void dequantise_fp8_row_to_fp16(const std::uint8_t* __restrict__ code
 // row, each thread turning eight int8 codes of one 32-value group into eight FP16 values
 // code * group_scale with one rounding (a code has 8 bits, FP16 11, so the product of an FP16 scale
 // and a code rounds once, relative 2^-12), written as one 16-byte store.
-constexpr int kQ8Group = 32;
 __global__ void dequantise_q8_row_to_fp16(const std::int8_t* __restrict__ codes,
                                           const __half* __restrict__ scales, int k,
                                           __half* __restrict__ out, float* __restrict__ row_scale) {
@@ -266,7 +271,6 @@ __global__ void dequantise_q8_row_to_fp16(const std::int8_t* __restrict__ codes,
 // one 32-bit word of sixteen 2-bit codes (00 = 0, 01 = +1, 11 = -1; t2_rowsplit_storage.cuh) of a
 // 128-value group into sixteen FP16 values code * group_scale, written as two 16-byte stores. Exact:
 // the product is +-scale or zero, and the scale is already binary16. The row scale is 1.
-constexpr int kT2Group = 128;
 __global__ void dequantise_t2_row_to_fp16(const std::uint32_t* __restrict__ codes,
                                           const __half* __restrict__ scales, int k,
                                           __half* __restrict__ out, float* __restrict__ row_scale) {
@@ -291,6 +295,7 @@ __global__ void dequantise_t2_row_to_fp16(const std::uint32_t* __restrict__ code
         *reinterpret_cast<uint4*>(o_row + w * 16 + 8) = *reinterpret_cast<const uint4*>(values + 8);
     }
 }
+#endif
 
 // The FP16 route's activations: one block per token, scaled by a power of two chosen so the token's
 // absmax lands in [2^13, 2^14) -- far inside FP16's range, so nothing overflows, and exact, so BF16's
@@ -597,7 +602,10 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
     auto* codes      = static_cast<const std::uint8_t*>(weight.qdata);
     auto* high       = static_cast<const std::uint8_t*>(weight.qhigh);
     auto* scales     = static_cast<const __half*>(weight.scales);
-    if constexpr (kFp16Route) {
+    // kFp16Route, as the preprocessor: a kernel template named only in a discarded if-constexpr branch is
+    // never instantiated, which nvcc reports (20281-D).
+#if defined(NINFER_SM70)
+    {
         auto* w16 = static_cast<__half*>(s.w);
         if (weight.qtype == QType::NVFP4) {
             dequantise_nvfp4_row_to_fp16<<<n, kThreads, 0, stream>>>(
@@ -619,7 +627,9 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
             dequantise_row_to_fp16<false><<<n, kThreads, 0, stream>>>(codes, nullptr, scales,
                                                                       groups, w16, s.row_scale);
         }
-    } else {
+    }
+#else
+    {
         auto* w8 = static_cast<std::int8_t*>(s.w);
         if (weight.qtype == QType::Q5_G64_FP16) {
             dequantise_row_to_int8<true><<<n, kThreads, 0, stream>>>(
@@ -629,6 +639,7 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
                 codes, nullptr, scales, groups, s.channel_scale, s.group_peak, w8, s.row_scale);
         }
     }
+#endif
     CUDA_CHECK(cudaGetLastError());
 }
 

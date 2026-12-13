@@ -316,12 +316,6 @@ __device__ __forceinline__ float ue4m3_half(std::uint32_t x) {
     return x == 0x7F ? 0.0F : value;
 }
 
-// n / d for n, d < 2^16 with magic = 0xFFFFFFFF / d + 1 (exact in that range); d = 1 has magic 0 and is n.
-__device__ __forceinline__ int quotient(int n, std::uint32_t magic) {
-    return magic == 0 ? n : static_cast<int>(__umulhi(static_cast<std::uint32_t>(n), magic));
-}
-__device__ __forceinline__ std::uint32_t magic_for(int d) { return d == 1 ? 0U : 0xFFFFFFFFU / static_cast<std::uint32_t>(d) + 1U; }
-
 // Activations in shared memory are stored with four pad floats after every 64 values: 16-byte aligned, and lanes
 // reading different 64-value blocks with 128-bit loads hit different banks.
 constexpr int kPaddedBlock = kNvfp4Values + 4;
@@ -367,8 +361,6 @@ __device__ __forceinline__ void stage_padded(const float* __restrict__ src, int 
         dst[(d >> 6) * kPaddedBlock + (d & 63)] = kCoherent ? __ldcg(src + d) : src[d];
     }
 }
-
-__device__ __forceinline__ float lane_of(const float4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 
 // One 36-byte NVFP4 block (4 ue4m3 half-scales, then 32 bytes of nibbles; byte j of sub-block s holds values j and
 // j + 8), as 9 words in shared memory, dotted with 64 staged activations.
@@ -749,7 +741,7 @@ gate_up_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const s
         __syncthreads();
         if (first >= b.inter) { return; }
         float dots[1][1];
-        rows.dot<1>(x, 0, lut, stage + warp * kStageWords, dots); // lane r: gate row r, lane kGateRows + r: up row r
+        rows.template dot<1>(x, 0, lut, stage + warp * kStageWords, dots); // lane r: gate row r, lane kGateRows + r: up row r
         const float dot = dots[0][0];
         const float up  = __shfl_down_sync(0xFFFFFFFFU, dot, kGateRows);
         const float scale = b.gate_up_scale != nullptr ? b.gate_up_scale[e] : 1.0F;
@@ -788,7 +780,7 @@ down_kernel(BankArgs b, const std::int32_t* __restrict__ ids, const float* __res
         __syncthreads();
         if (first >= b.hidden) { return; }
         float dots[1][1];
-        rows.dot<1>(a, 0, lut, stage + warp * kStageWords, dots);
+        rows.template dot<1>(a, 0, lut, stage + warp * kStageWords, dots);
         const float dot = dots[0][0];
         const float scale = b.down_scale != nullptr ? b.down_scale[e] : 1.0F;
         if (lane < kDownRows) { out[first + lane] = dot * scale; }
@@ -882,7 +874,7 @@ fused_experts_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, c
         __syncthreads();
         if (first < b.inter) {
             float dots[1][1];
-            rows.dot<1>(x, 0, lut, stage + warp * kStageWords, dots);
+            rows.template dot<1>(x, 0, lut, stage + warp * kStageWords, dots);
             const float dot = dots[0][0];
             const float up  = __shfl_down_sync(0xFFFFFFFFU, dot, kGateRows);
             const float scale = b.gate_up_scale != nullptr ? b.gate_up_scale[e] : 1.0F;
@@ -914,7 +906,7 @@ fused_experts_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, c
         __syncthreads();
         if (first < b.hidden) {
             float dots[1][1];
-            rows.dot<1>(x, 0, lut, stage + warp * kStageWords, dots);
+            rows.template dot<1>(x, 0, lut, stage + warp * kStageWords, dots);
             const float scale = b.down_scale != nullptr ? b.down_scale[e] : 1.0F;
             if (lane < kDownRows) { y[static_cast<std::int64_t>(entry) * b.hidden + first + lane] = dots[0][0] * scale; }
         }

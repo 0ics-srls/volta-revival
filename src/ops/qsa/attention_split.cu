@@ -75,13 +75,16 @@ struct Shared {
 };
 
 // Four signed INT8 codes (one word) to two FP16 pairs: bytes (sel) placed over the exponent of
-// 1024 after a bias of 128, then 1152 subtracted. Exact for every code.
+// 1024 after a bias of 128, then 1152 subtracted. Exact for every code. Only the tensor-core paths
+// use it: the sm_70 paths widen the codes with hmma8_widen_codes.
+#if !defined(NINFER_SM70)
 __device__ __forceinline__ unsigned codes_to_half2(unsigned biased, unsigned selector) {
     const unsigned raw = __byte_perm(biased, 0x64646464U, selector);
     __half2 h          = *reinterpret_cast<const __half2*>(&raw);
     h                  = __hsub2(h, __half2half2(__ushort_as_half(0x6480))); // 1152
     return *reinterpret_cast<const unsigned*>(&h);
 }
+#endif
 
 #if defined(NINFER_SM70)
 // Code byte k of a word already XORed with 0x80808080 (so the byte is code + 128) as an exact FP32:
@@ -159,8 +162,7 @@ __device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int 
         }
         *reinterpret_cast<uint2*>(lane < 16 ? &st.k_scale[token][0] : &st.v_scale[token][0]) = sc;
     }
-    return;
-#endif
+#else
     // Codes: 16 tokens x 256 B per plane = 256 chunks of 16 B per plane.
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -184,6 +186,7 @@ __device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int 
             cp_async_zfill<8>(&st.v_scale[token][0], planes.v_scale + offset, ok ? 8 : 0);
         }
     }
+#endif
 }
 
 template <int Stages, int kHq, int kHkv>

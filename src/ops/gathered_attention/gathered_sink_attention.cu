@@ -197,7 +197,9 @@ void launch_split(const Tensor& q, const Tensor& kv, const Tensor& idx, const Te
 
 // Columns from this many take the tensor-core kernel (D = 256 or 512, an Ampere or newer device): below
 // it a column's two head blocks cannot fill the card and the CUDA-core kernel's shares do better.
+#if !defined(NINFER_SM70)
 constexpr int kMmaMinColumns = 8;
+#endif
 
 bool tensor_core_route(int dim, int columns, const Tensor& kv) {
 #if defined(NINFER_SM70)

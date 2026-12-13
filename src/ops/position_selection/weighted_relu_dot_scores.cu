@@ -117,7 +117,9 @@ void launch(const Tensor& q, const Tensor& k, const Tensor& weights, const Tenso
 // Chunks of at least this many columns take the tensor-core kernel (16, 32 or 64 heads of a head
 // dimension of 64 to 256 whose A fragments fit the registers, an Ampere or newer device): below it the
 // eight columns of a block are mostly idle and the CUDA-core kernel's position tiles do better.
+#if !defined(NINFER_SM70)
 constexpr int kMmaMinColumns = 8;
+#endif
 
 template <int MT, int D>
 void launch_mma(const Tensor& q, const Tensor& k, const Tensor& weights, const Tensor& valid, float weight_scale,

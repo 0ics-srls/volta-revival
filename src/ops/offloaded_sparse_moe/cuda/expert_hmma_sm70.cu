@@ -36,6 +36,7 @@ bool enabled(bool cpu_assisted) {
 #endif
 }
 
+#if defined(NINFER_SM70) // the switches of the sm_70 kernels, read only by the sm_70 launch below
 // Jobs of at most this many columns take the warp kernels (marlin:: below): NINFER_SM70_MOE_EXPERT_MARLIN columns,
 // every job by default (they beat the block kernels at every width measured, 340 to 9100-token prefills); 0 turns
 // them off.
@@ -113,6 +114,7 @@ static int q6_rs_min_columns() {
     }();
     return cols;
 }
+#endif
 
 bool serves(QType gate_up, QType down) noexcept {
     const bool g = gate_up == QType::GGML_Q8_0 || gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||

@@ -121,7 +121,6 @@ struct HmmaTile {
     static constexpr int kWarpCols   = (kThreads / 32) / kWarpRows;
     static constexpr int kWarpN      = JobBN / kWarpCols;
     static constexpr int kFragN      = kWarpN / 16;
-    static constexpr int kFragments  = 2 * kFragN; // per warp
     static constexpr int kCLd        = JobBN + 4;  // floats
     static constexpr int kAPerThread = Rows * (kStepK / 8) / kThreads;
     static constexpr int kBPerThread = JobBN * (kStepK / 8) / kThreads;

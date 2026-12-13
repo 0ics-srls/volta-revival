@@ -42,6 +42,7 @@ struct Q8GdnSplitKConvEpilogue {
     template <class Output, int ActiveCols>
     __device__ __forceinline__ void apply_row(const Output&, int row, int,
                                               const float (&projected)[ActiveCols], int) const {
+        static_assert(kWholeCallTokens, "the conv reads the whole call's tokens from one row");
         if (row < 8192) {
             conv.store(row, projected);
         } else {

@@ -55,7 +55,8 @@ struct Q8SwiGluStreamSink {
             out[t * out_stride + row] = __float2bfloat16(silu(acc[0][t]) * acc[1][t]);
         }
     }
-    Q8SwiGluStreamSink with_token_offset(std::int32_t begin) const {
+    // A member template: not every architecture's build calls it, and an unused template is not reported.
+    template <class = void> Q8SwiGluStreamSink with_token_offset(std::int32_t begin) const {
         return {out + begin * out_stride, out_stride};
     }
 };

@@ -46,7 +46,7 @@ static_assert(kWarps % 4 == 0 && (kLaneDims == 1 || kLaneDims == 2 || kLaneDims 
 template <bool Fp16, int D> struct ValueLanes;
 template <> struct ValueLanes<true, 4> {
     using Word = uint2;
-    __device__ static void widen(Word w, float (&v)[4]) {
+    template <class = void> __device__ static void widen(Word w, float (&v)[4]) {
         const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
         const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
         v[0] = lo.x, v[1] = lo.y, v[2] = hi.x, v[3] = hi.y;
@@ -54,26 +54,26 @@ template <> struct ValueLanes<true, 4> {
 };
 template <> struct ValueLanes<true, 2> {
     using Word = __half2;
-    __device__ static void widen(Word w, float (&v)[2]) {
+    template <class = void> __device__ static void widen(Word w, float (&v)[2]) {
         const float2 f = __half22float2(w);
         v[0] = f.x, v[1] = f.y;
     }
 };
 template <> struct ValueLanes<true, 1> {
     using Word = __half;
-    __device__ static void widen(Word w, float (&v)[1]) { v[0] = __half2float(w); }
+    template <class = void> __device__ static void widen(Word w, float (&v)[1]) { v[0] = __half2float(w); }
 };
 template <> struct ValueLanes<false, 4> {
     using Word = float4;
-    __device__ static void widen(Word w, float (&v)[4]) { v[0] = w.x, v[1] = w.y, v[2] = w.z, v[3] = w.w; }
+    template <class = void> __device__ static void widen(Word w, float (&v)[4]) { v[0] = w.x, v[1] = w.y, v[2] = w.z, v[3] = w.w; }
 };
 template <> struct ValueLanes<false, 2> {
     using Word = float2;
-    __device__ static void widen(Word w, float (&v)[2]) { v[0] = w.x, v[1] = w.y; }
+    template <class = void> __device__ static void widen(Word w, float (&v)[2]) { v[0] = w.x, v[1] = w.y; }
 };
 template <> struct ValueLanes<false, 1> {
     using Word = float;
-    __device__ static void widen(Word w, float (&v)[1]) { v[0] = w; }
+    template <class = void> __device__ static void widen(Word w, float (&v)[1]) { v[0] = w; }
 };
 
 void require(bool condition, const char* op, const char* message) {

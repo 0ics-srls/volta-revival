@@ -193,7 +193,7 @@ inline void pack_lowbit_group(const std::int8_t* codes, const QuantSpec& spec,
     const int nib  = nibble_bytes_per_group(spec);
     const int high = high_bytes_per_group(spec);
     std::fill(nibble_out, nibble_out + nib, static_cast<std::uint8_t>(0));
-    if (high != 0) { std::fill(high_out, high_out + high, static_cast<std::uint8_t>(0)); }
+    if (high != 0 && high_out != nullptr) { std::fill(high_out, high_out + high, static_cast<std::uint8_t>(0)); }
     if (spec.bits == 8) {
         for (int i = 0; i < spec.group_size; ++i) {
             nibble_out[i] = static_cast<std::uint8_t>(codes[i]);

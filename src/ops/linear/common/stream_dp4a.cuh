@@ -97,7 +97,10 @@ __host__ __device__ constexpr std::int32_t stream_dp4a_chunk_k(std::int32_t k) {
            kStreamDp4aStageBudget) {
         ++parts;
     }
-    return std::min(k, div_up(div_up(k, parts), 256) * 256);
+    // A ternary rather than std::min: std::min is a host-only constexpr function, not callable from
+    // device code without --expt-relaxed-constexpr.
+    const std::int32_t rounded = div_up(div_up(k, parts), 256) * 256;
+    return k < rounded ? k : rounded;
 }
 
 // Bytes 0..3 of the result are the low bytes of a, b, c, d.

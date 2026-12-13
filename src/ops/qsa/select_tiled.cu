@@ -209,6 +209,7 @@ struct alignas(16) Sm70ScoreShared {
     int blocks_hi;
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 // as score_sm70_kernel's body, their only user
 // Scale normalized BF16 operands by 16 before conversion to preserve small values.
 // This experimental route can change ordering for nearly equal scores.
 __device__ __forceinline__ unsigned sm70_score_pair(unsigned bf16_pair) {
@@ -227,6 +228,7 @@ __device__ __forceinline__ void sm70_stage_score_chunk(__half* dst, const bf16* 
     if (src) { packed = sm70_score_chunk(load_vec<uint4>(src)); }
     *reinterpret_cast<uint4*>(dst) = packed;
 }
+#endif
 
 __global__ void __launch_bounds__(kScoreThreads, 2)
     score_sm70_kernel(const bf16* __restrict__ index_q, const std::int32_t* __restrict__ positions,

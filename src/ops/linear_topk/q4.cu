@@ -85,7 +85,8 @@ struct Q4DraftTopKSink {
             }
         }
     }
-    Q4DraftTopKSink with_token_offset(std::int32_t begin) const {
+    // A member template: not every architecture's build calls it, and an unused template is not reported.
+    template <class = void> Q4DraftTopKSink with_token_offset(std::int32_t begin) const {
         Q4DraftTopKSink sink = *this;
         sink.column0 += begin;
         return sink;

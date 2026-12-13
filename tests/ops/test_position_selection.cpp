@@ -216,9 +216,9 @@ std::vector<std::int32_t> top_oracle(const TopCase& c) {
         std::vector<int> order(n);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return row[a] > row[b]; }); // equal scores keep position order
-        std::vector<int> chosen(order.begin(), order.begin() + m);
-        std::sort(chosen.begin(), chosen.end());
-        for (int i = 0; i < m; ++i) { out[static_cast<std::size_t>(s) * c.k + i] = chosen[i] + c.offset; }
+        order.resize(static_cast<std::size_t>(m)); // the m chosen, in place (a copy of a prefix trips g++ 13's -Wfree-nonheap-object)
+        std::sort(order.begin(), order.end());
+        for (int i = 0; i < m; ++i) { out[static_cast<std::size_t>(s) * c.k + i] = order[i] + c.offset; }
     }
     return out;
 }

@@ -1327,8 +1327,7 @@ __global__ void __launch_bounds__(kThreads)
                     }
                 }
             }
-            continue;
-        }
+        } else { // not kHalfRows: an else rather than a continue, so the loop below is not unreachable code
         for (int half = 0; half < 2; ++half) {
             if constexpr (!kDownInPlaceFor<D>) {
                 if (half == 0) {
@@ -1367,6 +1366,7 @@ __global__ void __launch_bounds__(kThreads)
                 }
             }
         }
+        } // not kHalfRows
     }
 }
 

@@ -31,12 +31,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_s
     const int token0       = token_offset + static_cast<int>(blockIdx.y) * kBlockTokens;
     const auto destination = linear_output_tile<Schedule::kBlockRows>(output, row0);
 
+#if !defined(NINFER_SM70) // the ldmatrix fragment offsets: the sm_70 path reads its own rows (compute_group)
     const int a_matrix     = lane >> 3;
     const int a_inner_row  = lane & 7;
     const int a_row_offset = a_inner_row + ((a_matrix & 1) << 3);
     const int a_col_offset = (a_matrix >> 1) << 3;
     const int b_inner_row  = lane & 7;
     const int b_k_offset   = ((lane >> 3) & 1) << 3;
+#endif
     const int warp_k0      = warp * kMmaK;
 
     constexpr int kFragments   = Schedule::kMmaRows * kTokenMmas;
@@ -87,7 +89,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_s
         // rows (mi 16 + gid + 8 rh) and tokens (ni 8 + 2 lid + j), 16 bytes per 8-value chunk, and runs
         // each output's FMAs in the emulated m16n8k16's order (per k16 step, for tp = 0..3: k = 2 tp,
         // 2 tp + 1, 2 tp + 8, 2 tp + 9). Same operands, same order: bit for bit the emulated mma.
-        if constexpr (true) {
+        {
             const auto chunk = [&](const __nv_bfloat16* tile, int row, int col) {
                 return *reinterpret_cast<const uint4*>(&tile[row * kBlockK + bf16_mma_shared_col<Schedule>(row, col)]);
             };
@@ -134,9 +136,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_s
                     }
                 }
             }
-            return;
         }
-#endif
+#else
 #pragma unroll
         for (int k_step = 0; k_step < kMmaK / 16; ++k_step) {
 #pragma unroll
@@ -161,6 +162,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_s
                 }
             }
         }
+#endif
     };
 
 #pragma unroll

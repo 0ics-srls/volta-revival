@@ -185,9 +185,11 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool vali
     cp_async_zfill_mem<16>(dst, src, valid ? 16 : 0);
 }
 
+#if !defined(NINFER_SM70) // the sm_70 path stages the scales with plain loads
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, bool valid) {
     cp_async_zfill_mem<4, Cache::ca>(dst, src, valid ? 4 : 0);
 }
+#endif
 
 __device__ __forceinline__ void cp_commit() { cp_commit_mem(); }
 __device__ __forceinline__ void cp_wait_all() { cp_wait_mem<0>(); }
@@ -788,6 +790,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                     for (int nt = 0; nt < kNt; ++nt) {
                         int lo[kT][4], hi[kT][4];
 #if defined(NINFER_SM70)
+                        (void)hi; // the one-multiplier formats read lo only
                         int4 xc[2][2]; // [j][half]
 #pragma unroll
                         for (int j = 0; j < 2; ++j) {
