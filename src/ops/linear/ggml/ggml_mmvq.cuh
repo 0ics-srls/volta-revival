@@ -307,9 +307,10 @@ void launch_mmvq_swiglu_instance(const std::uint8_t* w, const __nv_bfloat16* gat
 }
 
 // Two matrices of one input in one launch (linear_pair): CTAs [0, first_ctas) compute the first
-// ([n1, K]), the rest the second ([n2, K]), each with the single kernel's body.
-template <QType F1, QType F2, int K, int T, int LanesOverride = 0>
-__global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
+// ([n1, K]), the rest the second ([n2, K]), each with the single kernel's body. Threads only sets how
+// many rows a CTA holds: a row's arithmetic is the body's at any CTA size.
+template <QType F1, QType F2, int K, int T, int Threads = kMmvqThreads>
+__global__ void __launch_bounds__(Threads, kMmvqMinBlocks)
     ggml_mmvq_pair_kernel(const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w2,
                           const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out1,
                           __nv_bfloat16* __restrict__ out2, int n1, int n2, int first_ctas) {
@@ -318,14 +319,14 @@ __global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
     if constexpr (F1 == F2) {
         // One copy of the body (half the code; see mmvq_body): the CTA picks its matrix's operands.
         const bool second = cta >= first_ctas;
-        mmvq_body<F1, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+        mmvq_body<F1, K, T, false, __nv_bfloat16, Threads>(
             second ? w2 : w1, x, second ? out2 : out1, second ? n2 : n1, second ? cta - first_ctas : cta,
             second ? static_cast<int>(gridDim.x) - first_ctas : first_ctas, smem);
     } else if (cta < first_ctas) {
-        mmvq_body<F1, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+        mmvq_body<F1, K, T, false, __nv_bfloat16, Threads>(
             w1, x, out1, n1, cta, first_ctas, smem);
     } else {
-        mmvq_body<F2, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+        mmvq_body<F2, K, T, false, __nv_bfloat16, Threads>(
             w2, x, out2, n2, cta - first_ctas, static_cast<int>(gridDim.x) - first_ctas, smem);
     }
 }
@@ -396,29 +397,31 @@ void launch_mmvq_pair_instance(const std::uint8_t* w1, const std::uint8_t* w2, c
     });
     const int needed1 = (n1 + kRowsCta - 1) / kRowsCta, needed2 = (n2 + kRowsCta - 1) / kRowsCta;
 #if defined(NINFER_SM70)
-    // For small Q8_0 K=2048 pairs (e.g. shared_gate + shared_up: [512, 512, 2048]), default kLanes=16
-    // launches only 64 CTAs on 80 SMs (20% of Volta idle!). Switching to kLanes=32 (kRowsCta=8, kSubsLane=2)
-    // launches 128 CTAs across all 80 SMs with half the sequential DP4A iterations per row!
+    // For small Q8_0 K=2048 pairs (e.g. shared_gate + shared_up: [512, 512, 2048]) the default 256-thread
+    // CTAs (16 rows each) launch only 64 CTAs on 80 SMs. Half-size CTAs (8 rows each) launch 128 with the
+    // same 16 lanes per row: the bits of every other width (ggml_q8_hmma reproduces the 16 lanes), so a
+    // verify column equals its one-column decode. 32 lanes per row here gave the decode other bits.
     if constexpr (F1 == QType::GGML_Q8_0 && F2 == QType::GGML_Q8_0 && K == 2048 && T <= 4) {
         if (needed1 + needed2 < 80) {
-            constexpr int kWideRowsCta = kMmvqWarps; // 32 lanes/row -> 1 row/warp -> 8 rows/CTA
-            const int w1_ctas = (n1 + kWideRowsCta - 1) / kWideRowsCta;
-            const int w2_ctas = (n2 + kWideRowsCta - 1) / kWideRowsCta;
-            const int w_res   = cuda_device_value_once([] {
-                auto kernel = ggml_mmvq_pair_kernel<F1, F2, K, T, 32>;
+            constexpr int kHalfThreads = kMmvqThreads / 2;
+            constexpr int kHalfRowsCta = kRowsCta / 2;
+            const int h1_ctas = (n1 + kHalfRowsCta - 1) / kHalfRowsCta;
+            const int h2_ctas = (n2 + kHalfRowsCta - 1) / kHalfRowsCta;
+            const int h_res   = cuda_device_value_once([] {
+                auto kernel = ggml_mmvq_pair_kernel<F1, F2, K, T, kHalfThreads>;
                 int device = 0, sms = 0, per_sm = 0;
                 cudaGetDevice(&device);
                 cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kMmvqThreads, kShared);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kHalfThreads, kShared);
                 return sms * (per_sm > 0 ? per_sm : 1);
             });
-            const int ws1 = n1 == n2 ? std::max(1, w_res / 2)
-                                     : static_cast<int>(static_cast<long long>(w_res) * n1 / (n1 + n2));
-            const int we1 = std::max(1, std::min(w1_ctas, ws1));
-            const int we2 = n1 == n2 ? we1 : std::max(1, std::min(w2_ctas, w_res - we1));
-            ggml_mmvq_pair_kernel<F1, F2, K, T, 32>
-                <<<we1 + we2, kMmvqThreads, kShared, stream>>>(w1, w2, x, out1, out2, n1, n2, we1);
-            mmvq_check(cudaGetLastError(), "pair wide launch");
+            const int hs1 = n1 == n2 ? std::max(1, h_res / 2)
+                                     : static_cast<int>(static_cast<long long>(h_res) * n1 / (n1 + n2));
+            const int he1 = std::max(1, std::min(h1_ctas, hs1));
+            const int he2 = n1 == n2 ? he1 : std::max(1, std::min(h2_ctas, h_res - he1));
+            ggml_mmvq_pair_kernel<F1, F2, K, T, kHalfThreads>
+                <<<he1 + he2, kHalfThreads, kShared, stream>>>(w1, w2, x, out1, out2, n1, n2, he1);
+            mmvq_check(cudaGetLastError(), "pair half-CTA launch");
             return;
         }
     }

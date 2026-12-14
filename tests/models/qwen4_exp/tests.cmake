@@ -41,10 +41,14 @@ ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
+# GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT): under ctest the chat fixture,
+# prefilled once and again with its last 4 tokens decoded one call each; the last decode's top token
+# must equal the single prefill's. Run by hand it takes any token list and its taps.
 ninfer_add_test(ninfer_qwen4_exp_forward_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward_real.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_ops ninfer_perplexity_evaluation ninfer_core)
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_ops ninfer_perplexity_evaluation ninfer_core
+  TEST_ARGS "@${PROJECT_SOURCE_DIR}/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids" --decode 4)
 set_tests_properties(ninfer_qwen4_exp_forward_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): verification reproduces one-column
@@ -126,19 +130,36 @@ set_tests_properties(ninfer_qwen4_exp_nvme_tier_test PROPERTIES SKIP_RETURN_CODE
 # --bench, the decode measurements.
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT): two lanes through the public
 # Engine (--exact: every request's greedy ids against the same request on a one-lane Engine, with
-# the context cache and a cancelled lane; --bench: requests in flight at once). Standalone: a script
-# runs it by path with its own arguments.
+# the context cache and a cancelled lane; --bench: requests in flight at once). Under ctest --exact;
+# standalone, so a script runs it by path with its own arguments.
 ninfer_add_test(ninfer_qwen4_exp_lanes_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lanes_real.cpp"
   STANDALONE
-  LIBRARIES ninfer_engine ninfer_artifact ninfer_core)
-set_tests_properties(ninfer_qwen4_exp_lanes_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  LIBRARIES ninfer_engine ninfer_artifact ninfer_core
+  TEST_ARGS --exact)
+# NINFER_NGRAM_COLD_RAMP=0, as the release runs it: on sm_70 the prefill's FP16 tensor-core expert kernels are chosen
+# by call and job width, so a prompt read as the cold ramp's three calls and as one call differs in rounding (not a
+# wrong result; RELEASE_NOTES_0.24.0-v100-qwen4.1.md). The ramp off keeps each prompt's calls the same on one lane
+# and on two, and the test on what it is for: a lane, the context cache or a cancellation changing another's ids.
+set_tests_properties(ninfer_qwen4_exp_lanes_real_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_NGRAM_COLD_RAMP=0")
 
 ninfer_add_test(ninfer_qwen4_exp_engine_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_ops ninfer_core)
-set_tests_properties(ninfer_qwen4_exp_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# NINFER_SM70_MOE_EXPERT_HMMA=0: the placement gates compare a full expert cache with a small, evicting one, whose
+# prefill calls and expert jobs have other widths. On sm_70 the FP16 tensor-core expert kernels are chosen by those
+# widths and round differently (not a wrong result; RELEASE_NOTES_0.24.0-v100-qwen4.1.md), so the gates run on the
+# canonical route, where the placement alone can change an id. The tensor-core route runs in the --cache variant below.
+set_tests_properties(ninfer_qwen4_exp_engine_real_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_SM70_MOE_EXPERT_HMMA=0")
+
+# GPU, real artifact (skips otherwise): the engine test's --cache mode in the shipped configuration, as the release
+# verifies it: the context cache's exact hit, resume and cancellation against the cold run.
+ninfer_add_test_variant(ninfer_qwen4_exp_engine_cache_real_test
+  ninfer_qwen4_exp_engine_real_test --cache)
+set_tests_properties(ninfer_qwen4_exp_engine_cache_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP
@@ -221,7 +242,11 @@ set_tests_properties(ninfer_qwen4_exp_cpu_verify_misses_test PROPERTIES SKIP_RET
 ninfer_add_test_variant(ninfer_qwen4_exp_prefill_cpu_share_test
   ninfer_qwen4_exp_engine_real_test --prefill-cpu-share-exact --expert-cache-mib 4096
           --prompt-lengths 300,1024,2048)
-set_tests_properties(ninfer_qwen4_exp_prefill_cpu_share_test PROPERTIES SKIP_RETURN_CODE 77)
+# NINFER_SM70_MOE_EXPERT_HMMA=0: the CPU's experts are the canonical sums; on sm_70 the GPU-only prefill they are
+# compared with would run the FP16 tensor-core expert kernels, which round differently (not a wrong result;
+# RELEASE_NOTES_0.24.0-v100-qwen4.1.md). On the canonical route the share alone can change an id.
+set_tests_properties(ninfer_qwen4_exp_prefill_cpu_share_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_SM70_MOE_EXPERT_HMMA=0")
 
 # GPU, real artifact (skips otherwise): ngram_flag_wait_matches_split, the engine test's
 # --ngram-flag-wait-exact mode. Greedy ids with --ngram-flag-wait (each decode round one graph whose

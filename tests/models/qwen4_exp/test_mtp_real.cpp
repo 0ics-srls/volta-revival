@@ -477,6 +477,79 @@ void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume*
         seq_state.push_back(download<std::uint8_t>(h.state.p, h.state_bytes));
     }
     const auto state_bytes0 = download<std::uint8_t>(state0.p, h.state_bytes);
+    // Where a verification column first leaves the decode's: the per-layer taps of the W one-column calls and of the
+    // W-column call, compared in layer order (mixer input and output, routes, MoE input and output, residual).
+    bool diagnosed = false;
+    const auto diagnose = [&](std::int32_t W, std::int32_t column) {
+        const std::size_t L = c.num_hidden_layers, H = c.hidden_size;
+        const std::size_t K = c.moe ? c.moe->top_k : 0;
+        struct Taps {
+            DeviceBuffer buffer;
+            std::vector<Tensor> io[6]; // mixer in, mixer out, routes, MoE in, MoE out, residual
+            ex::ForwardTap tap;
+        };
+        const auto make_taps = [&](std::int32_t n) {
+            const std::size_t widths[6] = {H * 2, H * 2, K * 4, H * 2, H * 2, Wr * 2};
+            std::size_t per_layer       = 0;
+            for (const std::size_t w : widths) { per_layer += align256(w * n); }
+            auto t    = std::make_unique<Taps>();
+            t->buffer = DeviceBuffer(L * per_layer);
+            t->buffer.fill(0);
+            auto* p   = static_cast<std::byte*>(t->buffer.p);
+            for (std::size_t l = 0; l < L; ++l) {
+                for (int kind = 0; kind < 6; ++kind) {
+                    const DType type     = kind == 2 ? DType::I32 : DType::BF16;
+                    const std::size_t rows = widths[kind] / (kind == 2 ? 4 : 2);
+                    t->io[kind].emplace_back(p, type, std::initializer_list<std::int32_t>{dim(rows), n});
+                    p += align256(widths[kind] * n);
+                }
+            }
+            t->tap = ex::ForwardTap{&t->io[5], K > 0 ? &t->io[2] : nullptr, &t->io[0], &t->io[1], &t->io[3], &t->io[4]};
+            return t;
+        };
+        const auto column_bytes = [&](const Taps& t, int kind, std::size_t l, std::int32_t j) {
+            const Tensor& x       = t.io[kind][l];
+            const std::size_t row = x.bytes() / static_cast<std::size_t>(x.ne[1]);
+            return download<std::uint8_t>(static_cast<const std::byte*>(x.data) + row * j, row);
+        };
+        std::vector<std::unique_ptr<Taps>> decode_taps;
+        restore(true);
+        for (std::int32_t j = 0; j <= column; ++j) {
+            auto call = make_call(c, volume, tokens, prompt + j, 1, false);
+            decode_taps.push_back(make_taps(1));
+            Tensor out(logits.p, DType::FP32, {dim(V), 1});
+            h.forward->run(call.batch, out, &decode_taps.back()->tap);
+            device.synchronize();
+        }
+        restore(true);
+        const ex::ForwardVerify view = h.verify_view(W);
+        auto call                    = make_call(c, volume, tokens, prompt, W, true);
+        call.batch.verify            = &view;
+        CUDA_CHECK(cudaMemcpyAsync(h.tail_copies, h.tails, c.attention_layers * align256(h.tail_bytes),
+                                   cudaMemcpyDeviceToDevice, s));
+        auto verify_taps = make_taps(W);
+        Tensor out(logits.p, DType::FP32, {dim(V), W});
+        h.forward->run(call.batch, out, &verify_taps->tap);
+        device.synchronize();
+        const char* names[6] = {"mixer input", "mixer output", "routes", "MoE input", "MoE output", "residual"};
+        for (std::size_t l = 0; l < L; ++l) {
+            for (int kind = 0; kind < 6; ++kind) {
+                if (kind == 2 && K == 0) { continue; }
+                const auto want = column_bytes(*decode_taps[static_cast<std::size_t>(column)], kind, l, 0);
+                const auto got  = column_bytes(*verify_taps, kind, l, column);
+                if (want != got) {
+                    std::size_t differing = 0;
+                    for (std::size_t i = 0; i < want.size(); ++i) { differing += want[i] != got[i] ? 1 : 0; }
+                    std::printf("  W=%d column %d first leaves the decode at layer %zu (%s), %zu of %zu bytes differ\n",
+                                W, column, l, names[kind], differing, want.size());
+                    restore(true);
+                    return;
+                }
+            }
+        }
+        std::printf("  W=%d column %d: every tap equals the decode's\n", W, column);
+        restore(true);
+    };
     for (const std::int32_t W : {2, 3, 5, 8, 5, 7}) {
         restore(true);
         const ex::ForwardVerify view = h.verify_view(W);
@@ -491,12 +564,18 @@ void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume*
         const auto got_logits   = download<float>(logits.p, V * W);
         const auto got_residual = download<std::uint16_t>(h.residuals.data, Wr * W);
         bool logits_equal = true, residual_equal = true;
+        std::int32_t first_differing = -1;
         for (std::int32_t j = 0; j < W; ++j) {
             const bool l = std::memcmp(got_logits.data() + V * j, seq_logits[j].data(), V * 4) == 0;
             const bool r = std::memcmp(got_residual.data() + Wr * j, seq_residual[j].data(), Wr * 2) == 0;
             if (!l || !r) { std::printf("  W=%d column %d differs:%s%s\n", W, j, l ? "" : " logits", r ? "" : " residual"); }
+            if ((!l || !r) && first_differing < 0) { first_differing = j; }
             logits_equal   = logits_equal && l;
             residual_equal = residual_equal && r;
+        }
+        if (first_differing >= 0 && !diagnosed) {
+            diagnosed = true;
+            diagnose(W, first_differing);
         }
         expect(logits_equal, "W=" + std::to_string(W) + ": every column's logits equal the one-column decode's");
         expect(residual_equal, "W=" + std::to_string(W) + ": every column's final residual equals the decode's");
