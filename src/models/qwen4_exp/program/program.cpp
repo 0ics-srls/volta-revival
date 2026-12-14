@@ -1274,7 +1274,7 @@ public:
             if (options_.gdn_async_commit) { fold_stream_ = std::make_unique<GdnFoldStream>(); }
         }
 
-        if (plan_.bytes.cpu_misses != 0 && !options_.partial_ram_residency) { start_cpu_misses(); }
+        if (plan_.bytes.cpu_misses != 0 && !options_.partial_ram_residency) { start_miss_service(); }
         allocated += plan_.bytes.cpu_misses;
         if (plan_.bytes.ngram_flag_wait != 0) { start_ngram_flag(); }
         allocated += plan_.bytes.ngram_flag_wait;
@@ -1309,7 +1309,7 @@ public:
         }
         allocated += plan_.bytes.residency;
         // Partial RAM residency: the CPU miss service reads the residency's host slot tables.
-        if (options_.partial_ram_residency && plan_.bytes.cpu_misses != 0) { start_cpu_misses(); }
+        if (options_.partial_ram_residency && plan_.bytes.cpu_misses != 0) { start_miss_service(); }
         // --spec dflash2: the drafter is built after the forward (it writes taps through it), so its VRAM is held
         // here, before the expert cache takes what is left, and handed back just before the drafter allocates it.
         if (plan_.bytes.dflash2 != 0) {
@@ -1479,7 +1479,7 @@ public:
                 experts.host_slots.push_back(residency_->host_slot_table(l));
             }
         }
-        if (cpu_misses_) {
+        if (miss_service_) {
             // --cpu-verify-misses: verification calls hand misses to the service; --prefill-cpu-share:
             // prefill and forced-token calls hand it their share. A timed-out wait reports to the
             // error word, which every verification round and prefill call checks. Both channels use
@@ -1505,7 +1505,7 @@ public:
                 diagnostic("verification misses: bypassed on full VRAM expert cache (avoids dead cpu_plan/cpu_wait launches; set NINFER_FULL_CACHE_CPU_VERIFY=1 to force)");
             }
             for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
-                ops::MoeCpuChannel channel = cpu_misses_->channel(static_cast<int>(l));
+                ops::MoeCpuChannel channel = miss_service_->channel(static_cast<int>(l));
                 if (enable_cpu_verify) {
                     ops::MoeCpuChannel verify = channel;
                     verify.max_jobs           = slow_link ? p.verify_jobs_slow_link : p.verify_jobs;
@@ -1616,12 +1616,12 @@ public:
             (void)cudaStreamDestroy(endpoint_stream_);
         }
         if (endpoint_staged_ != nullptr) { (void)cudaEventDestroy(endpoint_staged_); }
-        if (cpu_misses_) {
+        if (miss_service_) {
             // The service outlives the forward (declared before it) and stops after this
             // synchronization, when no call can be waiting for it.
             try {
-                diagnostic("cpu miss service: " + std::to_string(cpu_misses_->served_requests()) + " requests, " +
-                           std::to_string(cpu_misses_->served_experts()) + " experts served on the CPU");
+                diagnostic("cpu miss service: " + std::to_string(miss_service_->served_requests()) + " requests, " +
+                           std::to_string(miss_service_->served_experts()) + " experts served on the CPU");
             } catch (...) {}
         }
         if (residency_ && residency_->partial()) {
@@ -1807,7 +1807,7 @@ public:
     // --cpu-verify-misses or --prefill-cpu-share: the CPU miss service over the text model's expert
     // banks (the CPU reads each bank's host address), its buffers sized for both uses, and the zeroed
     // error word, through its device address.
-    void start_cpu_misses() {
+    void start_miss_service() {
         const CpuMissPlan p = plan_cpu_misses(options_);
         std::vector<ops::offloaded_moe::CpuMissService::Layer> layers;
         for (const auto& bank : parameters_.model.expert_banks()) {
@@ -1842,7 +1842,7 @@ public:
         }
         cpu_error_device_ = static_cast<std::uint32_t*>(mapped);
         cpu_error_word_   = CpuErrorWord(static_cast<std::uint32_t*>(cpu_error_->data()));
-        cpu_misses_       = std::make_unique<ops::offloaded_moe::CpuMissService>(std::move(layers), o);
+        miss_service_     = std::make_unique<ops::offloaded_moe::CpuMissService>(std::move(layers), o);
     }
 
     // --ngram-flag-wait: the mapped flag (line 0) and error word (line 1), zeroed, their device
@@ -1941,7 +1941,7 @@ public:
     // service whose thread has failed never answers again (each layer's wait would time out), so
     // rounds decode plain from then on; the output is the same.
     bool cpu_verify_failed() noexcept {
-        if (!options_.cpu_verify_misses || !cpu_misses_) { return false; }
+        if (!options_.cpu_verify_misses || !miss_service_) { return false; }
         const std::string why = cpu_service_failure();
         if (why.empty()) { return false; }
         if (!cpu_verify_off_reported_) {
@@ -1956,7 +1956,7 @@ public:
     // CPU. Once the service thread has failed (it never answers again) prefill stays on the GPU, with
     // the same output; a one-time diagnostic says so.
     bool prefill_cpu_share_live() noexcept {
-        if (options_.prefill_cpu_share_num == 0 || !cpu_misses_) { return false; }
+        if (options_.prefill_cpu_share_num == 0 || !miss_service_) { return false; }
         const std::string why = cpu_service_failure();
         if (why.empty()) { return true; }
         if (!prefill_share_off_reported_) {
@@ -1969,9 +1969,9 @@ public:
 
     // Why the CPU miss service's thread stopped serving; empty while it serves (or without one).
     std::string cpu_service_failure() const noexcept {
-        if (!cpu_misses_) { return {}; }
+        if (!miss_service_) { return {}; }
         try {
-            return cpu_misses_->failure();
+            return miss_service_->failure();
         } catch (...) {
             return "unknown";
         }
@@ -1990,7 +1990,7 @@ public:
     // throws: its lane is released, nothing is committed and the request ends with an error. The word
     // is cleared for the next call.
     void check_cpu_misses(const char* flag, const char* call) {
-        if (!cpu_misses_) { return; }
+        if (!miss_service_) { return; }
         const std::uint32_t failed = cpu_error_word_.take();
         if (failed == 0) { return; }
         release_lane();
@@ -8043,7 +8043,7 @@ private:
     // --cpu-verify-misses or --prefill-cpu-share: the CPU miss service (its thread runs for the
     // Program's life; declared before the forward and the graphs so it is destroyed after them, once
     // the destructor has synchronized) and the mapped error word its calls' waits report to.
-    std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_misses_;
+    std::unique_ptr<ops::offloaded_moe::MissService> miss_service_;
     std::optional<PinnedHostBuffer> cpu_error_; // set only with either option
     std::uint32_t* cpu_error_device_ = nullptr;
     bool cpu_verify_off_reported_    = false;

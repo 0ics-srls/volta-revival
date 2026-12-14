@@ -473,6 +473,25 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
 
 namespace offloaded_moe {
 
+// What answers the requests moe_experts publishes for the experts the GPU hands off: the mapped request of each of
+// its MoeCpuChannels is served with the experts' BF16 outputs and the request's sequence. Contract: the outputs equal
+// the GPU's bit for bit, and the service outlives every call that uses its channels; its destructor runs only when no
+// call is pending.
+class MissService {
+public:
+    MissService()                              = default;
+    virtual ~MissService()                     = default;
+    MissService(const MissService&)            = delete;
+    MissService& operator=(const MissService&) = delete;
+
+    // Layer `layer`'s channel. Channels of one service share its buffers, so their calls must not overlap.
+    [[nodiscard]] virtual MoeCpuChannel channel(int layer) const = 0;
+    [[nodiscard]] virtual std::uint64_t served_requests() const noexcept = 0;
+    [[nodiscard]] virtual std::uint64_t served_experts() const noexcept  = 0;
+    // Why the service stopped serving; empty while it serves.
+    [[nodiscard]] virtual std::string failure() const = 0;
+};
+
 // The host side of CPU-served misses: a service thread watches the mapped request that moe_experts
 // publishes, computes the requested experts with a CpuExpertTeam (the service thread is worker 0)
 // from the layers' pinned banks, writes the BF16 outputs to mapped memory and answers with the
@@ -481,7 +500,7 @@ namespace offloaded_moe {
 // The service owns its mapped channel buffers and one 4-byte device counter, allocated at
 // construction. It must outlive every call that uses its channels, and its destructor must run only
 // when no call is pending.
-class CpuMissService {
+class CpuMissService : public MissService {
 public:
     struct Layer {
         const std::uint8_t* records = nullptr; // pinned host bank, record_stride apart
@@ -505,7 +524,7 @@ public:
     };
 
     CpuMissService(std::vector<Layer> layers, Options options);
-    ~CpuMissService();
+    ~CpuMissService() override;
     CpuMissService(const CpuMissService&)            = delete;
     CpuMissService& operator=(const CpuMissService&) = delete;
 
@@ -513,14 +532,14 @@ public:
     // max_columns (never above the options, which size the buffers) and choose its rule
     // (pcie_divisor, or share_num / share_den); channels of one service share its buffers, so their
     // calls must not overlap (calls in stream order, each wait before the next call's plan).
-    [[nodiscard]] MoeCpuChannel channel(int layer) const;
-    [[nodiscard]] std::uint64_t served_requests() const noexcept;
-    [[nodiscard]] std::uint64_t served_experts() const noexcept;
+    [[nodiscard]] MoeCpuChannel channel(int layer) const override;
+    [[nodiscard]] std::uint64_t served_requests() const noexcept override;
+    [[nodiscard]] std::uint64_t served_experts() const noexcept override;
     // The experts every service of this process has computed since it started (tests and
     // diagnostics that cannot reach the service itself).
     [[nodiscard]] static std::uint64_t process_served_experts() noexcept;
     // Why the service thread stopped serving; empty while it serves.
-    [[nodiscard]] std::string failure() const;
+    [[nodiscard]] std::string failure() const override;
 
     struct Impl;
 
