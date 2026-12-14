@@ -178,7 +178,10 @@ def run_decode_set(client, out, a):
         messages = [{"role": "user", "content": prompt}]
         client.chat(messages, 256)  # the first answer warms the prompt up
         r = client.chat(messages, 256)
-        log(out, {"phase": "decode-set", "prompt": index, "completion": r["completion"], "decode_tps": r["decode_tps"]})
+        record = {"phase": "decode-set", "prompt": index, "completion": r["completion"], "decode_tps": r["decode_tps"]}
+        if a.keep_text:
+            record["text"] = r["text"]
+        log(out, record, keep_text=a.keep_text)
 
 
 def run_decode_ctx(client, out, a):
@@ -215,8 +218,9 @@ def gpu(index):
         return {}
 
 
-def log(out, record):
-    record.pop("text", None)
+def log(out, record, keep_text=False):
+    if not keep_text:
+        record.pop("text", None)
     out.write(json.dumps(record) + "\n")
     out.flush()
     print(json.dumps(record), flush=True)
@@ -360,6 +364,8 @@ def main():
     p.add_argument("--sessions", default="1,2", help="multi: session counts")
     p.add_argument("--lengths", default="2048,30000,121000", help="multi: prompt lengths in tokens")
     p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--keep-text", action="store_true",
+                   help="decode-set: keep each answer's text in its record (to compare greedy outputs between runs)")
     p.add_argument("--ctx", default="2k,8k,30k,60k,121k,261k,512k", help="decode-ctx: context lengths")
     p.add_argument("--ctx-trials", type=int, default=2, help="decode-ctx: answers per edit/code/math/story case")
     p.add_argument("--ctx-set", type=int, default=24, help="decode-ctx: how many of the 24 varied prompts")
