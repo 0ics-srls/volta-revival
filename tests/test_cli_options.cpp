@@ -283,7 +283,7 @@ int main() {
                                        "--lookup-ngram", "5"});
                       }) && help.find("--lookup-ngram") == std::string::npos,
                       "CLI still accepts or advertises the removed --lookup-ngram");
-    // N-gram copy drafting: off by default, 15 is the only window, and it rides DFlash2.
+    // N-gram copy drafting: off by default, 15 is the only window, and it rides DFlash2 or MTP.
     failures += check(route_defaults.speculative.ngram_draft_tokens == 0 &&
                           route_defaults.speculative.ngram_min_match == 12,
                       "n-gram copy drafting is on by default or its minimum match moved");
@@ -301,15 +301,18 @@ int main() {
                           }),
                           "CLI accepted an n-gram copy window other than 0 or 15");
     }
+    // Qwen4-35B-A3B copies beside its MTP drafter too (docs/cli.md); without a drafter there is nothing to ride.
+    const ninfer::cli::Options ngram_mtp =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "mtp", "--draft-tokens", "3",
+               "--ngram-draft-tokens", "15"});
+    failures += check(ngram_mtp.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
+                          ngram_mtp.speculative.ngram_draft_tokens == 15,
+                      "CLI refused n-gram copy drafting beside MTP");
     failures += check(rejects([] {
-                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
-                                       "mtp", "--draft-tokens", "3", "--ngram-draft-tokens",
-                                       "15"});
-                      }) && rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
                                        "--ngram-draft-tokens", "15"});
                       }),
-                      "CLI accepted n-gram copy drafting without DFlash2");
+                      "CLI accepted n-gram copy drafting without DFlash2 or MTP");
     failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
                                        "--ngram-min-match", "3"});

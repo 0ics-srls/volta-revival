@@ -91,8 +91,9 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 #if defined(NINFER_SM70)
         // Column-exact fallback for Q8_0 shapes outside ggml_q8_hmma (e.g. K = 512 shared_down) at
         // verify widths 9..16: chunk into slices of kGgmlDecodeMaxTokens using ggml_mmvq so every
-        // column matches T = 1 bit-for-bit without needing Q8_1 workspace.
-        if (!decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlQ8HmmaMaxTokens) {
+        // column matches T = 1 bit-for-bit without needing Q8_1 workspace. Above kGgmlDecodeMaxTokens the
+        // decode-MMA policy has no route of its own and takes this one too, as AllowA8 does.
+        if (t > kGgmlDecodeMaxTokens && t <= kGgmlQ8HmmaMaxTokens) {
             for (std::int32_t first = 0; first < t; first += kGgmlDecodeMaxTokens) {
                 const std::int32_t width = std::min(kGgmlDecodeMaxTokens, t - first);
                 ggml_mmvq_launch<F>(codes, xb + static_cast<std::size_t>(first) * w.k,

@@ -282,22 +282,38 @@ void dense_and_ple_free_plans() {
         check(plan_passes_host_checks(cpu, routed, strides),
               "the 35B-A3B shape keeps --cpu-verify-misses and --prefill-cpu-share");
     }
-    // The register gate/up variant and the int8 / fused-read mixers are built for Flash-Next's
-    // [E, 2560, 640] experts and hidden 2560 only.
-    const auto routed_refuses = [&](const char* flag, auto set) {
-        q4::ProgramOptions bad = o;
-        set(bad);
-        check(plan_refuses(bad, routed, flag, strides), std::string("the 35B-A3B shape refuses ") + flag);
-    };
-    routed_refuses("--moe-gate-up-registers", [](q4::ProgramOptions& x) {
+    // The register gate/up variant is built for Flash-Next's [E, 2560, 640] and the 35B-A3B's [256, 2048, 512]
+    // experts, the int8 / fused-read mixers for hidden 2560 and 2048 (deploy/v100-qwen4/serve.sh runs --hc-int8):
+    // the 35B-A3B keeps them, any other shape refuses them.
+    const auto gate_up_registers = [](q4::ProgramOptions& x) {
         x.moe_precast_input     = true;
         x.moe_gate_up_registers = true;
-    });
-    routed_refuses("--hc-int8", [](q4::ProgramOptions& x) { x.hc_int8 = true; });
-    routed_refuses("--hc-fused-read", [](q4::ProgramOptions& x) {
+    };
+    const auto hc_int8       = [](q4::ProgramOptions& x) { x.hc_int8 = true; };
+    const auto hc_fused_read = [](q4::ProgramOptions& x) {
         x.hc_int8       = true;
         x.hc_fused_read = true;
-    });
+    };
+    const auto routed_keeps = [&](const char* flag, auto set) {
+        q4::ProgramOptions good = o;
+        set(good);
+        check(plan_passes_host_checks(good, routed, strides), std::string("the 35B-A3B shape keeps ") + flag);
+    };
+    routed_keeps("--moe-gate-up-registers", gate_up_registers);
+    routed_keeps("--hc-int8", hc_int8);
+    routed_keeps("--hc-fused-read", hc_fused_read);
+    q4::TextConfig other_experts = routed;
+    other_experts.moe->intermediate = 768;
+    q4::TextConfig other_width = routed;
+    other_width.hidden_size = 3072;
+    const auto other_refuses = [&](const q4::TextConfig& shape, const char* flag, auto set) {
+        q4::ProgramOptions bad = o;
+        set(bad);
+        check(plan_refuses(bad, shape, flag, strides), std::string("a shape built for neither refuses ") + flag);
+    };
+    other_refuses(other_experts, "--moe-gate-up-registers", gate_up_registers);
+    other_refuses(other_width, "--hc-int8", hc_int8);
+    other_refuses(other_width, "--hc-fused-read", hc_fused_read);
     {
         q4::ProgramOptions bad = o;
         bad.hc_int8            = true;

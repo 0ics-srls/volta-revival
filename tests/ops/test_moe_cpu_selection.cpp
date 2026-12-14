@@ -135,8 +135,8 @@ void cap_limits() {
           "cap_limits: mismatched spans are refused");
     check(refused([&] { (void)om::select_cpu_jobs(ints{9}, ints{1}, none, 4, 3, 8); }),
           "cap_limits: an expert outside resident is refused");
-    check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, 4, 3, 65); }),
-          "cap_limits: max_job_columns above 64 is refused");
+    check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, 4, 3, om::kMaxCpuSplitJobColumns + 1); }),
+          "cap_limits: max_job_columns above kMaxCpuSplitJobColumns is refused");
     check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, -1, 3, 8); }),
           "cap_limits: a negative cap is refused");
 }
@@ -212,8 +212,8 @@ void share_zero_takes_none() {
           "share_zero_takes_none: more candidates than misses is refused");
     check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, ints{1}, none, 3, 5, 8); }),
           "share_zero_takes_none: mismatched spans are refused");
-    check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, 65); }),
-          "share_zero_takes_none: max_rows above 64 is refused");
+    check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, om::kMaxCpuSplitJobColumns + 1); }),
+          "share_zero_takes_none: max_rows above kMaxCpuSplitJobColumns is refused");
     check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, 8, -1); }),
           "share_zero_takes_none: a negative cap is refused");
 }
