@@ -19,10 +19,12 @@
 //
 // With --prefill (ctest's ninfer_peer_qwen4_prefill_test, whose environment lends wide prompt calls their frames and
 // an expert stream as the two-card serve.sh does, in calls of 8,192 columns, the peer's pieces 1,536 wide) it runs
-// the prefill case instead: a 9,000-token prompt with and without NINFER_PEER_PREFILL=1, both with the peer:
+// the prefill case instead: a 9,000-token prompt without NINFER_PEER_PREFILL=1 and with it at
+// NINFER_PEER_PREFILL_RESIDENT 0, 50 and 100, all with the peer:
 //   prefill       its wide calls (at least one of 4,096 columns or more, none a multiple of the piece) hand the peer
-//                 their non-resident experts, which the peer computes; without the flag it is handed none. The
-//                 prompt's last logits stay within 40 * 2^-8 (normwise, relative) of the run without the flag: the
+//                 their non-resident experts, and resident pairs at a resident share only; without the flag it is
+//                 handed none. Each flagged run's prompt's last logits stay within 40 * 2^-8 (normwise, relative)
+//                 of the run without the flag: the
 //                 peer's experts differ from the primary's within the per-layer criterion of ninfer_peer_prefill_test
 //                 (2^-8 of a layer's MoE output beside the A8 gap, which both routes share), compounded at most
 //                 linearly over the 40 layers; a lost or misplaced sum moves them by far more.
@@ -240,66 +242,91 @@ void decode_case(const std::string& artifact, const std::string& library) {
     expect(served > 0, "two rows: the peer served at least one expert");
 }
 
-// NINFER_PEER_PREFILL for the Engines built while it lives.
-class PeerPrefill {
+// Environment variables for the Engines built while it lives (read when a Program is planned and built).
+class ScopedEnv {
 public:
-    PeerPrefill() {
-        if (setenv("NINFER_PEER_PREFILL", "1", 1) != 0) { throw std::runtime_error("setenv NINFER_PEER_PREFILL"); }
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (setenv(name, value.c_str(), 1) != 0) { throw std::runtime_error(std::string("setenv ") + name); }
     }
-    PeerPrefill(const PeerPrefill&)            = delete;
-    PeerPrefill& operator=(const PeerPrefill&) = delete;
-    ~PeerPrefill() { (void)unsetenv("NINFER_PEER_PREFILL"); }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ~ScopedEnv() { (void)unsetenv(name_); }
+
+private:
+    const char* name_;
 };
 
-// A wide prompt with the peer, without the flag and with it: the peer's wide entry serves only the flagged run, and
-// the prompt's last logits stay close.
+// The prompt's last logits of `on` against `off`: normwise relative difference (finite), and the two top-1 ids.
+struct LogitsGap {
+    double normwise = 0.0;
+    bool finite     = true;
+    std::size_t top_on = 0, top_off = 0;
+};
+LogitsGap logits_gap(const std::vector<std::uint16_t>& on, const std::vector<std::uint16_t>& off) {
+    const auto value = [](std::uint16_t h) { return static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16)); };
+    LogitsGap g;
+    double d2 = 0.0, r2 = 0.0;
+    for (std::size_t i = 0; i < off.size(); ++i) {
+        const double a = value(on[i]), b = value(off[i]);
+        g.finite = g.finite && std::isfinite(a);
+        d2 += (a - b) * (a - b);
+        r2 += b * b;
+        if (b > value(off[g.top_off])) { g.top_off = i; }
+        if (a > value(on[g.top_on])) { g.top_on = i; }
+    }
+    g.normwise = r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+    return g;
+}
+
+// A wide prompt with the peer, without the flag and with it (NINFER_PEER_PREFILL_RESIDENT 0, 50 and 100): the peer's
+// wide entry serves only the flagged runs, the resident share only where it is set, and the prompt's last logits stay
+// close to the run without the flag.
 void prefill_case(const std::string& artifact, const std::string& library) {
-    std::puts("-- prefill: a 9,000-token prompt with the peer, without and with NINFER_PEER_PREFILL=1");
+    std::puts("-- prefill: a 9,000-token prompt with the peer, without NINFER_PEER_PREFILL=1 and with it at resident "
+              "shares 0, 50 and 100");
     const std::vector<std::vector<TokenId>> prompt = {synthetic(9'000, 3)};
     EngineOptions options = base_options(artifact, 1, 0);
     options.max_context   = 16384;
     options.kv_capacity   = KvCapacityPolicy::explicit_capacity(16384);
     with_peer(options, library);
     // sit() probes while its requests run: the prompt's last logits are read then.
-    const auto run = [&](std::uint64_t& wide) {
-        const std::uint64_t before = om::PeerMissService::process_wide_columns();
-        (void)sit(options, prompt);
-        wide = om::PeerMissService::process_wide_columns() - before;
-        return Program::process_prompt_logits();
+    struct Run {
+        std::vector<std::uint16_t> logits;
+        std::uint64_t wide = 0, resident = 0;
     };
-    std::uint64_t wide_off = 0, wide_on = 0;
-    const std::vector<std::uint16_t> off = run(wide_off);
-    std::vector<std::uint16_t> on;
-    {
-        const PeerPrefill flag;
-        on = run(wide_on);
+    const auto run = [&] {
+        const std::uint64_t wide = om::PeerMissService::process_wide_columns();
+        const std::uint64_t resident = om::PeerMissService::process_resident_pairs();
+        (void)sit(options, prompt);
+        return Run{Program::process_prompt_logits(), om::PeerMissService::process_wide_columns() - wide,
+                   om::PeerMissService::process_resident_pairs() - resident};
+    };
+    const Run off = run();
+    expect(off.wide == 0, "without NINFER_PEER_PREFILL the peer computed no wide call");
+    expect(!off.logits.empty(), "the prompt's logits without the flag were read");
+    const ScopedEnv flag("NINFER_PEER_PREFILL", "1");
+    for (const int percent : {0, 50, 100}) {
+        const ScopedEnv share("NINFER_PEER_PREFILL_RESIDENT", std::to_string(percent));
+        const Run on            = run();
+        const std::string label = "NINFER_PEER_PREFILL_RESIDENT=" + std::to_string(percent);
+        std::printf("%s: %llu packed columns of wide calls on the peer, %llu resident pairs among them; the widest layer "
+                    "call so far %d (pieces of %s)\n",
+                    label.c_str(), static_cast<unsigned long long>(on.wide), static_cast<unsigned long long>(on.resident),
+                    om::PeerMissService::process_widest_wide_call(),
+                    std::getenv("NINFER_PEER_PREFILL_PIECE") != nullptr ? std::getenv("NINFER_PEER_PREFILL_PIECE") : "4096");
+        expect(on.wide > 0, label + ": the peer computed the wide calls' experts");
+        expect(percent == 0 ? on.resident == 0 : on.resident > 0,
+               label + (percent == 0 ? ": no resident pair was handed" : ": resident pairs were handed"));
+        expect(om::PeerMissService::process_widest_wide_call() >= 4096,
+               "a wide layer call handed the peer 4,096 packed columns or more");
+        expect(on.logits.size() == off.logits.size(), label + ": the prompt's logits were read");
+        if (on.logits.size() != off.logits.size()) { continue; }
+        const LogitsGap g = logits_gap(on.logits, off.logits);
+        std::printf("%s: prompt logits against the run without the flag: normwise %.3e (bound %.3e); top-1 %zu and %zu\n",
+                    label.c_str(), g.normwise, 40.0 * 0x1p-8, g.top_on, g.top_off);
+        expect(g.finite && g.normwise <= 40.0 * 0x1p-8,
+               label + ": the prompt's logits are within 40 * 2^-8 of the run without NINFER_PEER_PREFILL");
     }
-    const std::int32_t widest = om::PeerMissService::process_widest_wide_call();
-    std::printf("packed columns of wide calls on the peer: %llu without the flag, %llu with it; the widest layer call "
-                "%d (pieces of %s)\n",
-                static_cast<unsigned long long>(wide_off), static_cast<unsigned long long>(wide_on), widest,
-                std::getenv("NINFER_PEER_PREFILL_PIECE") != nullptr ? std::getenv("NINFER_PEER_PREFILL_PIECE") : "4096");
-    expect(wide_off == 0, "without NINFER_PEER_PREFILL the peer computed no wide call");
-    expect(wide_on > 0, "with NINFER_PEER_PREFILL the peer computed the wide calls' non-resident experts");
-    expect(widest >= 4096, "a wide layer call handed the peer 4,096 packed columns or more");
-    expect(!off.empty() && off.size() == on.size(), "both runs' prompt logits were read");
-    if (off.empty() || off.size() != on.size()) { return; }
-    const auto value = [](std::uint16_t h) { return static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16)); };
-    double d2 = 0.0, r2 = 0.0;
-    std::size_t top_off = 0, top_on = 0;
-    bool finite = true;
-    for (std::size_t i = 0; i < off.size(); ++i) {
-        const double a = value(on[i]), b = value(off[i]);
-        finite = finite && std::isfinite(a);
-        d2 += (a - b) * (a - b);
-        r2 += b * b;
-        if (b > value(off[top_off])) { top_off = i; }
-        if (a > value(on[top_on])) { top_on = i; }
-    }
-    const double normwise = r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
-    std::printf("prompt logits with the flag against without: normwise %.3e (bound %.3e); top-1 %zu and %zu\n", normwise,
-                40.0 * 0x1p-8, top_on, top_off);
-    expect(finite && normwise <= 40.0 * 0x1p-8, "the prompt's logits with NINFER_PEER_PREFILL are within 40 * 2^-8 of the run without it");
 }
 
 void cuda_ok(cudaError_t error, const char* what) {

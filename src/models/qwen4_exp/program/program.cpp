@@ -327,6 +327,10 @@ int env_whole(const char* name, int low, int high, int fallback) {
 // use counts, that a wide call leaves to the peer; the others are streamed into the primary as without the peer
 // (and any beyond the ring still go to the peer). 100, the default: every one.
 int peer_prefill_share() { return env_whole("NINFER_PEER_PREFILL_SHARE", 0, 100, 100); }
+// NINFER_PEER_PREFILL_RESIDENT=p: the percent of each wide layer call's resident work (pairs on experts the primary
+// holds) handed to the peer as well, whole experts with the most pairs first (ops::moe_peer_split); 0, the default,
+// hands none. At 100 the primary computes no routed expert of a wide call.
+int peer_prefill_resident() { return env_whole("NINFER_PEER_PREFILL_RESIDENT", 0, 100, 0); }
 // NINFER_PEER_PREFILL_PIECE=n: the columns the peer computes at a time (a multiple of 64, 64 to 16384; 4,096 by
 // default). Smaller pieces overlap more of the copies with the peer's experts, at more launches and a narrower
 // tensor-core tile; a piece as wide as the call copies everything in one piece each way.
@@ -1149,6 +1153,7 @@ public:
         Clock::time_point admitted;
         double first_token_seconds = 0;
         ExpertResidency::Stats cache_at_admission;
+        ops::offloaded_moe::PeerMissService::WideStats peer_at_admission; // NINFER_PEER_PREFILL's counters
         ExpertResidency::Stats cache_at_decode; // at the first token's commit: the decode phase's base
         NgramVolume::Counters ngram_at_decode;
         NgramVolume::Counters ngram_at_admission;
@@ -1963,12 +1968,14 @@ public:
             auto peer      = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
             peer_decode_   = p.peer_decode;
             peer_prefill_  = p.wide_columns > 0;
-            peer_prefill_share_ = p.wide_share;
+            peer_prefill_share_    = p.wide_share;
+            peer_prefill_resident_ = p.wide_resident;
             peer_wide_     = peer.get();
             diagnostic("peer miss service: device " + peer->device_name() + ", library " + options_.peer_library +
                        ", budget " + std::to_string(peer->vram_bytes() >> 20) + " MiB, decode " +
                        (peer_decode_ ? "on" : "off") + ", prefill " +
-                       (peer_prefill_ ? "on (" + std::to_string(p.wide_share) + "% of the non-resident experts, pieces of " +
+                       (peer_prefill_ ? "on (" + std::to_string(p.wide_share) + "% of the non-resident experts, " +
+                                            std::to_string(p.wide_resident) + "% of the resident pairs, pieces of " +
                                             std::to_string(p.wide_piece) + " columns)"
                                       : std::string("off")));
             miss_service_ = std::move(peer);
@@ -2577,6 +2584,12 @@ public:
         }
         L().cache_at_admission = cache_stats();
         L().ngram_at_admission = ngram_counters();
+        if (peer_prefill_) {
+            // The timing events still unread are an earlier prompt's last layers', long done: reading them waits for
+            // nothing.
+            L().peer_at_admission = peer_wide_->wide_stats();
+            peer_wide_->wide_mark();
+        }
         L().phase              = Phase::Prefill;
         out.published            = true;
         out.sequence             = handle();
@@ -5722,7 +5735,7 @@ private:
             const bool streaming = ring_frames_ > 0 && stream_tables_ != nullptr;
             // NINFER_PEER_PREFILL=1: the stream leaves the peer's share of each layer's non-resident experts out (the
             // coldest), and the call's layers hand them to the peer.
-            forward_->set_peer_prefill(peer_call);
+            forward_->set_peer_prefill(peer_call, peer_prefill_resident_);
             try {
                 if (streaming) {
                     execution::ExpertStream::Share share;
@@ -8137,12 +8150,32 @@ private:
                 L().history.size() > L().prompt_tokens ? static_cast<std::uint32_t>(L().history.size() - L().prompt_tokens) : 0;
             std::size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) { free_vram = 0; }
-            char text[640];
+            // NINFER_PEER_PREFILL: the prompt's wide layer calls on the peer (PeerMissService::WideStats).
+            char peer[400] = "";
+            if (peer_prefill_) {
+                const auto w = peer_wide_->wide_stats();
+                const auto& b = L().peer_at_admission;
+                std::snprintf(peer, sizeof(peer),
+                              "; peer prefill %llu layer calls, %llu columns, %llu pairs (%llu resident), %llu records "
+                              "fetched, %.0f MiB out and %.0f MiB back, peer busy %.2f s and idle %.2f s, join wait "
+                              "%.2f s (primary idle %.2f s)",
+                              static_cast<unsigned long long>(w.calls - b.calls),
+                              static_cast<unsigned long long>(w.columns - b.columns),
+                              static_cast<unsigned long long>(w.pairs - b.pairs),
+                              static_cast<unsigned long long>(w.resident_pairs - b.resident_pairs),
+                              static_cast<unsigned long long>(w.fetched - b.fetched),
+                              static_cast<double>(w.bytes_out - b.bytes_out) / (1 << 20),
+                              static_cast<double>(w.bytes_back - b.bytes_back) / (1 << 20),
+                              static_cast<double>(w.busy_ns - b.busy_ns) * 1e-9, static_cast<double>(w.idle_ns - b.idle_ns) * 1e-9,
+                              static_cast<double>(w.join_wait_ns - b.join_wait_ns) * 1e-9,
+                              static_cast<double>(w.primary_idle_ns - b.primary_idle_ns) * 1e-9);
+            }
+            char text[1024];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
                           "%llu promotions; since start %.1f%%; n-gram rows %llu (%llu cached, %llu from RAM (%.0f%% of the blocks held), %llu block reads, %.2f s; "
-                          "decode %llu block reads, %.2f s); VRAM free %zu MiB",
+                          "decode %llu block reads, %.2f s); VRAM free %zu MiB%s",
                           L().prompt_tokens, generated, seconds(L().prefill_ns), seconds(L().decode_ns),
                           L().decode_ns ? (generated > 1 ? (generated - 1) / seconds(L().decode_ns) : 0.0) : 0.0,
                           expert_frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
@@ -8160,7 +8193,7 @@ private:
                               : 0.0,
                           static_cast<unsigned long long>(n.reads - m.reads), seconds(n.read_ns - m.read_ns),
                           static_cast<unsigned long long>(n.reads - L().ngram_at_decode.reads),
-                          seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20);
+                          seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20, peer);
             diagnostic(text);
             if (stream_ && leases_ != 0) {
                 const auto& st = stream_->stats();
@@ -8289,6 +8322,7 @@ private:
     bool peer_prefill_              = false;
     bool peer_prefill_off_reported_ = false;
     int peer_prefill_share_         = 0;
+    int peer_prefill_resident_      = 0; // NINFER_PEER_PREFILL_RESIDENT
     ops::offloaded_moe::PeerMissService* peer_wide_ = nullptr; // miss_service_, when it is the peer's
     std::vector<std::uint8_t> probe_host_; // probe_logits' copy of a round's logits
     // The error word's host side: armed before a call that may hand the service jobs, read after it
@@ -8832,8 +8866,9 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
     if (peer && detail::peer_prefill_requested()) {
         // The wide entry: calls of up to the planned wide chunk (plan_device's wide_chunk), in pieces.
         p.wide_columns = std::min(configured_wide_chunk(), static_cast<std::int32_t>(options.max_context));
-        p.wide_piece   = std::min(detail::peer_prefill_piece(), p.wide_columns);
-        p.wide_share   = detail::peer_prefill_share();
+        p.wide_piece    = std::min(detail::peer_prefill_piece(), p.wide_columns);
+        p.wide_share    = detail::peer_prefill_share();
+        p.wide_resident = detail::peer_prefill_resident();
     }
     p.device      = sizeof(std::uint32_t);
     // The service's mapped request, x [H, max_columns], y [H, max_jobs * 8] and its done/heartbeat

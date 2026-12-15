@@ -541,8 +541,12 @@ public:
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).
     void set_prefill_cpu_all(bool all) noexcept { prefill_cpu_all_ = all; }
     // The next calls' layers hand ForwardExperts::peer_prefill the experts their stream leaves out (only streamed
-    // calls of more than ops::kMoeRouteDispatchColumns columns, with no CPU channel; ignored without the entry).
-    void set_peer_prefill(bool on) noexcept { peer_prefill_on_ = on; }
+    // calls of more than ops::kMoeRouteDispatchColumns columns, with no CPU channel; ignored without the entry), and
+    // `resident_percent` of their resident work besides (ops::moe_peer_split's; NINFER_PEER_PREFILL_RESIDENT).
+    void set_peer_prefill(bool on, std::int32_t resident_percent = 0) noexcept {
+        peer_prefill_on_       = on;
+        peer_prefill_resident_ = on ? resident_percent : 0;
+    }
     // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
     void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
@@ -770,6 +774,7 @@ private:
     ForwardExperts experts_;
     bool prefill_cpu_all_ = false;
     bool peer_prefill_on_ = false;               // set_peer_prefill
+    std::int32_t peer_prefill_resident_ = 0;
     std::vector<std::int32_t> peer_candidates_; // scratch: a layer's experts the peer may be handed
     std::optional<ForwardMtp> mtp_;
     std::unique_ptr<SideStream> side_; // set with ForwardOptions::shared_expert_stream

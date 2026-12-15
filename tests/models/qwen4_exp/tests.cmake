@@ -313,11 +313,12 @@ ninfer_add_test(ninfer_peer_qwen4_forward_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_forward_real.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_ops ninfer_core)
 set_tests_properties(ninfer_peer_qwen4_forward_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
-# The same test's prefill case (--prefill): a 9,000-token prompt with the peer, without and with NINFER_PEER_PREFILL=1,
-# in the two-card serve.sh's prefill arrangement (wide calls lent their frames and an expert stream, here of 8,192
-# columns, the peer's pieces of 1,536, which divide no call): the peer computes the wide calls' non-resident experts
-# only with the flag, one layer call hands it 4,096 packed columns or more, and the prompt's last logits stay within
-# 40 * 2^-8 of the run without it. Skipped (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
+# The same test's prefill case (--prefill): a 9,000-token prompt with the peer, without NINFER_PEER_PREFILL=1 and with
+# it at NINFER_PEER_PREFILL_RESIDENT 0, 50 and 100, in the two-card serve.sh's prefill arrangement (wide calls lent
+# their frames and an expert stream, here of 8,192 columns, the peer's pieces of 1,536, which divide no call): the peer
+# computes the wide calls' experts only with the flag (resident pairs only with a share), one layer call hands it
+# 4,096 packed columns or more, and each flagged run's prompt logits stay within 40 * 2^-8 of the run without it.
+# Skipped (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_test ninfer_peer_qwen4_forward_test --prefill)
 set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0;NINFER_PEER_PREFILL_PIECE=1536")

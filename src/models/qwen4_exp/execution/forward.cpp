@@ -1513,18 +1513,25 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             }
             peer_split = ops::carve_moe_peer_split(work_->alloc_bytes(ops::moe_peer_split_bytes(K, T)).data, K, T);
             exchange   = work_->alloc(DType::BF16, {H, T});
-            ops::moe_peer_split(x, routing, stream->table(layer), E, peer_split, exchange, s);
+            ops::moe_peer_split(x, routing, stream->table(layer), E, peer_split, exchange, s, peer_prefill_resident_);
+            // The experts the peer may be handed: those the stream leaves out, and with a resident share any of the
+            // layer's (the split picks them on the device). One held only in this card's VRAM has no RAM copy: the
+            // service fetches it from its frame here (the table and the frame pool).
             const std::int32_t* table = stream->host_table(layer);
             peer_candidates_.clear();
             for (std::int32_t e = 0; e < E; ++e) {
-                if (table[e] < 0) { peer_candidates_.push_back(e); }
+                if (table[e] < 0 || peer_prefill_resident_ > 0) { peer_candidates_.push_back(e); }
             }
-            experts_.peer_prefill->wide_submit({.layer      = static_cast<int>(layer),
-                                                .top_k      = K,
-                                                .split      = peer_split,
-                                                .exchange   = exchange,
-                                                .candidates = peer_candidates_},
-                                               s);
+            experts_.peer_prefill->wide_submit(
+                {.layer        = static_cast<int>(layer),
+                 .top_k        = K,
+                 .split        = peer_split,
+                 .exchange     = exchange,
+                 .candidates   = peer_candidates_,
+                 .frames       = std::span<const std::int32_t>(table, static_cast<std::size_t>(E)),
+                 .frame_base   = experts_.frame_base,
+                 .frame_stride = experts_.frame_stride != 0 ? experts_.frame_stride : p.bank->record_stride},
+                s);
             peer_leg.emplace(*experts_.peer_prefill);
             ops::moe_dispatch(routing, E, dispatch, nullptr, s);
         } else if (moe_fused_route_) {

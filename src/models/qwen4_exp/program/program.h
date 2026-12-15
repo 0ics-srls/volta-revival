@@ -595,6 +595,9 @@ struct ProgramOptions {
     // the non-resident ones (100: all, and the stream's ring shrinks to nothing), computed in pieces of
     // NINFER_PEER_PREFILL_PIECE columns beside the primary's own (execution::ForwardExperts::peer_prefill): not bit
     // for bit (the peer's sums arrive rounded to BF16, an sm_70 peer's from its FP16 tensor-core kernels).
+    // NINFER_PEER_PREFILL_RESIDENT hands the peer that percent of the resident pairs too (ops::moe_peer_split); the
+    // peer loads those records from RAM or, for experts held in the primary's VRAM alone, from their frames. Each
+    // request's line then reports the wide entry's counters and times (PeerMissService::WideStats).
     std::string peer_device;
     std::string peer_library;
     std::uint64_t peer_vram_bytes = 0;
@@ -753,15 +756,15 @@ inline constexpr std::int32_t kDraftVocabCjkEnd    = 120000;
 // pcie_divisor 0 (or NINFER_PEER_PCIE_DIVISOR), a miss of up to verify_job_columns columns. With
 // NINFER_PEER_DECODE=1 (`peer_decode`) plain decode rounds use that channel too, so it exists without MTP and
 // verify_columns covers a round of max_concurrency rows. With NINFER_PEER_PREFILL=1 the peer service also has its
-// wide entry (`wide_columns`: the wide prefill call's columns, the planned wide chunk; `wide_piece` and
-// `wide_share` from NINFER_PEER_PREFILL_PIECE and NINFER_PEER_PREFILL_SHARE), whose pinned buffers `pinned` counts.
+// wide entry (`wide_columns`: the wide prefill call's columns, the planned wide chunk; `wide_piece`, `wide_share`
+// and `wide_resident` from NINFER_PEER_PREFILL_PIECE, _SHARE and _RESIDENT), whose pinned buffers `pinned` counts.
 struct CpuMissPlan {
     int workers = 0, max_jobs = 0, max_columns = 0;
     int verify_jobs = 0, verify_columns = 0, pcie_divisor = 0;
     int verify_jobs_slow_link = 0; // verify_jobs on a link below half the reference (the CPU takes more)
     int verify_job_columns    = 0; // the verification channel's max_job_columns
     bool peer = false, peer_decode = false;
-    int wide_columns = 0, wide_piece = 0, wide_share = 0;
+    int wide_columns = 0, wide_piece = 0, wide_share = 0, wide_resident = 0;
     int prefill_jobs = 0, prefill_columns = 0, share_num = 0, share_den = 0;
     std::uint64_t device   = 0;
     std::uint64_t pinned   = 0;
