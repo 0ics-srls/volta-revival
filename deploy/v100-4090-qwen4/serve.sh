@@ -125,6 +125,9 @@ args=(
   --hc-int8 --moe-fused-route
   --prefill-chunk 1024
 )
+# NINFER_EXPERT_CACHE_MIB caps the primary's expert cache: the experts it does not hold are computed by the peer at the
+# same time as its own, so a smaller cache moves expert reads from the primary's memory bus to the peer's.
+[ -n "${NINFER_EXPERT_CACHE_MIB:-}" ] && args+=(--expert-cache-mib "$NINFER_EXPERT_CACHE_MIB")
 # NINFER_PEER=0 leaves the peer out: the primary alone, its misses on the CPU. For measuring what the peer adds.
 [ "${NINFER_PEER:-1}" = 0 ] || args+=(--peer-device 1 --peer-library "$library")
 [ "$copies" = 1 ] && args+=(--ngram-draft-tokens 15)
