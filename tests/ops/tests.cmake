@@ -133,6 +133,12 @@ if(TARGET ninfer_peer_experts)
     TEST_ARGS "$<TARGET_FILE:ninfer_peer_experts>")
   add_dependencies(ninfer_peer_experts_test ninfer_peer_experts)
 endif()
+# Copies from a second GPU to the first, as an expert bank on a peer card would make them: the bytes arrive, and the
+# rate in expert-sized pieces beside a pinned host copy. With one GPU it has nothing to test.
+ninfer_add_op_test(ninfer_peer_copy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_copy.cu"
+  LIBRARIES ninfer_ops)
+set_tests_properties(ninfer_peer_copy_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
