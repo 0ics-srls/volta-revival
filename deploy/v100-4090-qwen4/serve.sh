@@ -23,6 +23,13 @@
 # Optional:
 #   NINFER_PEER_DECODE    1 = plain decoding rounds also send their misses to the peer; passed on as given
 #   NINFER_PEER_PCIE_DIVISOR  passed on as given
+#   NINFER_PEER_PREFILL=1 wide prompt calls (NINFER_WIDE_CHUNK) hand the peer the experts the primary does not hold:
+#                         the peer computes them from its own memory beside the primary's own, and the primary streams
+#                         none of them from RAM; passed on as given
+#   NINFER_PEER_PREFILL_SHARE  with it, 0-100 (default 100): the percent of each layer's non-resident experts, the
+#                         least used first, left to the peer; the others are streamed into the primary as without it
+#   NINFER_PEER_PREFILL_PIECE  with it, the tokens the peer computes at a time (a multiple of 64 from 64 to 16384,
+#                         default 4096): smaller pieces overlap more of the copies between the cards with its work
 #   NINFER_HOST           listen address (default 127.0.0.1); NINFER_PORT (default 8080)
 #   NINFER_API_KEY        bearer key; required when NINFER_HOST is not a loopback address
 #   NINFER_ALLOWED_HOST   an extra host name clients may use in the Host header
