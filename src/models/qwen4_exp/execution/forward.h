@@ -88,6 +88,13 @@ struct ForwardExperts {
     // Optional prefill expert stream: while it is active the MoE reads its per-layer frame tables
     // (streamed experts resident in the ring) and orders itself with the stream's copies.
     ExpertStream* stream = nullptr;
+    // Optional (NINFER_PEER_PREFILL, V100 + RTX 4090): the peer GPU's wide entry. A streamed call made while
+    // Forward::set_peer_prefill is on hands it, layer by layer, the routed experts that are neither resident nor
+    // streamed (-1 in the stream's table): the peer computes their routing-weighted sums from its own memory while
+    // this GPU computes the rest, and the sums join this GPU's outputs before the combine (ops::moe_peer_split,
+    // moe_peer_place). Nothing is staged in such a call. Not bitwise the call without it: the peer's experts arrive
+    // summed and rounded to BF16 once, on an sm_70 peer from its FP16 tensor-core kernels.
+    ops::offloaded_moe::PeerMissService* peer_prefill = nullptr;
 };
 
 // A speculative verification call (Infernix ForwardVerify, one sequence): W consecutive positions
@@ -533,6 +540,9 @@ public:
     // The next prefill calls' CPU share (ForwardBatch::cpu_share) takes every miss of at most 8
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).
     void set_prefill_cpu_all(bool all) noexcept { prefill_cpu_all_ = all; }
+    // The next calls' layers hand ForwardExperts::peer_prefill the experts their stream leaves out (only streamed
+    // calls of more than ops::kMoeRouteDispatchColumns columns, with no CPU channel; ignored without the entry).
+    void set_peer_prefill(bool on) noexcept { peer_prefill_on_ = on; }
     // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
     void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
@@ -575,6 +585,11 @@ public:
     // the combine.
     [[nodiscard]] static std::size_t moe_workspace_bytes(const TextConfig& config, std::int32_t columns,
                                                          bool moe_precast_input);
+    // With ForwardExperts::peer_prefill, what a MoE block of a call of `columns` columns takes beyond
+    // moe_workspace_bytes for the peer's share: the split's arrays (ops::moe_peer_split_bytes) and the exchange
+    // (BF16 [H, T]: the packed x out, the peer's sums back), each 256-byte aligned; 0 for a dense model. A caller
+    // plans a wide call's workspace with it (call_workspace_bytes adds it itself).
+    [[nodiscard]] static std::size_t peer_prefill_workspace_bytes(const TextConfig& config, std::int32_t columns);
     // With ForwardOptions::shared_expert_stream, the workspace a call of up to `columns` columns
     // is planned to need beyond workspace_bytes, from the configuration alone (before the weights
     // are read): the Q8_1 rows of the shared expert's widest input, the scratch a GGML Linear above
@@ -754,6 +769,8 @@ private:
     ForwardKV kv_;
     ForwardExperts experts_;
     bool prefill_cpu_all_ = false;
+    bool peer_prefill_on_ = false;               // set_peer_prefill
+    std::vector<std::int32_t> peer_candidates_; // scratch: a layer's experts the peer may be handed
     std::optional<ForwardMtp> mtp_;
     std::unique_ptr<SideStream> side_; // set with ForwardOptions::shared_expert_stream
     // ForwardOptions::hot_embedding_rows and its planes (0: parameters_.token_embedding).

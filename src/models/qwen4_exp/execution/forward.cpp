@@ -167,6 +167,26 @@ GdnQk gdn_qk(const Tensor& q, const Tensor& k, std::int32_t D, std::int32_t Hk, 
     return out;
 }
 
+// A layer's wide call on the peer (ForwardExperts::peer_prefill), given up when the layer throws before joining it:
+// the service then copies nothing more into the layer's exchange, which the arena hands out again.
+class PeerLeg {
+public:
+    explicit PeerLeg(ops::offloaded_moe::PeerMissService& service) : service_(&service) {}
+    ~PeerLeg() {
+        if (service_ != nullptr) { service_->wide_abandon(); }
+    }
+    PeerLeg(const PeerLeg&)            = delete;
+    PeerLeg& operator=(const PeerLeg&) = delete;
+    // The peer's sums: `stream` waits for them; a failed or late call throws (and is given up).
+    void join(cudaStream_t stream) {
+        service_->wide_join(stream);
+        service_ = nullptr;
+    }
+
+private:
+    ops::offloaded_moe::PeerMissService* service_ = nullptr;
+};
+
 // ForwardExperts::cpu and prefill_cpu: each none, or one channel per layer with the error word their
 // waits report to.
 void require_cpu_channels(const ForwardExperts& experts, std::uint32_t layers) {
@@ -479,6 +499,13 @@ std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t colum
            std::size_t(c.moe->shared_intermediate) * t * bf * 3 + h * t * bf * 2;
 }
 
+std::size_t Forward::peer_prefill_workspace_bytes(const TextConfig& c, std::int32_t columns) {
+    if (!c.moe) { return 0; }
+    const auto aligned = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    return aligned(ops::moe_peer_split_bytes(dim(c.moe->top_k), columns)) +
+           aligned(std::size_t(c.hidden_size) * static_cast<std::size_t>(columns) * 2);
+}
+
 std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, std::uint32_t max_visible_keys,
                                      DeviceExecutionView execution, bool moe_precast_input) {
     const std::size_t t = static_cast<std::size_t>(columns), bf = 2, f = 4;
@@ -600,9 +627,12 @@ std::int32_t Forward::gdn_slice_columns(std::int32_t columns) const noexcept {
 std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t max_visible_keys,
                                           DeviceExecutionView execution, bool residual_outside) const {
     const TextConfig& c = config_;
+    // A call wider than the fused route may hand the peer its share (moe()'s peer path).
+    const bool peer = experts_.peer_prefill != nullptr && columns > ops::kMoeRouteDispatchColumns;
     const std::size_t bound =
         workspace_bytes(c, columns, max_visible_keys, execution, moe_precast_input_) +
-        (side_ ? max_shared_expert_scratch_bytes(columns) : 0) + tensor_core_workspace_bytes(c, columns);
+        (side_ ? max_shared_expert_scratch_bytes(columns) : 0) + tensor_core_workspace_bytes(c, columns) +
+        (peer ? peer_prefill_workspace_bytes(c, columns) : 0);
     if (columns <= ops::kHcInt8MaxColumns) { return bound; }
     // DeviceArena's bump allocation: each block 256-aligned from the arena's (aligned) base.
     struct Replay {
@@ -743,6 +773,10 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
         r.alloc(K * T * f);
         r.alloc(T * f);
         r.alloc(ops::moe_dispatch_bytes(dim(E), dim(K * T)));
+        if (peer) { // the peer's split and exchange
+            r.alloc(ops::moe_peer_split_bytes(dim(K), columns));
+            r.alloc(H * T * bf);
+        }
         r.alloc(H * K * T * bf);
         const std::int32_t max_jobs = std::min(dim(E), dim(K * T));
         r.alloc(experts_workspace_bytes(dim(H), max_jobs, dim(K * T), columns, moe_precast_input_));
@@ -1441,6 +1475,16 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         }
     };
     ops::MoeA8Input fused_precast{};
+    const bool cpu = cpu_leg != nullptr && !cpu_leg->empty();
+    ExpertStream* stream = experts_.stream != nullptr && experts_.stream->active() ? experts_.stream : nullptr;
+    // set_peer_prefill: the experts this streamed call neither holds nor streams (-1 in the stream's table) are the
+    // peer's. Their columns go out right after the routing, and the peer computes them beside everything this GPU
+    // does in the layer; its sums join the outputs before the combine.
+    const bool peer = peer_prefill_on_ && experts_.peer_prefill != nullptr && stream != nullptr && read == nullptr &&
+                      !cpu && T > ops::kMoeRouteDispatchColumns;
+    ops::MoePeerSplit peer_split;
+    Tensor exchange;
+    std::optional<PeerLeg> peer_leg;
     if (read != nullptr) {
         // ForwardOptions::hc_fused_read: routed and dispatched (and logged) by the read.
         routing  = read->routing;
@@ -1453,7 +1497,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             ops::projection_fp32(x, rows, logits, s);
         }
         routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}), work_->alloc(DType::FP32, {T})};
-        if (!moe_fused_route_) {
+        if (!moe_fused_route_ || peer) {
             ops::moe_route(logits, K, routing, s);
             copy_route_tap();
         }
@@ -1461,7 +1505,29 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         std::int32_t* const log         = route_log(layer, static_cast<std::size_t>(K) * T);
         const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
         dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
-        if (moe_fused_route_) {
+        if (peer) {
+            // The route log keeps every routed id (the expert cache's counts), the peer's too: copied before the
+            // split rewrites them.
+            if (log != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(log, routing.ids.data, routing.ids.bytes(), cudaMemcpyDeviceToDevice, s));
+            }
+            peer_split = ops::carve_moe_peer_split(work_->alloc_bytes(ops::moe_peer_split_bytes(K, T)).data, K, T);
+            exchange   = work_->alloc(DType::BF16, {H, T});
+            ops::moe_peer_split(x, routing, stream->table(layer), E, peer_split, exchange, s);
+            const std::int32_t* table = stream->host_table(layer);
+            peer_candidates_.clear();
+            for (std::int32_t e = 0; e < E; ++e) {
+                if (table[e] < 0) { peer_candidates_.push_back(e); }
+            }
+            experts_.peer_prefill->wide_submit({.layer      = static_cast<int>(layer),
+                                                .top_k      = K,
+                                                .split      = peer_split,
+                                                .exchange   = exchange,
+                                                .candidates = peer_candidates_},
+                                               s);
+            peer_leg.emplace(*experts_.peer_prefill);
+            ops::moe_dispatch(routing, E, dispatch, nullptr, s);
+        } else if (moe_fused_route_) {
             // ForwardOptions::moe_fused_route: one launch for a call of at most 16 columns, the two Ops
             // otherwise; the tap then copies the same ids. When staging is bypassed (full VRAM cache)
             // and precast is active on Qwen4 decode/verify, piggyback precast onto the idle SMs of
@@ -1501,7 +1567,6 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // may go to the CPU miss service: the experts return before placing the CPU's outputs, and the
     // wait below places them once the shared expert is enqueued, so the host computes them beside the
     // GPU's experts (and their staging) and the shared expert.
-    const bool cpu = cpu_leg != nullptr && !cpu_leg->empty();
     if (cpu) { source.cpu = (*cpu_leg)[layer]; }
     if (cpu && cpu_leg == &experts_.prefill_cpu && prefill_cpu_all_) { // set_prefill_cpu_all
         source.cpu.share_num = 1;
@@ -1510,7 +1575,6 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         // the wide ones too and become the call's bottleneck (308-token prompts: +10%).
         source.cpu.max_job_columns = std::min(source.cpu.max_job_columns, ops::offloaded_moe::kMaxColumns);
     }
-    ExpertStream* stream = experts_.stream != nullptr && experts_.stream->active() ? experts_.stream : nullptr;
     if (stream != nullptr) {
         source.frames = stream->table(layer);
         // A streamed call's misses are the cold set its stream left out (which already encodes the
@@ -1522,9 +1586,10 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             source.cpu.share_num = 1;
             source.cpu.share_den = 1;
         }
-        // Every non-resident expert streamed: no staging pass (one pass over every job).
+        // Every non-resident expert streamed (or, with the peer, every expert dispatched here resident or
+        // streamed): no staging pass (one pass over every job) and no host reads.
         // When a lent prefill does not cover every miss, restore staging if full-cache mode cleared it.
-        if (stream->covers_all()) {
+        if (peer || stream->covers_all()) {
             source.staging_slots = 0;
             if (!cpu && source.host_slots) {
                 source.host_slots   = 0;
@@ -1551,6 +1616,12 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // The CPU's outputs, before the combine reads them (the experts' workspace is still reserved: it
     // was allocated before the shared expert's tensors and the scope ends with the layer).
     if (cpu) { ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s); }
+    // The peer's sums: this thread waits for the peer (the device has the layer's work queued meanwhile), then the
+    // stream waits for their copy into the exchange and places them in the outputs.
+    if (peer) {
+        peer_leg->join(s);
+        ops::moe_peer_place(peer_split, exchange, K, outputs, s);
+    }
     // ForwardOptions::lora: the selected sequences' routed ablation on every routed expert's output.
     if (lora_ != nullptr && lora_call_.any()) { apply_routed_ablation(*lora_, layer, outputs, K, lora_call_, s); }
     Tensor y = y_out != nullptr ? *y_out : work_->alloc(DType::BF16, {H, T});

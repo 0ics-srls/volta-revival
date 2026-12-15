@@ -301,6 +301,39 @@ bool ngram_mapped_requested() noexcept {
     const char* v = std::getenv("NINFER_NGRAM_MAPPED");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
+// --peer-device: NINFER_PEER_PREFILL=1 has the peer compute, in each wide prefill call, the routed experts the
+// primary neither holds nor streams (PeerMissService's wide entry, execution::ForwardExperts::peer_prefill). Read
+// when a Program is planned and when it is built, like NINFER_PEER_DECODE.
+bool peer_prefill_requested() noexcept {
+    const char* v = std::getenv("NINFER_PEER_PREFILL");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+// A whole number from `low` to `high` in variable `name`, or `fallback` when it is unset or empty.
+int env_whole(const char* name, int low, int high, int fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') { return fallback; }
+    char* end    = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < low || n > high) {
+        throw std::invalid_argument(std::string(name) + " must be a whole number from " + std::to_string(low) + " to " +
+                                    std::to_string(high) + ", not \"" + v + "\"");
+    }
+    return static_cast<int>(n);
+}
+// NINFER_PEER_PREFILL_SHARE=p: the percentage of each layer's non-resident experts, the coldest by the expert cache's
+// use counts, that a wide call leaves to the peer; the others are streamed into the primary as without the peer
+// (and any beyond the ring still go to the peer). 100, the default: every one.
+int peer_prefill_share() { return env_whole("NINFER_PEER_PREFILL_SHARE", 0, 100, 100); }
+// NINFER_PEER_PREFILL_PIECE=n: the columns the peer computes at a time (a multiple of 64, 64 to 16384; 4,096 by
+// default). Smaller pieces overlap more of the copies with the peer's experts, at more launches and a narrower
+// tensor-core tile; a piece as wide as the call copies everything in one piece each way.
+int peer_prefill_piece() {
+    const int piece = env_whole("NINFER_PEER_PREFILL_PIECE", 64, 16384, 4096);
+    if (piece % 64 != 0) {
+        throw std::invalid_argument("NINFER_PEER_PREFILL_PIECE must be a multiple of 64, not " + std::to_string(piece));
+    }
+    return piece;
+}
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -1011,7 +1044,9 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     d.wide_work = execution::Forward::workspace_bytes(c, d.wide_chunk, d.pages * kPagedKVPageSize,
                                                       DeviceExecutionView{nullptr, sms}, o.moe_precast_input) +
                   (o.shared_expert_stream ? execution::Forward::shared_expert_workspace_bytes(c, d.wide_chunk) : 0) +
-                  execution::Forward::tensor_core_workspace_bytes(c, d.wide_chunk);
+                  execution::Forward::tensor_core_workspace_bytes(c, d.wide_chunk) +
+                  (plan_cpu_misses(o).wide_columns > 0 ? execution::Forward::peer_prefill_workspace_bytes(c, d.wide_chunk)
+                                                       : 0);
     d.vmm = VmmArena::supported(o.device);
 
     auto& b     = d.bytes;
@@ -1618,6 +1653,14 @@ public:
                        std::to_string(residency_->stream_ring_frames()) + " frames, " +
                        std::to_string(residency_->stream_ring_frames() / 2) + " per half)");
         }
+        // NINFER_PEER_PREFILL=1: the wide calls' streams hand the peer what they leave out (run_call).
+        if (peer_prefill_ && stream_ && plan_.wide_work > 0) {
+            experts.peer_prefill = peer_wide_;
+        } else if (peer_prefill_) {
+            peer_prefill_ = false;
+            diagnostic("peer prefill: off, this arrangement makes no wide streamed prefill calls (it needs an expert "
+                       "stream: partial RAM residency with NINFER_PARTIAL_WIDE_LEND=1, or full RAM residency)");
+        }
         } // residency_
         // A model without a PLE layer reads no rows: a one-byte stand-in (a pinned buffer is never empty).
         ngram_next_ = PinnedHostBuffer(std::max<std::size_t>(1, plan_.io.bytes - plan_.io.ngram));
@@ -1679,6 +1722,10 @@ public:
                            std::to_string(miss_service_->served_requests()) + " requests, " +
                            std::to_string(miss_service_->served_experts()) + " experts served on the " +
                            (peer_service() ? "peer" : "CPU"));
+                if (peer_prefill_ && peer_wide_ != nullptr) {
+                    diagnostic("peer prefill: " + std::to_string(peer_wide_->served_wide_columns()) +
+                               " packed columns of wide calls computed on the peer");
+                }
             } catch (...) {}
         }
         if (residency_ && residency_->partial()) {
@@ -1906,11 +1953,21 @@ public:
             o.max_columns = p.max_columns;
             o.experts     = static_cast<int>(c_.moe->experts);
             o.shape       = shape;
-            auto peer     = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
-            peer_decode_  = p.peer_decode;
+            // NINFER_PEER_PREFILL=1: the wide entry, for wide calls of up to the planned wide chunk.
+            o.wide_columns = p.wide_columns;
+            o.wide_piece   = std::max(p.wide_piece, 1);
+            o.top_k        = static_cast<int>(c_.moe->top_k);
+            auto peer      = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
+            peer_decode_   = p.peer_decode;
+            peer_prefill_  = p.wide_columns > 0;
+            peer_prefill_share_ = p.wide_share;
+            peer_wide_     = peer.get();
             diagnostic("peer miss service: device " + peer->device_name() + ", library " + options_.peer_library +
                        ", budget " + std::to_string(peer->vram_bytes() >> 20) + " MiB, decode " +
-                       (peer_decode_ ? "on" : "off"));
+                       (peer_decode_ ? "on" : "off") + ", prefill " +
+                       (peer_prefill_ ? "on (" + std::to_string(p.wide_share) + "% of the non-resident experts, pieces of " +
+                                            std::to_string(p.wide_piece) + " columns)"
+                                      : std::string("off")));
             miss_service_ = std::move(peer);
             return;
         }
@@ -2080,6 +2137,21 @@ public:
             prefill_share_off_reported_ = true;
             diagnostic(std::string("prefill cpu share: the ") + miss_service_name() + " stopped (" + why +
                        "); prefill stays on the GPU for the rest of this run");
+        }
+        return false;
+    }
+
+    // NINFER_PEER_PREFILL=1, before a wide prefill call: whether it hands the peer what its stream leaves out. Once
+    // the peer service has failed, wide calls stream every expert into the primary as without the peer (the same
+    // output, up to the peer's last bits); a one-time diagnostic says so.
+    bool peer_prefill_live() noexcept {
+        if (!peer_prefill_ || peer_wide_ == nullptr) { return false; }
+        const std::string why = cpu_service_failure();
+        if (why.empty()) { return true; }
+        if (!peer_prefill_off_reported_) {
+            peer_prefill_off_reported_ = true;
+            diagnostic("peer prefill: the peer miss service stopped (" + why +
+                       "); wide prefill calls stream every expert into the primary for the rest of this run");
         }
         return false;
     }
@@ -5184,7 +5256,13 @@ private:
     // through the prompt: a 3.9K-token prompt needed 382 frames instead of 1024.
     std::uint32_t ring_need(std::int32_t widest, std::uint32_t work_frames) {
         int num = 0, den = 1;
-        if (widest <= prefill_cpu_columns_ && prefill_cpu_share_live()) {
+        if (peer_prefill_live()) {
+            // NINFER_PEER_PREFILL=1: the peer takes its share whatever the width, and every expert beyond the ring;
+            // with all of them its own, the stream copies nothing and the ring is the stream's least.
+            if (peer_prefill_share_ == 100) { return 2; }
+            num = peer_prefill_share_;
+            den = 100;
+        } else if (widest <= prefill_cpu_columns_ && prefill_cpu_share_live()) {
             const bool all = widest <= static_cast<std::int32_t>(options_.prefill_cpu_all_columns);
             num = all ? 1 : static_cast<int>(options_.prefill_cpu_share_num);
             den = all ? 1 : static_cast<int>(options_.prefill_cpu_share_den);
@@ -5558,10 +5636,13 @@ private:
         cache_before_round(device_.stream);
         auto b = batch(width);
         b.positions_end = static_cast<std::uint32_t>(begin + width); // stage_inputs: positions begin .. begin + width - 1
+        // NINFER_PEER_PREFILL=1: a streamed wide call hands the peer what its stream leaves out (below), and the CPU
+        // share none.
+        const bool peer_call = wide && ring_frames_ > 0 && stream_tables_ != nullptr && peer_prefill_live();
         // --prefill-cpu-share: the call hands the CPU its share of each layer's misses (a call wider
         // than the prefill channel's columns stays on the GPU). A streamed call first leaves each
         // layer's predicted-cold experts out of the stream (ExpertStream::Share), so they are misses.
-        b.cpu_share = width <= prefill_cpu_columns_ && prefill_cpu_share_live();
+        b.cpu_share = !peer_call && width <= prefill_cpu_columns_ && prefill_cpu_share_live();
         // --prefill-cpu-all-columns: a short call's misses see few tokens each, so the CPU takes them all.
         const bool all_to_cpu = b.cpu_share && width <= static_cast<std::int32_t>(options_.prefill_cpu_all_columns);
         forward_->set_prefill_cpu_all(all_to_cpu);
@@ -5626,10 +5707,16 @@ private:
             // The static arena is idle during a wide call: the call's residual goes there when it fits.
             forward_->use_workspace(*wide_work_, work_.get());
             const bool streaming = ring_frames_ > 0 && stream_tables_ != nullptr;
+            // NINFER_PEER_PREFILL=1: the stream leaves the peer's share of each layer's non-resident experts out (the
+            // coldest), and the call's layers hand them to the peer.
+            forward_->set_peer_prefill(peer_call);
             try {
                 if (streaming) {
                     execution::ExpertStream::Share share;
-                    if (b.cpu_share) {
+                    if (peer_call) {
+                        residency_->use_counts(stream_counts_);
+                        share = {peer_prefill_share_, 100, stream_counts_.data()};
+                    } else if (b.cpu_share) {
                         residency_->use_counts(stream_counts_);
                         share = {all_to_cpu ? 1 : static_cast<int>(options_.prefill_cpu_share_num),
                                  all_to_cpu ? 1 : static_cast<int>(options_.prefill_cpu_share_den), stream_counts_.data()};
@@ -5639,10 +5726,12 @@ private:
                 }
                 forward();
             } catch (...) {
+                forward_->set_peer_prefill(false);
                 if (streaming) { stream_->end(); }
                 forward_->use_workspace(*work_);
                 throw;
             }
+            forward_->set_peer_prefill(false);
             if (streaming) { stream_->end(); }
             forward_->use_workspace(*work_);
         }
@@ -8182,6 +8271,12 @@ private:
     // check_peer_decode). Fixed at construction: the round graphs capture the choice.
     bool peer_decode_              = false;
     bool peer_decode_off_reported_ = false;
+    // --peer-device with NINFER_PEER_PREFILL=1: wide prefill calls hand the peer the experts their stream leaves out
+    // (peer_prefill_live), peer_prefill_share_ percent of each layer's non-resident ones. Fixed at construction.
+    bool peer_prefill_              = false;
+    bool peer_prefill_off_reported_ = false;
+    int peer_prefill_share_         = 0;
+    ops::offloaded_moe::PeerMissService* peer_wide_ = nullptr; // miss_service_, when it is the peer's
     std::vector<std::uint8_t> probe_host_; // probe_logits' copy of a round's logits
     // The error word's host side: armed before a call that may hand the service jobs, read after it
     // (check_cpu_verify, check_cpu_prefill); unbound when off.
@@ -8721,11 +8816,23 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
         p.max_jobs    = om::kMaxCpuJobs;
         p.max_columns = std::max(p.max_columns, 1);
     }
+    if (peer && detail::peer_prefill_requested()) {
+        // The wide entry: calls of up to the planned wide chunk (plan_device's wide_chunk), in pieces.
+        p.wide_columns = std::min(configured_wide_chunk(), static_cast<std::int32_t>(options.max_context));
+        p.wide_piece   = std::min(detail::peer_prefill_piece(), p.wide_columns);
+        p.wide_share   = detail::peer_prefill_share();
+    }
     p.device      = sizeof(std::uint32_t);
     // The service's mapped request, x [H, max_columns], y [H, max_jobs * 8] and its done/heartbeat
     // line (CpuMissService's constructor), then the Program's 64-byte error word.
     p.pinned = sizeof(om::MissRequest) + 2ULL * om::kHidden * static_cast<std::uint64_t>(p.max_columns) +
                2ULL * om::kHidden * static_cast<std::uint64_t>(p.max_jobs) * om::kMaxColumns + 64 + 64;
+    // The wide entry's packed x and sums [H, wide_columns], ids and weights [top_k, wide_columns] (top_k at
+    // moe_route's bound, 16) and the column count's line.
+    constexpr std::uint64_t kWideTopKBound = 16;
+    p.pinned += p.wide_columns > 0 ? 2ULL * 2 * om::kHidden * static_cast<std::uint64_t>(p.wide_columns) +
+                                         2ULL * 4 * kWideTopKBound * static_cast<std::uint64_t>(p.wide_columns) + 64
+                                   : 0;
     // The worker team's buffers (CpuExpertTeam: per job column the A8 codes and scales of x and of
     // h; per job its record geometry) and the service's job list.
     constexpr std::uint64_t kColumnBytes = om::kHidden + 4 * (om::kHidden / 32) + om::kIntermediate + 4 * (om::kIntermediate / 32);

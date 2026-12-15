@@ -76,6 +76,11 @@ public:
     [[nodiscard]] bool covers_all() const noexcept { return chunk_left_ == 0 && !left_cold_; }
     // Layer l's frame table for the chunk (device).
     [[nodiscard]] const std::int32_t* table(std::uint32_t layer) const noexcept;
+    // The same table as begin() built it on the host (I32 [experts]): -1 for the experts neither resident nor
+    // streamed this chunk.
+    [[nodiscard]] const std::int32_t* host_table(std::uint32_t layer) const noexcept {
+        return tables_host_.data() + static_cast<std::size_t>(layer) * experts_;
+    }
     // Before layer `layer`'s experts: `compute` waits for the layer's copies.
     void before_experts(std::uint32_t layer, cudaStream_t compute);
     // After the layer's experts are enqueued on `compute`: the half is free once they finish; the
