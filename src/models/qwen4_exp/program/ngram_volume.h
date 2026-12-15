@@ -79,6 +79,12 @@ public:
     // background thread (pausing while read_rows reads). Once per volume; 0 does nothing. A failed
     // load read stops the loading: the blocks loaded so far still serve, the rest read from disk.
     void hold_in_ram(std::uint64_t bytes);
+    // Instead of hold_in_ram: maps the whole volume read-only, so every block is served from the kernel's page
+    // cache. No RAM is reserved: the kernel keeps the pages the traffic reads while memory is free, takes them
+    // back under pressure, and shares them with any other process that maps the file. read_rows asks the kernel
+    // to read a call's cold blocks ahead before it copies them. Once per volume; Linux only (elsewhere it throws).
+    void map_whole();
+    [[nodiscard]] bool mapped() const noexcept { return map_ != nullptr; }
     // Whole blocks of the volume, at most all of them.
     [[nodiscard]] static std::uint64_t ram_bytes(const NgramTableConfig& table, std::uint64_t bytes) noexcept {
         return std::min<std::uint64_t>(bytes / table.block_bytes, table.blocks) * table.block_bytes;
@@ -150,6 +156,12 @@ private:
         void operator()(std::byte* p) const noexcept { ::operator delete[](p, std::align_val_t{4096}); }
     };
     std::unique_ptr<std::byte[], AlignedFree> ram_;
+    // map_whole: the mapping of the whole file (header included), and its size.
+    std::byte* map_        = nullptr;
+    std::size_t map_bytes_ = 0;
+    // Block 0 of the RAM-held blocks: ram_ after hold_in_ram, the mapping past its header after map_whole.
+    const std::byte* held_ = nullptr;
+    std::filesystem::path path_;
     std::uint64_t ram_wanted_ = 0;
     std::atomic<std::uint64_t> ram_loaded_{0};
     mutable std::atomic<bool> reading_{false};

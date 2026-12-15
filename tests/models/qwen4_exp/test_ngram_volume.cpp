@@ -369,6 +369,54 @@ int main() {
             check(rows_match(cold, read(volume, cold)), "the same rows again equal the oracle");
         }
 
+#if defined(__linux__)
+        {
+            // map_whole: every block is served from the mapping. No block is read through the volume's own
+            // reads, no row is left to the drive path, and every row equals the oracle, cold and again.
+            q4::NgramVolume volume(path, table);
+            check(!volume.mapped(), "a volume is not mapped until asked");
+            volume.map_whole();
+            check(volume.mapped(), "map_whole maps the volume");
+            check(volume.ram_blocks_wanted() == table.blocks && volume.ram_blocks_loaded() == table.blocks,
+                  "a mapped volume serves every block");
+            bool threw = false;
+            try {
+                volume.map_whole();
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "map_whole is called once");
+            threw = false;
+            try {
+                volume.hold_in_ram(kBlockBytes);
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "hold_in_ram after map_whole throws");
+            std::mt19937 rng(20261215);
+            std::vector<std::uint32_t> cold(6000);
+            for (auto& r : cold) { r = static_cast<std::uint32_t>(rng() % kRows); }
+            cold.push_back(0);
+            cold.push_back(static_cast<std::uint32_t>(kRows - 1)); // the table's first and last row
+            check(volume.uncached(cold) == 0, "no row of a mapped volume is left to the drive path");
+            const auto before = volume.counters();
+            check(rows_match(cold, read(volume, cold)), "rows from the mapping equal the oracle");
+            check(volume.counters().ram - before.ram == cold.size(), "every row is copied from the mapping");
+            check(volume.counters().reads == before.reads, "a mapped volume reads no block itself");
+            check(rows_match(cold, read(volume, cold)), "the same rows again equal the oracle");
+            threw = false;
+            try {
+                (void)read(volume, std::vector<std::uint32_t>{static_cast<std::uint32_t>(kRows)});
+            } catch (const std::out_of_range&) { threw = true; }
+            check(threw, "a row past a mapped table throws out_of_range");
+        }
+        {
+            q4::NgramVolume volume(path, table);
+            volume.hold_in_ram(kBlockBytes);
+            bool threw = false;
+            try {
+                volume.map_whole();
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "map_whole after hold_in_ram throws");
+        }
+#endif
+
         {
             // borrow: the blocks after the held prefix live in RAM another owner lends (lent_ram.h). Two
             // regions at odd addresses, the first with a part its owner uses already: rows in borrowed

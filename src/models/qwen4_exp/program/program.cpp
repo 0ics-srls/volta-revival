@@ -295,6 +295,12 @@ bool peer_decode_requested() noexcept {
     const char* v = std::getenv("NINFER_PEER_DECODE");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
+// NINFER_NGRAM_MAPPED=1 maps the n-gram table (NgramVolume::map_whole) instead of holding a prefix of it in
+// reserved RAM: it goes with --ngram-ram-mib 0. Read when a Program is built.
+bool ngram_mapped_requested() noexcept {
+    const char* v = std::getenv("NINFER_NGRAM_MAPPED");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -1194,8 +1200,17 @@ public:
             // volume's drive awake (a zero period leaves the keep-alive off).
             volume_->set_keepalive(std::chrono::milliseconds(options_.ngram_keepalive_ms),
                                    std::chrono::milliseconds(kNgramKeepaliveWindowMs));
-            // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
-            volume_->hold_in_ram(options_.ngram_ram_bytes);
+            if (ngram_mapped_requested()) {
+                if (options_.ngram_ram_bytes != 0) {
+                    throw std::invalid_argument("Qwen3.8-Flash-Next: NINFER_NGRAM_MAPPED=1 maps the n-gram table and "
+                                                "reserves no RAM for it: pass --ngram-ram-mib 0 with it");
+                }
+                volume_->map_whole();
+                diagnostic("n-gram table: mapped whole, served from the page cache (no RAM reserved)");
+            } else {
+                // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
+                volume_->hold_in_ram(options_.ngram_ram_bytes);
+            }
         }
         vocab_ = dim(c_.vocab_size);
 

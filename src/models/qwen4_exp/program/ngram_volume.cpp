@@ -16,6 +16,12 @@
 #include <string>
 #include <string_view>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace ninfer::models::qwen4_exp {
 namespace {
 
@@ -44,7 +50,7 @@ unsigned NgramVolume::cache_bits() noexcept {
 
 NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table)
     : file_(path), table_(table), tags_(std::size_t{1} << cache_bits(), 0xFFFFFFFFU),
-      cache_((std::size_t{1} << cache_bits()) * table.row_bytes) {
+      cache_((std::size_t{1} << cache_bits()) * table.row_bytes), path_(path) {
     if (table.block_bytes < 4096 || table.block_bytes % 4096 != 0 || table.header_bytes % 4096 != 0) {
         throw std::runtime_error(path.string() + ": n-gram blocks and header must be whole 4 KiB pages");
     }
@@ -78,6 +84,9 @@ NgramVolume::~NgramVolume() {
     }
     keepalive_wake_.notify_all();
     if (keepalive_thread_.joinable()) { keepalive_thread_.join(); }
+#if defined(__linux__)
+    if (map_ != nullptr) { (void)::munmap(map_, map_bytes_); }
+#endif
 }
 
 std::int64_t NgramVolume::now_ns() noexcept {
@@ -101,6 +110,20 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     const std::uint64_t lent_blocks =
         lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
     misses_.clear();
+#if defined(__linux__)
+    if (map_ != nullptr) {
+        // The blocks this call copies from the mapping, asked of the kernel before the first copy: the cold ones
+        // are then read together, not one page fault after another.
+        std::uint64_t asked = table_.blocks;
+        for (const std::uint32_t row : rows) {
+            if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
+            const std::uint64_t block = row / table_.rows_per_block;
+            if (block == asked) { continue; }
+            asked = block;
+            (void)::madvise(const_cast<std::byte*>(held_) + block * table_.block_bytes, table_.block_bytes, MADV_WILLNEED);
+        }
+    }
+#endif
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
         const std::size_t slot = slot_of(rows[i]);
@@ -110,7 +133,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             ++counters_.hits;
         } else if (block < ram_blocks) {
             std::memcpy(out.data() + i * row_bytes,
-                        ram_.get() + block * table_.block_bytes + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
+                        held_ + block * table_.block_bytes + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
             ++counters_.ram;
         } else {
             const LentRam* region  = nullptr;
@@ -249,13 +272,40 @@ void NgramVolume::set_keepalive(std::chrono::milliseconds period, std::chrono::m
 }
 
 void NgramVolume::hold_in_ram(std::uint64_t bytes) {
-    if (ram_ || ram_thread_.joinable() || borrowed_) { throw std::logic_error("n-gram volume: hold_in_ram is called once"); }
+    if (ram_ || map_ != nullptr || ram_thread_.joinable() || borrowed_) {
+        throw std::logic_error("n-gram volume: hold_in_ram is called once, and not after map_whole");
+    }
     const std::uint64_t held = ram_bytes(table_, bytes);
     if (held == 0) { return; }
     ram_.reset(static_cast<std::byte*>(::operator new[](held, std::align_val_t{4096})));
+    held_        = ram_.get();
     ram_wanted_  = held / table_.block_bytes;
     ram_running_ = true;
     ram_thread_  = std::thread([this] { ram_loader(); });
+}
+
+void NgramVolume::map_whole() {
+    if (ram_ || map_ != nullptr || ram_thread_.joinable() || borrowed_) {
+        throw std::logic_error("n-gram volume: map_whole is called once, and not after hold_in_ram");
+    }
+#if defined(__linux__)
+    const std::uint64_t bytes = table_.header_bytes + table_.blocks * table_.block_bytes;
+    const int fd              = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { throw std::runtime_error("n-gram volume: cannot open " + path_.string() + " to map it"); }
+    void* at = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    (void)::close(fd);
+    if (at == MAP_FAILED) { throw std::runtime_error("n-gram volume: cannot map " + path_.string()); }
+    // Rows are read all over the table: no read-ahead around a fault, only what read_rows asks for.
+    (void)::madvise(at, bytes, MADV_RANDOM);
+    map_       = static_cast<std::byte*>(at);
+    map_bytes_ = bytes;
+    held_      = map_ + table_.header_bytes;
+    // Every block is served like a RAM-held one, and none is left to borrow room for.
+    ram_wanted_ = table_.blocks;
+    ram_loaded_.store(table_.blocks, std::memory_order_release);
+#else
+    throw std::runtime_error("n-gram volume: mapping the table is available on Linux only");
+#endif
 }
 
 std::uint64_t NgramVolume::borrow(std::span<LentRam* const> regions, std::uint64_t blocks) {
