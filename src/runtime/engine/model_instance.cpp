@@ -328,6 +328,8 @@ void validate_flash_next_options_unused(const EngineOptions& options) {
     note(set.prefill_cpu_max_columns_set || set.prefill_cpu_max_columns != unset.prefill_cpu_max_columns,
          "--prefill-cpu-max-columns");
     note(set.prefill_cpu_all_columns != 0, "--prefill-cpu-all-columns");
+    note(!set.peer_device.empty() || !set.peer_library.empty() || set.peer_vram_bytes != 0,
+         "--peer-device / --peer-library / --peer-vram-mib");
     note(set.ngram_ram_bytes != 0, "--ngram-ram-mib");
     note(set.mtp_staged_drafts, "--mtp-staged-drafts");
     note(set.mtp_draft_vocab != unset.mtp_draft_vocab, "--mtp-draft-vocab");

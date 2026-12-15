@@ -87,6 +87,24 @@ void a_call_without_a_share_is_not_checked() {
     require(w.take_prefill() == 0, "and passes");
 }
 
+// A stopped service (the peer's, with plain decode rounds handing it misses): the word is left set so that the
+// rounds keep their jobs, and nothing is armed or checked until a healthy call arms it again.
+void a_held_code_stays_until_the_next_arm() {
+    Device d;
+    CpuErrorWord w(&d.word);
+    w.arm(false, d.sync());
+    d.word = kTimedOut; // the round whose leg timed out threw before its check
+    w.hold(kTimedOut, d.sync());
+    require(d.synchronized == 1, "the unchecked round is waited for before the word is rewritten");
+    require(d.word == kTimedOut && !w.armed() && !w.prefill_armed(), "the code is held, nothing is armed");
+    w.hold(kTimedOut, d.sync());
+    require(d.synchronized == 1 && d.word == kTimedOut, "holding again waits for nothing");
+    require(w.take_prefill() == 0 && d.word == kTimedOut, "a prefill call without a share leaves it");
+    w.arm(false, d.sync());
+    require(d.synchronized == 1 && d.word == 0 && w.armed(), "the next armed call clears it");
+    require(w.take() == 0, "and passes");
+}
+
 void unbound_is_inert() {
     CpuErrorWord w;
     int synchronized = 0;
@@ -105,6 +123,7 @@ int main() {
         a_thrown_prefill_does_not_fail_the_next_verification();
         a_thrown_verification_does_not_fail_the_next_prefill();
         a_call_without_a_share_is_not_checked();
+        a_held_code_stays_until_the_next_arm();
         unbound_is_inert();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

@@ -123,6 +123,8 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
              next.prefill_cpu_max_columns_set || next.prefill_cpu_max_columns != unset.prefill_cpu_max_columns ||
              next.prefill_cpu_all_columns != 0,
          "the CPU-miss options (--cpu-verify-misses, --prefill-cpu-*)");
+    note(!next.peer_device.empty() || !next.peer_library.empty() || next.peer_vram_bytes != 0,
+         "the peer options (--peer-device, --peer-library, --peer-vram-mib)");
     note(next.gdn_async_commit || next.hc_int8 || next.hc_fused_read || next.ggml_decode_mma, "--gdn-async-commit, --hc-int8, --hc-fused-read, --ggml-decode-mma");
     note(next.context_nvme_bytes != 0 || !next.context_nvme_dir.empty(), "--context-nvme-mib, --context-nvme-dir");
     if (!ignored.empty()) {

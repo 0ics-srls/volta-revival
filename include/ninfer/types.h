@@ -866,6 +866,17 @@ struct FlashNextOptions {
     // expert routed many tokens is computed beside the GPU instead of copied over PCIe inside its
     // layer. 8 (the default) keeps the CPU job width. The same output, bit for bit.
     std::uint32_t prefill_cpu_max_columns = 8;
+    // Compute the non-resident routed experts on a second GPU instead of the CPU (--peer-device ID: its CUDA
+    // ordinal, its GPU UUID or a part of its name; never the model's device). peer_library (--peer-library FILE)
+    // is the libninfer_peer_experts.so of the build made for that GPU's architecture; it keeps the experts it is
+    // asked for in peer_vram_bytes of the peer's memory (--peer-vram-mib N; 0, the default: the peer's free memory
+    // less 1,024 MiB), the least recently used giving up their place. Every miss of an MTP verification goes to the
+    // peer (with or without cpu_verify_misses), prefill_cpu_share of a prefill call's as it would go to the CPU,
+    // and with NINFER_PEER_DECODE=1 in the environment every miss of a plain decode round. The peer's arithmetic
+    // equals the model device's bit for bit, so the same output. Empty (the default) is off.
+    std::string peer_device;
+    std::string peer_library;
+    std::uint64_t peer_vram_bytes = 0;
     // Run an MTP verification commit's GDN replay fold (the accepted columns folded into the
     // recurrent state) on a stream of its own (--gdn-async-commit; needs --spec mtp), beside the
     // drafter's catch-up and next drafts and the host's work; the next round's forward waits for it.

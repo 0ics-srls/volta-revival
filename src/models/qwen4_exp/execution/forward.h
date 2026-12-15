@@ -166,6 +166,10 @@ struct ForwardBatch {
     // A prefill or forced-token call whose routed experts hand the CPU share of their misses to
     // ForwardExperts::prefill_cpu (ignored without those channels).
     bool cpu_share = false;
+    // A plain decode round (no verification, no prefill share) whose routed experts hand their misses to
+    // ForwardExperts::cpu, the verification's channels (the peer GPU with NINFER_PEER_DECODE=1; ignored without
+    // those channels).
+    bool cpu_decode = false;
     // When not 0: every position of the call is below this (the caller knows its positions; the forward only has
     // them on the device). The QSA selection then sizes its score rows by it instead of by the context.
     std::uint32_t positions_end = 0;
@@ -285,6 +289,7 @@ struct ForwardRowsBatch {
     Tensor residual_out;             // when set: BF16 [S*H, B], the final residual (the drafter's input)
     Tensor steer;                    // when set: I32 [B], each row's steering set or -1 (ForwardBatch::steer)
     Tensor lora;                     // when set: I32 [B], each row's LoRA adapter slot or -1 (ForwardBatch::lora)
+    bool cpu_decode = false;         // the round's misses go to ForwardExperts::cpu (ForwardBatch::cpu_decode)
 };
 
 // Several rows, each verifying W consecutive speculative positions (the MTP drafter's anchor plus
@@ -674,7 +679,7 @@ private:
     Tensor attention(const AttentionParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch,
                      Tensor y);
     // The CPU channels a call of `batch` hands misses to: ForwardExperts::cpu for a verification,
-    // prefill_cpu for a cpu_share call, else none (null).
+    // prefill_cpu for a cpu_share call, ForwardExperts::cpu again for a cpu_decode round, else none (null).
     [[nodiscard]] const std::vector<ops::MoeCpuChannel>* cpu_channels(const ForwardBatch& batch) const noexcept;
     // `cpu`: the call's CPU channels (cpu_channels; null or empty: every expert on the GPU). `read`:
     // the block's input as the fused read left it (x is read->x), whose routing it uses.

@@ -528,6 +528,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.prefill_cpu_share_den = next.prefill_cpu_share.den;
     program_options.prefill_cpu_all_columns = next.prefill_cpu_all_columns;
     program_options.prefill_cpu_max_columns = next.prefill_cpu_max_columns;
+    program_options.peer_device           = next.peer_device;
+    program_options.peer_library          = next.peer_library;
+    program_options.peer_vram_bytes       = next.peer_vram_bytes;
     program_options.gdn_async_commit      = next.gdn_async_commit;
     program_options.hc_int8               = next.hc_int8;
     program_options.hc_fused_read         = next.hc_fused_read;
@@ -646,6 +649,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         cpu.prefill_chunk         = options.prefill_chunk;
         cpu.max_context           = options.max_context;
         cpu.partial_ram_residency = partial; // partial mode has no expert stream, so narrower calls
+        // --peer-device: the peer miss service's channel instead (wider: every miss of a call may go).
+        cpu.peer_device           = next.peer_device;
+        cpu.max_concurrency       = options.max_concurrency;
         const auto service  = models::qwen4_exp::plan_cpu_misses(cpu);
         cpu_misses_pageable = service.pageable; // the worker team's buffers
         demand.later_pinned += service.pinned;

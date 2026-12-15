@@ -547,6 +547,64 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// The misses on a second GPU: the same mapped channel as CpuMissService, answered by the peer library
+// (include/ninfer/ops/peer_experts_abi.h; libninfer_peer_experts.so of the peer's architecture, opened with dlopen),
+// which keeps the experts' records in the peer's memory and computes them there. Its outputs equal the GPU's and the
+// CPU service's bit for bit.
+//
+// A service thread watches the request as the CPU service's does and calls the library; a second thread keeps the
+// heartbeat changing while a call is inside the library, for at most kPeerCallLimitNs, so a long call (a first one
+// copies every record it asks for) is not mistaken for a silent host and a library that never returns still ends
+// the device's wait. A call the library refuses stops the service: it never answers again and failure() says why.
+//
+// The service owns its mapped channel buffers and one 4-byte counter on the device that is current at construction
+// (the primary). It must outlive every call that uses its channels, and its destructor must run only when no call
+// is pending.
+inline constexpr std::uint64_t kPeerCallLimitNs = 30000000000ULL;
+
+class PeerMissService : public MissService {
+public:
+    using Layer = CpuMissService::Layer;
+    struct Options {
+        // The peer among the process's CUDA devices: its ordinal, its GPU UUID (as nvidia-smi prints it, with or
+        // without "GPU-"), or a part of its name ("V100", "RTX 4090"), which must name one device only. Never the
+        // device that is current at construction.
+        std::string device;
+        std::string library;           // libninfer_peer_experts.so built for the peer's architecture
+        std::uint64_t vram_bytes = 0;  // the peer's expert cache; 0: its free memory less 1,024 MiB
+        int max_jobs    = kMaxCpuJobs; // jobs of one layer call, at most kMaxCpuJobs
+        int max_columns = 64;          // calls with more columns stay on the primary, at most kMaxCpuCallColumns
+        int experts     = 0;           // experts of every layer
+        // Every layer's expert shape ([2560, 640]; Qwen4-35B-A3B: kQwen4A3bShape).
+        MoeShape shape{};
+    };
+
+    PeerMissService(std::vector<Layer> layers, Options options);
+    ~PeerMissService() override;
+    PeerMissService(const PeerMissService&)            = delete;
+    PeerMissService& operator=(const PeerMissService&) = delete;
+
+    // Layer `layer`'s channel: every miss of at most kMaxColumns columns may go (pcie_divisor 0). A caller may
+    // narrow its max_jobs and max_columns (never above the options, which size the buffers), widen its
+    // max_job_columns and choose its rule, as with CpuMissService::channel.
+    [[nodiscard]] MoeCpuChannel channel(int layer) const override;
+    [[nodiscard]] std::uint64_t served_requests() const noexcept override;
+    [[nodiscard]] std::uint64_t served_experts() const noexcept override;
+    // The experts every peer service of this process has computed since it started (tests and diagnostics that
+    // cannot reach the service itself).
+    [[nodiscard]] static std::uint64_t process_served_experts() noexcept;
+    [[nodiscard]] std::string failure() const override;
+
+    // The peer as CUDA names it, and the budget its cache was opened with.
+    [[nodiscard]] const std::string& device_name() const noexcept;
+    [[nodiscard]] std::uint64_t vram_bytes() const noexcept;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace offloaded_moe
 
 } // namespace ninfer::ops

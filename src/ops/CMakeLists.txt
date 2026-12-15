@@ -101,6 +101,8 @@ endif()
 # Each build makes it for its own architecture and the engine of the other architecture opens it with dlopen, so
 # it exports the interface and nothing of the archives it links.
 include("${CMAKE_CURRENT_LIST_DIR}/offloaded_sparse_moe/peer/sources.cmake")
+target_sources(ninfer_ops PRIVATE ${ninfer_peer_miss_service_sources})
+target_link_libraries(ninfer_ops PRIVATE ${CMAKE_DL_LIBS})
 if(NOT WIN32 AND NOT NINFER_HOST_ONLY)
   add_library(ninfer_peer_experts SHARED ${ninfer_peer_experts_sources})
   ninfer_internal_includes(ninfer_peer_experts)

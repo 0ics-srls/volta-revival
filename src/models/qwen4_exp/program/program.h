@@ -582,6 +582,18 @@ struct ProgramOptions {
     std::uint32_t prefill_cpu_all_columns = 0;
     // FlashNextOptions::prefill_cpu_max_columns: the prefill channel's max_job_columns (1..64).
     std::uint32_t prefill_cpu_max_columns = 8;
+    // FlashNextOptions::peer_device (empty: off): the misses go to a second GPU instead of the CPU. The miss service
+    // is an ops::offloaded_moe::PeerMissService over peer_library (libninfer_peer_experts.so of the peer's
+    // architecture), with peer_vram_bytes for the peer's expert cache (0: the peer's free memory less 1,024 MiB),
+    // and it runs with or without cpu_verify_misses and MTP. Each MTP verification hands it every miss
+    // (offloaded_moe::kMaxCpuJobs per layer call, none kept for the link, whatever the link's speed;
+    // NINFER_PEER_PCIE_DIVISOR=n keeps misses / n on the primary). Prefill hands it prefill_cpu_share of the misses
+    // as it hands the CPU. With NINFER_PEER_DECODE=1 a plain decode round (one lane or several) hands it every miss
+    // too. The same outputs, bit for bit. A call whose peer leg times out throws; once the service has failed,
+    // rounds decode plain on the primary and prefill stays on it.
+    std::string peer_device;
+    std::string peer_library;
+    std::uint64_t peer_vram_bytes = 0;
     // FlashNextOptions::gdn_async_commit: a verification commit the row continues from folds its
     // GDN columns on the Program's fold stream (gdn_fold_on_side_stream); every later device use of
     // the state (the next round's front, any other entry point) waits for it. Requires MTP
@@ -731,10 +743,18 @@ inline constexpr std::int32_t kDraftVocabCjkEnd    = 120000;
 // misses. `device` is ProgramDevicePlan::cpu_misses (the service's 4-byte request counter); `pinned`
 // its mapped channel (the request, the x columns and the outputs, the done and heartbeat words) and
 // the Program's error word; `pageable` the worker team's buffers. All 0 when neither use is on.
+//
+// With peer_device the service is the peer's (`peer`; no worker team: workers and pageable 0) and is planned
+// whatever the other options are. Its verification channel hands every miss: verify_jobs kMaxCpuJobs on any link,
+// pcie_divisor 0 (or NINFER_PEER_PCIE_DIVISOR), a miss of up to verify_job_columns columns. With
+// NINFER_PEER_DECODE=1 (`peer_decode`) plain decode rounds use that channel too, so it exists without MTP and
+// verify_columns covers a round of max_concurrency rows.
 struct CpuMissPlan {
     int workers = 0, max_jobs = 0, max_columns = 0;
     int verify_jobs = 0, verify_columns = 0, pcie_divisor = 0;
     int verify_jobs_slow_link = 0; // verify_jobs on a link below half the reference (the CPU takes more)
+    int verify_job_columns    = 0; // the verification channel's max_job_columns
+    bool peer = false, peer_decode = false;
     int prefill_jobs = 0, prefill_columns = 0, share_num = 0, share_den = 0;
     std::uint64_t device   = 0;
     std::uint64_t pinned   = 0;
@@ -817,6 +837,13 @@ public:
     // has run as one graph waiting for their n-gram rows (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_ngram_flag_rounds() noexcept;
     [[nodiscard]] static std::uint64_t process_ngram_flag_verifications() noexcept;
+    // Tests: while on, every plain decode round (one lane or several) and every one-lane MTP verification of every
+    // Program in this process reads its BF16 logits back after the round's device wait and folds their bytes into
+    // one digest (FNV-1a, 64 bits), so two runs' logits can be compared bit for bit through the Engine. Turning it
+    // on resets the digest and the count of rounds.
+    static void probe_round_logits(bool on) noexcept;
+    [[nodiscard]] static std::uint64_t process_logit_digest() noexcept;
+    [[nodiscard]] static std::uint64_t process_logit_rounds() noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);

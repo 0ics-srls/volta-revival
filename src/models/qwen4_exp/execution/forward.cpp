@@ -1363,7 +1363,9 @@ const std::vector<ops::MoeCpuChannel>* Forward::cpu_channels(const ForwardBatch&
     if (batch.verify != nullptr) { return &experts_.cpu; }
     // A streamed call too: its misses are the experts the stream left out (beyond the ring, or the
     // cold set ExpertStream::Share left out).
-    return batch.cpu_share ? &experts_.prefill_cpu : nullptr;
+    if (batch.cpu_share) { return &experts_.prefill_cpu; }
+    // A plain decode round whose misses go to the verification's channels (ForwardBatch::cpu_decode).
+    return batch.cpu_decode ? &experts_.cpu : nullptr;
 }
 
 std::pair<Tensor, Tensor> Forward::feed_forward(const BlockParameters& block, std::uint32_t layer, const Tensor& y,
@@ -1654,7 +1656,8 @@ void Forward::layer_rows(std::uint32_t layer, const ForwardRowsBatch& batch) {
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn_rows(std::get<GdnParameters>(block.mixer), xa, compact, batch)
                    : attention_rows(std::get<AttentionParameters>(block.mixer), xa, compact, batch);
-    feed_forward(block, layer, y, inject, residual_, nullptr, /*cpu=*/nullptr);
+    // ForwardRowsBatch::cpu_decode: the rows' misses go to the verification's channels.
+    feed_forward(block, layer, y, inject, residual_, nullptr, batch.cpu_decode ? &experts_.cpu : nullptr);
     steer(layer, residual_, batch.steer);
 }
 

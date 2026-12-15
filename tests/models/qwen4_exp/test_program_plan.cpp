@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -743,6 +744,44 @@ int main() {
         with_leg.io         = 500;
         with_leg.cpu_misses = 4;
         check(with_leg.fixed_bytes() == 504, "fixed_bytes counts the CPU service's counter");
+
+        // --peer-device: the peer miss service is planned whatever else is on (no worker team); its verification
+        // channel takes every miss on any link, and with NINFER_PEER_DECODE=1 plain rounds of max_concurrency rows
+        // use it too, MTP or not.
+        q4::ProgramOptions peer;
+        peer.max_context     = 32768;
+        peer.max_concurrency = 4;
+        peer.peer_device     = "1";
+        peer.peer_library    = "libninfer_peer_experts.so";
+        const q4::CpuMissPlan idle = q4::plan_cpu_misses(peer);
+        check(idle.peer && !idle.peer_decode && idle.device == 4 && idle.workers == 0 && idle.verify_jobs == 0 &&
+                  idle.max_jobs == om::kMaxCpuJobs && idle.max_columns == 1,
+              "the peer alone starts its service with no channel in use");
+        check(idle.pageable == 512 * sizeof(const std::uint8_t*), "the peer service's pageable demand is its record list");
+        peer.mtp_draft_tokens = 3;
+        const q4::CpuMissPlan peer_verify = q4::plan_cpu_misses(peer);
+        check(peer_verify.verify_jobs == om::kMaxCpuJobs && peer_verify.verify_jobs_slow_link == om::kMaxCpuJobs &&
+                  peer_verify.pcie_divisor == 0 && peer_verify.verify_columns == 4 &&
+                  peer_verify.verify_job_columns == 4 && peer_verify.max_columns == 4,
+              "with MTP every miss of a verification goes to the peer, none kept for the link, without "
+              "--cpu-verify-misses");
+        check(peer_verify.pinned == sizeof(om::MissRequest) + 2ULL * 2560 * 4 + 2ULL * 2560 * 512 * 8 + 64 + 64,
+              "the peer pins x for the verification's columns and y for 512 jobs of 8 columns");
+        check(served.verify_job_columns == om::kMaxColumns, "the CPU's verification jobs keep the CPU job width");
+#ifndef _WIN32
+        peer.mtp_draft_tokens = 0;
+        check(setenv("NINFER_PEER_DECODE", "1", 1) == 0, "setenv");
+        const q4::CpuMissPlan peer_decode = q4::plan_cpu_misses(peer);
+        check(peer_decode.peer_decode && peer_decode.verify_jobs == om::kMaxCpuJobs && peer_decode.verify_columns == 4 &&
+                  peer_decode.verify_job_columns == 4,
+              "NINFER_PEER_DECODE=1 plans the channel for a round of max_concurrency rows without MTP");
+        check(setenv("NINFER_PEER_PCIE_DIVISOR", "3", 1) == 0, "setenv");
+        check(q4::plan_cpu_misses(peer).pcie_divisor == 3, "NINFER_PEER_PCIE_DIVISOR keeps its share on the primary");
+        peer.peer_device.clear();
+        check(q4::plan_cpu_misses(peer).device == 0 && !q4::plan_cpu_misses(peer).peer_decode,
+              "the two variables do nothing without --peer-device");
+        check(unsetenv("NINFER_PEER_DECODE") == 0 && unsetenv("NINFER_PEER_PCIE_DIVISOR") == 0, "unsetenv");
+#endif
 
         // --prefill-cpu-share: the same service, started for it alone (no MTP needed), its buffers sized
         // for every miss of a prefill call (kMaxCpuJobs jobs; the wider of the chunk and a streamed

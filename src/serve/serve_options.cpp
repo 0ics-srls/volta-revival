@@ -270,7 +270,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained|--no-mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|tokenizer|off] [--mtp-rows-verify] [--ngram-prefetch] "
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
-           "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--gdn-async-commit] [--hc-int8 [--hc-fused-read]] "
+           "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--peer-device ID --peer-library FILE [--peer-vram-mib N]] [--gdn-async-commit] [--hc-int8 [--hc-fused-read]] "
            "[--ngram-flag-wait] [--partial-ram-residency] [--ggml-decode-mma] "
            "[--ram-headroom-mib N] [--allow-unlocked-host-memory] [--expert-cache-mib N] [--engram-dir DIR] [--context-nvme-mib N [--context-nvme-dir DIR]] "
            "[--chat-template FILE] "
@@ -467,7 +467,13 @@ std::string serve_usage_text(const char* argv0) {
            "is off); --prefill-cpu-max-columns N (with --prefill-cpu-share, 1..128) lets the CPU take uncached "
            "experts routed up to N tokens, a wider one as several jobs of 8, so a cold expert routed many "
            "tokens is computed beside the GPU instead of copied over PCIe inside its layer (scripts/run-v100.sh "
-           "sets 64; the same output, bit for bit; 8, the default, is the CPU job width); --gdn-async-commit "
+           "sets 64; the same output, bit for bit; 8, the default, is the CPU job width); --peer-device ID "
+           "(a second GPU: its CUDA ordinal, GPU UUID or a part of its name) with --peer-library FILE (the "
+           "libninfer_peer_experts.so built for that GPU's architecture) computes the uncached experts on that "
+           "GPU instead of the CPU: every one of an MTP verification round, the --prefill-cpu-share of a prefill "
+           "call, and with NINFER_PEER_DECODE=1 in the environment every one of a plain decode round; the peer "
+           "keeps the experts it is asked for in --peer-vram-mib N of its memory (default: its free memory less "
+           "1024 MiB) (the same output, bit for bit; off by default); --gdn-async-commit "
            "(--spec mtp) folds each verification's accepted columns into the GDN state on a side stream "
            "while the drafter catches up and drafts the next round (the same state, bit for bit; off by "
            "default); --hc-int8 makes int8 copies of the hyper-connection mixers' weights at startup and "
@@ -1307,6 +1313,15 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         } else if (arg == "--expert-cache-mib") {
             options.flash_next.expert_cache_bytes =
                 parse_mib_bytes(require_value("--expert-cache-mib"), "expert-cache-mib");
+        } else if (arg == "--peer-device") {
+            options.flash_next.peer_device = require_value("--peer-device");
+            if (options.flash_next.peer_device.empty()) { throw std::invalid_argument("--peer-device needs a device"); }
+        } else if (arg == "--peer-library") {
+            options.flash_next.peer_library = require_value("--peer-library");
+            if (options.flash_next.peer_library.empty()) { throw std::invalid_argument("--peer-library needs a file"); }
+        } else if (arg == "--peer-vram-mib") {
+            options.flash_next.peer_vram_bytes = parse_mib_bytes(require_value("--peer-vram-mib"), "peer-vram-mib");
+            if (options.flash_next.peer_vram_bytes == 0) { throw std::invalid_argument("--peer-vram-mib must be above 0"); }
         } else if (arg == "--context-nvme-mib") {
             options.flash_next.context_nvme_bytes =
                 parse_mib_bytes(require_value("--context-nvme-mib"), "context-nvme-mib");
@@ -1599,6 +1614,15 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         options.flash_next.prefill_cpu_share.num == 0) {
         throw std::invalid_argument("--cpu-verify-workers sizes the CPU team of --cpu-verify-misses and "
                                     "--prefill-cpu-share: add one of them");
+    }
+    if (!options.flash_next.peer_device.empty() && options.flash_next.peer_library.empty()) {
+        throw std::invalid_argument("--peer-device computes the uncached experts on a second GPU with the peer "
+                                    "library built for its architecture: add --peer-library FILE");
+    }
+    if (options.flash_next.peer_device.empty() &&
+        (!options.flash_next.peer_library.empty() || options.flash_next.peer_vram_bytes != 0)) {
+        throw std::invalid_argument("--peer-library and --peer-vram-mib set up the second GPU of --peer-device: "
+                                    "add --peer-device ID");
     }
     if (options.context_store_path.empty() &&
         (context_store_tuning || options.context_store_max_gib)) {

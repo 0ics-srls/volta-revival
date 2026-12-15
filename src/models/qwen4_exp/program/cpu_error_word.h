@@ -41,6 +41,19 @@ public:
     // until the next arm() drops it.
     void skip() noexcept { prefill_ = false; }
 
+    // Once the service has stopped for good, before launching a call that would hand it jobs: leaves `code`
+    // (not 0) in the word, unarmed, so the call's kernels find the word set and keep every job on the device.
+    // `synchronize` runs first when an earlier armed call was never checked, as in arm(). The word stays set
+    // until the next arm().
+    template <class Synchronize>
+    void hold(std::uint32_t code, Synchronize&& synchronize) {
+        if (word_ == nullptr) { return; }
+        if (armed_) { synchronize(); }
+        ref().store(code, std::memory_order_relaxed);
+        armed_   = false;
+        prefill_ = false;
+    }
+
     // After the armed call synchronized: its code (0: every CPU leg answered), and the word clear.
     std::uint32_t take() noexcept {
         if (word_ == nullptr) { return 0; }

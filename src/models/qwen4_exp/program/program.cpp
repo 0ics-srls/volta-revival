@@ -283,6 +283,31 @@ std::atomic<std::uint64_t> g_async_gdn_folds{0};
 // (Program::process_ngram_flag_rounds / process_ngram_flag_verifications).
 std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
 std::atomic<std::uint64_t> g_ngram_flag_verifications{0};
+// Program::probe_round_logits: whether rounds read their logits back, the digest of every byte read and the rounds.
+constexpr std::uint64_t kLogitDigestSeed = 0xCBF29CE484222325ULL; // FNV-1a, 64 bits
+std::atomic<bool> g_probe_logits{false};
+std::atomic<std::uint64_t> g_logit_digest{kLogitDigestSeed};
+std::atomic<std::uint64_t> g_logit_rounds{0};
+
+// --peer-device: NINFER_PEER_DECODE=1 hands the peer the misses of plain decode rounds too. Read when a Program is
+// planned and when it is built, never cached: one process may build Programs with either setting.
+bool peer_decode_requested() noexcept {
+    const char* v = std::getenv("NINFER_PEER_DECODE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+// --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
+// primary (which then reads them over PCIe); 0, the default, keeps none.
+int peer_pcie_divisor() {
+    const char* v = std::getenv("NINFER_PEER_PCIE_DIVISOR");
+    if (v == nullptr || *v == '\0') { return 0; }
+    char* end    = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < 0 || n > 1'000'000) {
+        throw std::invalid_argument("NINFER_PEER_PCIE_DIVISOR must be a whole number from 0 to 1000000, not \"" +
+                                    std::string(v) + "\"");
+    }
+    return static_cast<int>(n);
+}
 static_assert(kWaitFlagTimeoutNs == ops::offloaded_moe::kHeartbeatTimeoutNs,
               "the n-gram flag wait times out like the CPU-miss wait");
 
@@ -717,6 +742,7 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
         const std::string dense = " acts on routed experts, which this dense model does not have: remove it";
         if (o.partial_ram_residency) { refuse("--partial-ram-residency" + dense); }
         if (o.cpu_verify_misses) { refuse("--cpu-verify-misses" + dense); }
+        if (!o.peer_device.empty()) { refuse("--peer-device" + dense); }
         if (o.prefill_cpu_share_num != 0) { refuse("--prefill-cpu-share" + dense); }
         if (o.shared_expert_stream) { refuse("--shared-expert-stream" + dense); }
         if (o.moe_precast_input) { refuse("--moe-precast-input" + dense); }
@@ -743,6 +769,7 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
         const bool qwen4_a3b = c.hidden_size == ops::offloaded_moe::kQwen4A3bShape.hidden &&
                                c.moe->intermediate == ops::offloaded_moe::kQwen4A3bShape.intermediate;
         if (o.cpu_verify_misses && !qwen4_a3b) { refuse("--cpu-verify-misses" + shape); }
+        if (!o.peer_device.empty() && !qwen4_a3b) { refuse("--peer-device" + shape); }
         if (o.prefill_cpu_share_num != 0 && !qwen4_a3b) { refuse("--prefill-cpu-share" + shape); }
         if (o.moe_gate_up_registers && !qwen4_a3b) { refuse("--moe-gate-up-registers" + shape); }
     }
@@ -812,6 +839,15 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.cpu_verify_misses && o.mtp_draft_tokens == 0) {
         throw std::invalid_argument(M + ": --cpu-verify-misses computes MTP verification rounds' misses "
                                     "on the CPU and needs --spec mtp: add --spec mtp or remove --cpu-verify-misses");
+    }
+    if (!o.peer_device.empty() && o.peer_library.empty()) {
+        throw std::invalid_argument(M + ": --peer-device computes the misses on a second GPU with the peer library "
+                                    "built for that GPU's architecture: add --peer-library "
+                                    "<libninfer_peer_experts.so> or remove --peer-device");
+    }
+    if (o.peer_device.empty() && (!o.peer_library.empty() || o.peer_vram_bytes != 0)) {
+        throw std::invalid_argument(M + ": --peer-library and --peer-vram-mib set up the second GPU of --peer-device: "
+                                    "add --peer-device or remove them");
     }
     if (o.cpu_verify_workers < 1 || o.cpu_verify_workers > 64) {
         throw std::invalid_argument(M + ": --cpu-verify-workers must be in [1, 64]");
@@ -1487,7 +1523,7 @@ public:
             // call's plan), each narrowed to its own jobs, columns and rule.
             const CpuMissPlan p  = plan_cpu_misses(options_);
             const bool slow_link = link_ > 0.0 && link_ < kSlowLinkShare * kReferenceLinkBytesPerSecond;
-            if (slow_link && p.verify_jobs > 0) {
+            if (slow_link && p.verify_jobs > 0 && !p.peer) {
                 char line[160];
                 std::snprintf(line, sizeof(line),
                               "verification misses: up to %d per layer call on the CPU, none kept for the %.1f GB/s link",
@@ -1501,6 +1537,8 @@ public:
                 return v != nullptr && std::strcmp(v, "1") == 0;
             }();
             const bool enable_cpu_verify = p.verify_jobs > 0 && (!full_cache_startup || force_cpu_verify);
+            // Peer decode uses the verification channels: without them its rounds arm and check nothing.
+            if (!enable_cpu_verify) { peer_decode_ = false; }
             if (full_cache_startup && p.verify_jobs > 0 && !force_cpu_verify) {
                 diagnostic("verification misses: bypassed on full VRAM expert cache (avoids dead cpu_plan/cpu_wait launches; set NINFER_FULL_CACHE_CPU_VERIFY=1 to force)");
             }
@@ -1510,7 +1548,9 @@ public:
                     ops::MoeCpuChannel verify = channel;
                     verify.max_jobs           = slow_link ? p.verify_jobs_slow_link : p.verify_jobs;
                     verify.max_columns        = p.verify_columns;
-                    verify.pcie_divisor       = slow_link ? kSlowLinkPcieDivisor : p.pcie_divisor;
+                    // The peer's rule is the plan's on any link (every miss, or NINFER_PEER_PCIE_DIVISOR).
+                    verify.pcie_divisor       = slow_link && !p.peer ? kSlowLinkPcieDivisor : p.pcie_divisor;
+                    verify.max_job_columns    = p.verify_job_columns;
                     experts.cpu.push_back(verify);
                 }
                 if (p.prefill_jobs > 0) {
@@ -1620,8 +1660,10 @@ public:
             // The service outlives the forward (declared before it) and stops after this
             // synchronization, when no call can be waiting for it.
             try {
-                diagnostic("cpu miss service: " + std::to_string(miss_service_->served_requests()) + " requests, " +
-                           std::to_string(miss_service_->served_experts()) + " experts served on the CPU");
+                diagnostic(std::string(peer_service() ? "peer" : "cpu") + " miss service: " +
+                           std::to_string(miss_service_->served_requests()) + " requests, " +
+                           std::to_string(miss_service_->served_experts()) + " experts served on the " +
+                           (peer_service() ? "peer" : "CPU"));
             } catch (...) {}
         }
         if (residency_ && residency_->partial()) {
@@ -1828,11 +1870,8 @@ public:
             throw std::logic_error("Qwen3.8-Flash-Next: the CPU miss service (--cpu-verify-misses, "
                                    "--prefill-cpu-share) needs one expert bank per layer");
         }
-        ops::offloaded_moe::CpuMissService::Options o;
-        o.workers     = p.workers;
-        o.max_jobs    = p.max_jobs;
-        o.max_columns = p.max_columns;
-        o.shape       = {static_cast<std::int32_t>(c_.hidden_size), static_cast<std::int32_t>(c_.moe->intermediate)};
+        const ops::offloaded_moe::MoeShape shape{static_cast<std::int32_t>(c_.hidden_size),
+                                                 static_cast<std::int32_t>(c_.moe->intermediate)};
         cpu_error_.emplace(64);
         std::memset(cpu_error_->data(), 0, 64);
         void* mapped = nullptr;
@@ -1842,7 +1881,30 @@ public:
         }
         cpu_error_device_ = static_cast<std::uint32_t*>(mapped);
         cpu_error_word_   = CpuErrorWord(static_cast<std::uint32_t*>(cpu_error_->data()));
-        miss_service_     = std::make_unique<ops::offloaded_moe::CpuMissService>(std::move(layers), o);
+        // The one place that chooses who answers the misses: --peer-device, the second GPU; else the CPU.
+        if (p.peer) {
+            ops::offloaded_moe::PeerMissService::Options o;
+            o.device      = options_.peer_device;
+            o.library     = options_.peer_library;
+            o.vram_bytes  = options_.peer_vram_bytes;
+            o.max_jobs    = p.max_jobs;
+            o.max_columns = p.max_columns;
+            o.experts     = static_cast<int>(c_.moe->experts);
+            o.shape       = shape;
+            auto peer     = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
+            peer_decode_  = p.peer_decode;
+            diagnostic("peer miss service: device " + peer->device_name() + ", library " + options_.peer_library +
+                       ", budget " + std::to_string(peer->vram_bytes() >> 20) + " MiB, decode " +
+                       (peer_decode_ ? "on" : "off"));
+            miss_service_ = std::move(peer);
+            return;
+        }
+        ops::offloaded_moe::CpuMissService::Options o;
+        o.workers     = p.workers;
+        o.max_jobs    = p.max_jobs;
+        o.max_columns = p.max_columns;
+        o.shape       = shape;
+        miss_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(std::move(layers), o);
     }
 
     // --ngram-flag-wait: the mapped flag (line 0) and error word (line 1), zeroed, their device
@@ -1941,15 +2003,55 @@ public:
     // service whose thread has failed never answers again (each layer's wait would time out), so
     // rounds decode plain from then on; the output is the same.
     bool cpu_verify_failed() noexcept {
-        if (!options_.cpu_verify_misses || !miss_service_) { return false; }
+        if (!(options_.cpu_verify_misses || peer_service()) || !miss_service_) { return false; }
         const std::string why = cpu_service_failure();
         if (why.empty()) { return false; }
         if (!cpu_verify_off_reported_) {
             cpu_verify_off_reported_ = true;
-            diagnostic("cpu verify misses: the CPU miss service stopped (" + why +
-                       "); MTP speculation is off for the rest of this run");
+            diagnostic(std::string(peer_service() ? "peer" : "cpu") + " verify misses: the " + miss_service_name() +
+                       " stopped (" + why + "); MTP speculation is off for the rest of this run");
         }
         return true;
+    }
+
+    // --peer-device: the miss service is the second GPU's (ops::offloaded_moe::PeerMissService).
+    bool peer_service() const noexcept { return !options_.peer_device.empty(); }
+    const char* miss_service_name() const noexcept { return peer_service() ? "peer miss service" : "CPU miss service"; }
+
+    // --peer-device with NINFER_PEER_DECODE=1, before a plain decode round launches: its peer legs report to a
+    // clear error word. Once the service has failed (it never answers again) the word is left set instead: a layer
+    // call that finds it set hands the service nothing, so the rounds (and the graphs that captured their peer
+    // legs) keep every miss on the primary, with the same output and no wait.
+    void arm_peer_decode() {
+        if (!peer_decode_) { return; }
+        const std::string why = cpu_service_failure();
+        if (why.empty()) {
+            arm_cpu_error(false);
+            return;
+        }
+        if (!peer_decode_off_reported_) {
+            peer_decode_off_reported_ = true;
+            diagnostic("peer decode: the peer miss service stopped (" + why +
+                       "); decode rounds keep their misses on the primary for the rest of this run");
+        }
+        cpu_error_word_.hold(ops::offloaded_moe::kErrorHostSilent, [this] { device_.synchronize(); });
+    }
+    // After that round synchronized: a peer leg that timed out fails the round (check_cpu_misses).
+    void check_peer_decode() {
+        if (!peer_decode_ || !cpu_error_word_.armed()) { return; }
+        check_cpu_misses("--peer-device (NINFER_PEER_DECODE=1)", "a decode round");
+    }
+
+    // Program::probe_round_logits: a round's BF16 logits, read back after its device wait and folded into the
+    // process's digest.
+    void probe_logits(const void* logits, std::size_t bytes) {
+        if (!g_probe_logits.load(std::memory_order_relaxed)) { return; }
+        probe_host_.resize(bytes);
+        CUDA_CHECK(cudaMemcpy(probe_host_.data(), logits, bytes, cudaMemcpyDeviceToHost));
+        std::uint64_t digest = g_logit_digest.load(std::memory_order_relaxed);
+        for (const std::uint8_t byte : probe_host_) { digest = (digest ^ byte) * 0x100000001B3ULL; }
+        g_logit_digest.store(digest, std::memory_order_relaxed);
+        g_logit_rounds.fetch_add(1, std::memory_order_relaxed);
     }
 
     // --prefill-cpu-share, before a prefill or forced-token call: whether it hands its share to the
@@ -1961,7 +2063,7 @@ public:
         if (why.empty()) { return true; }
         if (!prefill_share_off_reported_) {
             prefill_share_off_reported_ = true;
-            diagnostic("prefill cpu share: the CPU miss service stopped (" + why +
+            diagnostic(std::string("prefill cpu share: the ") + miss_service_name() + " stopped (" + why +
                        "); prefill stays on the GPU for the rest of this run");
         }
         return false;
@@ -1997,11 +2099,13 @@ public:
         const std::string why = cpu_service_failure();
         char code[64];
         std::snprintf(code, sizeof(code), "layer %u, code 0x%04X", failed >> 16U, failed & 0xFFFFU);
-        throw std::runtime_error(std::string("Qwen3.8-Flash-Next: ") + flag +
-                                 ": the CPU miss service did not answer " + call + " (" + code +
+        throw std::runtime_error(std::string("Qwen3.8-Flash-Next: ") + flag + ": the " + miss_service_name() +
+                                 " did not answer " + call + " (" + code +
                                  (why.empty() ? std::string() : "; " + why) + ")");
     }
-    void check_cpu_verify() { check_cpu_misses("--cpu-verify-misses", "a verification"); }
+    void check_cpu_verify() {
+        check_cpu_misses(peer_service() ? "--peer-device" : "--cpu-verify-misses", "a verification");
+    }
     // After a prefill or forced-token call: only a call that handed the service its share can have
     // set the word (a verification checks its own round).
     void check_cpu_prefill() {
@@ -2850,6 +2954,7 @@ public:
             upload_inputs(position, 1);
             cache_before_round(device_.stream);
             join_gdn_fold(); // the front reads and writes the recurrent state
+            arm_peer_decode();
             if (rows_in_graph(G().front_runs > 0 && G().back_runs > 0)) {
                 run_decode_round();
                 const nvtx::ScopedRange rows(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode);
@@ -2871,6 +2976,8 @@ public:
                 device_.synchronize();
             }
             check_ngram_flag(); // before anything reads the round's outputs
+            check_peer_decode();
+            probe_logits(logits16_.data, 2ULL * c_.vocab_size);
             runtime::ExecutionTiming timing;
             timing.device_wait_ns = elapsed_ns(wait);
             pending_token_        = sampled_token();
@@ -5419,6 +5526,8 @@ private:
         if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {1}); }
         b.ngram_rows       = ngram_rows_view(base + io.ngram, width);
         b.verify           = verify;
+        // NINFER_PEER_DECODE=1: a plain decode round hands the peer its misses (decode() arms and checks it).
+        b.cpu_decode       = round && verify == nullptr && peer_decode_;
         if (round && plan_.drafts > 0) {
             b.residual_out = Tensor(static_cast<std::byte*>(spec_backing_.p) + plan_.spec.residuals, DType::BF16,
                                     {dim(c_.residual_width()), width});
@@ -5638,6 +5747,7 @@ private:
             }
             stage_rows_inputs(lanes);
             cache_before_round(device_.stream);
+            arm_peer_decode();
             run_rows_part(lanes, Part::Front);
             {
                 const nvtx::ScopedRange rows(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode);
@@ -5654,6 +5764,8 @@ private:
                 const nvtx::ScopedRange waiting(nvtx::Name::DecodeOrdinaryWait, nvtx::Category::Decode);
                 device_.synchronize();
             }
+            check_peer_decode(); // before anything reads the round's outputs
+            probe_logits(logits16_.data, 2ULL * c_.vocab_size * static_cast<std::size_t>(B));
             runtime::ExecutionTiming timing;
             timing.device_wait_ns = elapsed_ns(wait);
             for (std::int32_t b = 0; b < B; ++b) { round_tokens_[static_cast<std::size_t>(b)] = sampled_token(static_cast<std::size_t>(b)); }
@@ -5732,6 +5844,8 @@ private:
         if (plan_.drafts > 0) {
             b.residual_out = Tensor(spec_base() + plan_.spec.residuals, DType::BF16, {dim(c_.residual_width()), B});
         }
+        // NINFER_PEER_DECODE=1: the rows round hands the peer its misses (decode_rows() arms and checks it).
+        b.cpu_decode = peer_decode_;
         return b;
     }
 
@@ -6615,6 +6729,7 @@ private:
         const std::uint32_t flag_error = take_ngram_flag_error();
         check_cpu_verify();
         throw_ngram_flag(flag_error);
+        probe_logits(logits16_.data, 2ULL * c_.vocab_size * static_cast<std::size_t>(W));
         const std::int32_t LC = words[sp.w_counts], A = words[sp.w_accepted];
         const std::int32_t kept = relaxed ? words[sp.w_relaxed] : 0;
         if (LC < 1 || LC > W || A != LC - 1 || kept < 0 || kept > A) {
@@ -8048,6 +8163,11 @@ private:
     std::uint32_t* cpu_error_device_ = nullptr;
     bool cpu_verify_off_reported_    = false;
     bool prefill_share_off_reported_ = false;
+    // --peer-device with NINFER_PEER_DECODE=1: plain decode rounds hand the peer their misses (arm_peer_decode,
+    // check_peer_decode). Fixed at construction: the round graphs capture the choice.
+    bool peer_decode_              = false;
+    bool peer_decode_off_reported_ = false;
+    std::vector<std::uint8_t> probe_host_; // probe_logits' copy of a round's logits
     // The error word's host side: armed before a call that may hand the service jobs, read after it
     // (check_cpu_verify, check_cpu_prefill); unbound when off.
     CpuErrorWord cpu_error_word_;
@@ -8522,11 +8642,14 @@ std::uint64_t plan_mtp_draft_probs(const ProgramOptions& options) {
 
 CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
     namespace om        = ops::offloaded_moe;
-    const bool verify   = options.cpu_verify_misses && options.mtp_draft_tokens > 0;
+    const bool peer     = !options.peer_device.empty();
+    const bool verify   = (options.cpu_verify_misses || peer) && options.mtp_draft_tokens > 0;
     const bool prefill  = options.prefill_cpu_share_num > 0;
-    if (!verify && !prefill) { return {}; }
+    if (!verify && !prefill && !peer) { return {}; }
     CpuMissPlan p;
-    p.workers = static_cast<int>(options.cpu_verify_workers);
+    p.peer        = peer;
+    p.peer_decode = peer && detail::peer_decode_requested();
+    p.workers     = peer ? 0 : static_cast<int>(options.cpu_verify_workers);
     if (verify) {
         // The service's defaults (PR 11: one or two misses hide behind a verification layer's GPU
         // work) but its column cap: the widest verification.
@@ -8546,6 +8669,19 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
                                            execution::kMaxForwardRows)
                                 : single_row_columns;
         p.pcie_divisor   = defaults.pcie_divisor;
+        p.verify_job_columns = om::kMaxColumns;
+    }
+    if (peer) {
+        // Every miss of a verification goes: no count cap on any link, none kept for the link, and a miss as wide
+        // as the call (a job wider than 8 columns takes several request slots). With NINFER_PEER_DECODE=1 a plain
+        // round of up to max_concurrency rows uses the same channel, MTP or not.
+        if (p.peer_decode) { p.verify_columns = std::max(p.verify_columns, static_cast<int>(options.max_concurrency)); }
+        if (p.verify_columns > 0) {
+            p.verify_jobs           = om::kMaxCpuJobs;
+            p.verify_jobs_slow_link = om::kMaxCpuJobs;
+            p.pcie_divisor          = detail::peer_pcie_divisor();
+            p.verify_job_columns    = std::min(p.verify_columns, om::kMaxCpuSplitColumns);
+        }
     }
     if (prefill) {
         // Every miss may go (Basalt's share has no count cap), in calls of up to the wider of the
@@ -8564,6 +8700,12 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
     }
     p.max_jobs    = std::max({p.verify_jobs, p.verify_jobs_slow_link, p.prefill_jobs});
     p.max_columns = std::max(p.verify_columns, p.prefill_columns);
+    if (peer) {
+        // The peer service runs whatever uses it (a Program with neither MTP, a prefill share nor peer decode opens
+        // the peer and hands it nothing).
+        p.max_jobs    = om::kMaxCpuJobs;
+        p.max_columns = std::max(p.max_columns, 1);
+    }
     p.device      = sizeof(std::uint32_t);
     // The service's mapped request, x [H, max_columns], y [H, max_jobs * 8] and its done/heartbeat
     // line (CpuMissService's constructor), then the Program's 64-byte error word.
@@ -8574,6 +8716,8 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
     constexpr std::uint64_t kColumnBytes = om::kHidden + 4 * (om::kHidden / 32) + om::kIntermediate + 4 * (om::kIntermediate / 32);
     p.pageable = static_cast<std::uint64_t>(p.max_jobs) *
                  (om::kMaxColumns * kColumnBytes + sizeof(om::RecordGeometry) + sizeof(om::CpuExpertJob));
+    // The peer service has no worker team: its request's list of record addresses only.
+    if (peer) { p.pageable = static_cast<std::uint64_t>(p.max_jobs) * sizeof(const std::uint8_t*); }
     return p;
 }
 
@@ -8647,6 +8791,15 @@ Program::ExpertCacheCounters Program::expert_cache_counters() const noexcept { r
 std::uint64_t Program::process_async_gdn_folds() noexcept {
     return detail::g_async_gdn_folds.load(std::memory_order_relaxed);
 }
+void Program::probe_round_logits(bool on) noexcept {
+    if (on) {
+        detail::g_logit_digest.store(detail::kLogitDigestSeed, std::memory_order_relaxed);
+        detail::g_logit_rounds.store(0, std::memory_order_relaxed);
+    }
+    detail::g_probe_logits.store(on, std::memory_order_relaxed);
+}
+std::uint64_t Program::process_logit_digest() noexcept { return detail::g_logit_digest.load(std::memory_order_relaxed); }
+std::uint64_t Program::process_logit_rounds() noexcept { return detail::g_logit_rounds.load(std::memory_order_relaxed); }
 std::uint64_t Program::process_ngram_flag_rounds() noexcept {
     return detail::g_ngram_flag_rounds.load(std::memory_order_relaxed);
 }
