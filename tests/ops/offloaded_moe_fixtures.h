@@ -288,4 +288,74 @@ inline Criterion measure(std::span<const std::uint16_t> got, std::span<const dou
 
 inline bool accept(const Criterion& c) { return c.finite && c.normwise <= 0x1p-8 && c.worst <= 0x1p-5; }
 
+// The expert's exact value on one BF16 column: expert_oracle without the two A8 casts (h still rounded to binary32).
+// What sm_70's FP16 tensor-core route approximates (expert_hmma_sm70.h).
+inline std::vector<double> expert_oracle_exact(const DecodedRecord& w, const std::uint16_t* x, om::MoeShape shape = {}) {
+    const int kH = shape.hidden, kI = shape.intermediate;
+    std::vector<float> h(kI);
+    for (int r = 0; r < kI; ++r) {
+        double g = 0.0, u = 0.0;
+        const float* gr = w.gate.data() + static_cast<std::size_t>(r) * kH;
+        const float* ur = w.up.data() + static_cast<std::size_t>(r) * kH;
+        for (int k = 0; k < kH; ++k) {
+            g += static_cast<double>(gr[k]) * bf16_value(x[k]);
+            u += static_cast<double>(ur[k]) * bf16_value(x[k]);
+        }
+        h[r] = static_cast<float>(silu(g) * u);
+    }
+    std::vector<double> y(kH);
+    for (int r = 0; r < kH; ++r) {
+        double s = 0.0;
+        const float* dr = w.down.data() + static_cast<std::size_t>(r) * kI;
+        for (int k = 0; k < kI; ++k) { s += static_cast<double>(dr[k]) * h[k]; }
+        y[r] = s;
+    }
+    return y;
+}
+
+// A routing-weighted sum of experts on one column, sum_i w_i * Expert_i(x), against FP64, for a route that may be the
+// FP16 tensor-core one. Each entry's criterion is test_offloaded_moe_qwen4.cu's for that route: within its A8 gap
+// (how far the A8 formula itself is from the exact value, normwise) plus 2^-8 of the exact value; the canonical
+// route meets it too (within 2^-8 of the A8 formula). By the triangle inequality the sum is then within
+// sum_i |w_i| (gap_i + 2^-8) |exact_i| of the exact sum, plus the rounding of the sum itself (BF16 once more: 2^-8 of
+// it, generously). `add` is an exact term every case adds (the shared expert's), 0 for none.
+struct SumOracle {
+    std::vector<double> want; // the exact sum
+    double bound = 0.0;       // the allowed Euclidean distance from it
+};
+
+inline double norm2(std::span<const double> v) {
+    double s = 0.0;
+    for (const double e : v) { s += e * e; }
+    return std::sqrt(s);
+}
+
+inline void add_entry(SumOracle& o, double weight, const DecodedRecord& w, const std::uint16_t* x, om::MoeShape shape) {
+    const auto exact = expert_oracle_exact(w, x, shape);
+    const auto a8    = expert_oracle(w, x, shape);
+    if (o.want.empty()) { o.want.assign(exact.size(), 0.0); }
+    double diff = 0.0;
+    for (std::size_t i = 0; i < exact.size(); ++i) {
+        o.want[i] += weight * exact[i];
+        diff += (a8[i] - exact[i]) * (a8[i] - exact[i]);
+    }
+    const double norm = norm2(exact);
+    const double gap  = norm > 0.0 ? std::sqrt(diff) / norm : 0.0;
+    o.bound += std::fabs(weight) * (gap + 0x1p-8) * norm;
+}
+
+// The distance of `got` (BF16) from the oracle's sum, against its bound (with the sum's own rounding added).
+inline bool within(const SumOracle& o, std::span<const std::uint16_t> got, double* distance = nullptr) {
+    double d2 = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < o.want.size(); ++i) {
+        const double g = bf16_value(got[i]);
+        finite         = finite && std::isfinite(g);
+        d2 += (g - o.want[i]) * (g - o.want[i]);
+    }
+    const double d = std::sqrt(d2);
+    if (distance != nullptr) { *distance = d; }
+    return finite && d <= o.bound + 0x1p-8 * norm2(o.want);
+}
+
 } // namespace ninfer::test::moe

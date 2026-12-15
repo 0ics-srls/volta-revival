@@ -2016,6 +2016,104 @@ __global__ void __launch_bounds__(64)
     }
 }
 
+// ------------------------------------------------------------------------- the peer's share (NINFER_PEER_PREFILL)
+// Written for the V100 + RTX 4090 pairing (moe_peer_split, moe_peer_place).
+
+// One CTA: thread i takes a run of consecutive columns, counts those that route to a peer expert, and a block scan
+// gives each run its first packed index, so the packed columns ascend whatever the launch timing (a wide call has
+// at most 16,384 columns: 16 a thread, and 128K entries read twice by one SM, tens of microseconds).
+constexpr int kPeerSplitThreads = 1024;
+constexpr int kPeerSplitExperts = 1024;
+
+__global__ void __launch_bounds__(kPeerSplitThreads)
+    peer_split_kernel(std::int32_t* __restrict__ ids, float* __restrict__ weights, const std::int32_t* __restrict__ frames,
+                      int experts, int top_k, int columns, MoePeerSplit split) {
+    __shared__ std::uint8_t peer[kPeerSplitExperts];
+    __shared__ int warp_total[kPeerSplitThreads / 32];
+    for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
+        peer[e] = frames[e] < 0 ? 1 : 0;
+    }
+    __syncthreads();
+    const auto is_peer = [&](std::int32_t id) { return id >= 0 && id < experts && peer[id] != 0; };
+    const int per   = (columns + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
+    const int first = static_cast<int>(threadIdx.x) * per, end = min(columns, first + per);
+    int mine        = 0;
+    for (int t = first; t < end; ++t) {
+        bool any = false;
+        for (int k = 0; k < top_k; ++k) { any = any || is_peer(ids[static_cast<std::size_t>(t) * top_k + k]); }
+        mine += any ? 1 : 0;
+    }
+    // Exclusive scan of `mine` over the block: within each warp, then over the warps' totals.
+    const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+    int inclusive  = mine;
+    for (int d = 1; d < 32; d <<= 1) {
+        const int v = __shfl_up_sync(0xFFFFFFFFU, inclusive, d);
+        if (lane >= d) { inclusive += v; }
+    }
+    if (lane == 31) { warp_total[warp] = inclusive; }
+    __syncthreads();
+    if (warp == 0) {
+        const int warps = static_cast<int>(blockDim.x) >> 5;
+        int total       = lane < warps ? warp_total[lane] : 0;
+        for (int d = 1; d < 32; d <<= 1) {
+            const int v = __shfl_up_sync(0xFFFFFFFFU, total, d);
+            if (lane >= d) { total += v; }
+        }
+        if (lane < warps) { warp_total[lane] = total; } // inclusive over the warps
+        if (lane == warps - 1) { *split.count = total; }
+    }
+    __syncthreads();
+    int j = (warp > 0 ? warp_total[warp - 1] : 0) + inclusive - mine;
+    for (int t = first; t < end; ++t) {
+        const std::size_t row = static_cast<std::size_t>(t) * top_k;
+        bool any              = false;
+        for (int k = 0; k < top_k; ++k) { any = any || is_peer(ids[row + k]); }
+        if (!any) { continue; }
+        split.columns[j]      = t;
+        const std::size_t out = static_cast<std::size_t>(j) * top_k;
+        bool placed           = false;
+        for (int k = 0; k < top_k; ++k) {
+            const std::int32_t id = ids[row + k];
+            const bool p          = is_peer(id);
+            split.ids[out + k]     = p ? id : -1;
+            split.weights[out + k] = weights[row + k];
+            if (p) {
+                ids[row + k]     = -1;
+                weights[row + k] = placed ? 0.0F : 1.0F;
+                placed           = true;
+            }
+        }
+        ++j;
+    }
+}
+
+// exchange[:, j] = x[:, columns[j]] for j < n: one CTA a column, 16 bytes a thread.
+__global__ void peer_gather_kernel(const uint4* __restrict__ x, MoePeerSplit split, int words, uint4* __restrict__ exchange) {
+    const int j = static_cast<int>(blockIdx.x);
+    if (j >= *split.count) { return; }
+    const uint4* from = x + static_cast<std::size_t>(split.columns[j]) * words;
+    uint4* to         = exchange + static_cast<std::size_t>(j) * words;
+    for (int i = static_cast<int>(threadIdx.x); i < words; i += static_cast<int>(blockDim.x)) { to[i] = from[i]; }
+}
+
+// Packed column j's first peer slot's output = exchange[:, j], its other peer slots' outputs = 0.
+__global__ void peer_place_kernel(MoePeerSplit split, const uint4* __restrict__ exchange, int top_k, int words,
+                                  uint4* __restrict__ outputs) {
+    const int j = static_cast<int>(blockIdx.x);
+    if (j >= *split.count) { return; }
+    const std::size_t t = static_cast<std::size_t>(split.columns[j]);
+    const uint4* sum    = exchange + static_cast<std::size_t>(j) * words;
+    bool placed         = false;
+    for (int k = 0; k < top_k; ++k) {
+        if (split.ids[static_cast<std::size_t>(j) * top_k + k] < 0) { continue; }
+        uint4* to = outputs + (t * top_k + static_cast<std::size_t>(k)) * words;
+        for (int i = static_cast<int>(threadIdx.x); i < words; i += static_cast<int>(blockDim.x)) {
+            to[i] = placed ? make_uint4(0, 0, 0, 0) : sum[i];
+        }
+        placed = true;
+    }
+}
+
 // ------------------------------------------------------------------------------------ workspace
 
 struct ExpertsWorkspace {
@@ -2602,6 +2700,71 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
         columns, static_cast<bf16*>(y.data), static_cast<const float*>(inject.data), static_cast<int>(streams64),
         static_cast<bf16*>(residual.data));
     check_launch("combine inject");
+}
+
+namespace {
+
+constexpr std::size_t up256(std::size_t n) { return (n + 255) / 256 * 256; }
+
+bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; }
+
+} // namespace
+
+std::size_t moe_peer_split_bytes(std::int32_t top_k, std::int32_t columns) {
+    require(top_k >= 1 && top_k <= 16 && columns >= 1, "peer split needs top_k in [1, 16] and at least one column");
+    const std::size_t t = static_cast<std::size_t>(columns), k = static_cast<std::size_t>(top_k);
+    return 256 + up256(t * 4) + 2 * up256(k * t * 4);
+}
+
+MoePeerSplit carve_moe_peer_split(void* base, std::int32_t top_k, std::int32_t columns) {
+    const std::size_t t = static_cast<std::size_t>(columns), k = static_cast<std::size_t>(top_k);
+    auto* p = static_cast<std::uint8_t*>(base);
+    MoePeerSplit out;
+    out.count   = reinterpret_cast<std::int32_t*>(p);
+    out.columns = reinterpret_cast<std::int32_t*>(p + 256);
+    out.ids     = reinterpret_cast<std::int32_t*>(p + 256 + up256(t * 4));
+    out.weights = reinterpret_cast<float*>(p + 256 + up256(t * 4) + up256(k * t * 4));
+    return out;
+}
+
+void moe_peer_split(const Tensor& x, MoeRouting& routing, const std::int32_t* frames, std::int32_t experts,
+                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream) {
+    require(contiguous(x, DType::BF16) && contiguous(exchange, DType::BF16) && contiguous(routing.ids, DType::I32) &&
+                contiguous(routing.weights, DType::FP32),
+            "peer split needs BF16 x and exchange and I32/FP32 routing");
+    const int hidden = x.ne[0], columns = x.ne[1], top_k = routing.ids.ne[0];
+    require(hidden > 0 && hidden % 8 == 0 && columns >= 1 && top_k >= 1 && top_k <= 16 && routing.ids.ne[1] == columns &&
+                routing.weights.ne[0] == top_k && routing.weights.ne[1] == columns && exchange.ne[0] == hidden &&
+                exchange.ne[1] >= columns,
+            "peer split shapes disagree");
+    require(experts >= 1 && experts <= kPeerSplitExperts && frames != nullptr && split.count != nullptr &&
+                split.columns != nullptr && split.ids != nullptr && split.weights != nullptr,
+            "peer split needs a frame table of at most 1024 experts and its arrays");
+    require(aligned16(x.data) && aligned16(exchange.data), "peer split needs 16-byte aligned x and exchange");
+    peer_split_kernel<<<1, kPeerSplitThreads, 0, stream>>>(static_cast<std::int32_t*>(routing.ids.data),
+                                                           static_cast<float*>(routing.weights.data), frames, experts,
+                                                           top_k, columns, split);
+    check_launch("peer split");
+    const int words = hidden / 8;
+    peer_gather_kernel<<<grid_blocks(columns, 1, kGridMaxX, "peer gather columns exceed the launch grid"), kThreads, 0,
+                         stream>>>(static_cast<const uint4*>(x.data), split, words, static_cast<uint4*>(exchange.data));
+    check_launch("peer gather");
+}
+
+void moe_peer_place(const MoePeerSplit& split, const Tensor& exchange, std::int32_t top_k, Tensor& outputs,
+                    cudaStream_t stream) {
+    require(contiguous(exchange, DType::BF16) && contiguous(outputs, DType::BF16), "peer place needs BF16 tensors");
+    const int hidden = outputs.ne[0];
+    require(top_k >= 1 && top_k <= 16 && outputs.ne[1] % top_k == 0 && hidden > 0 && hidden % 8 == 0 &&
+                exchange.ne[0] == hidden && exchange.ne[1] >= outputs.ne[1] / top_k,
+            "peer place shapes disagree");
+    require(split.count != nullptr && split.columns != nullptr && split.ids != nullptr, "peer place needs the split");
+    require(aligned16(exchange.data) && aligned16(outputs.data), "peer place needs 16-byte aligned tensors");
+    const int columns = outputs.ne[1] / top_k;
+    peer_place_kernel<<<grid_blocks(columns, 1, kGridMaxX, "peer place columns exceed the launch grid"), kThreads, 0,
+                        stream>>>(split, static_cast<const uint4*>(exchange.data), top_k, hidden / 8,
+                                  static_cast<uint4*>(outputs.data));
+    check_launch("peer place");
 }
 
 } // namespace ninfer::ops

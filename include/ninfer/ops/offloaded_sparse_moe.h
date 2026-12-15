@@ -471,6 +471,38 @@ void moe_combine(const Tensor& outputs, const MoeRouting& routing, const Tensor&
 void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared, Tensor& y,
                         const Tensor& inject, Tensor& residual, cudaStream_t stream);
 
+/// A wide call's routed experts split between this GPU and a peer GPU (NINFER_PEER_PREFILL,
+/// offloaded_moe::PeerMissService::wide_submit). The experts whose entry in the call's frame table is -1 are the
+/// peer's: it computes, for every column that routes to one of them, the routing-weighted sum of those experts'
+/// outputs, from its own memory, while this GPU computes its resident experts. Device arrays of
+/// moe_peer_split_bytes(top_k, T), carved by carve_moe_peer_split.
+struct MoePeerSplit {
+    std::int32_t* count   = nullptr; // [1]: n, the columns that route to a peer expert
+    std::int32_t* columns = nullptr; // [T]: their columns of the call, ascending (the first n)
+    std::int32_t* ids     = nullptr; // [k, T]: packed column j's experts per slot, -1 for a slot of this GPU
+    float* weights        = nullptr; // [k, T]: packed column j's routing weights, as routed
+};
+[[nodiscard]] std::size_t moe_peer_split_bytes(std::int32_t top_k, std::int32_t columns);
+[[nodiscard]] MoePeerSplit carve_moe_peer_split(void* base, std::int32_t top_k, std::int32_t columns);
+
+/// After moe_route and before moe_dispatch: `frames` (device I32 [experts], the call's frame table) marks the peer's
+/// experts (-1). Fills `split` (the packed columns in ascending order, one deterministic pass) and
+/// exchange[:, j] = x[:, columns[j]] for j < n (BF16 [H, T]; the peer's input), and rewrites `routing` for this GPU:
+/// a peer slot's id becomes -1, so moe_dispatch leaves it out, and its weight 0, except each packed column's first
+/// peer slot, whose weight becomes 1: moe_peer_place puts the peer's sum in that slot's output. An id outside
+/// [0, experts) (a column moe_route could not rank) is left as it is. Every T >= 1; H a multiple of 8, x and
+/// exchange 16-byte aligned.
+void moe_peer_split(const Tensor& x, MoeRouting& routing, const std::int32_t* frames, std::int32_t experts,
+                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream);
+
+/// Once the peer's sums are in exchange[:, j] (BF16 [H, n]): for each packed column j, the output of its first peer
+/// slot (outputs column columns[j] * k + slot, BF16 [H, k * T]) becomes exchange[:, j] and those of its other peer
+/// slots zero; the outputs of this GPU's slots are untouched. moe_combine (or moe_combine_inject) over the rewritten
+/// routing then gives bf16(sum over this GPU's slots of w * output, plus the peer's sum, plus the shared term): the
+/// peer's experts arrive pre-summed and rounded to BF16 once, so the result is not bitwise the all-local call's.
+void moe_peer_place(const MoePeerSplit& split, const Tensor& exchange, std::int32_t top_k, Tensor& outputs,
+                    cudaStream_t stream);
+
 namespace offloaded_moe {
 
 // What answers the requests moe_experts publishes for the experts the GPU hands off: the mapped request of each of
@@ -577,6 +609,13 @@ public:
         int experts     = 0;           // experts of every layer
         // Every layer's expert shape ([2560, 640]; Qwen4-35B-A3B: kQwen4A3bShape).
         MoeShape shape{};
+        // The wide entry (wide_submit): layer calls of up to wide_columns columns (0: no wide entry), which the peer
+        // computes wide_piece columns at a time with top_k routed experts a column. Its pinned buffers (a call's
+        // packed x, routing and sums) are allocated at construction, and the default budget leaves the library's
+        // wide buffers (peer/peer_wide.h) free beside the 1,024 MiB.
+        int wide_columns = 0;
+        int wide_piece   = 4096;
+        int top_k        = 8;
     };
 
     PeerMissService(std::vector<Layer> layers, Options options);
@@ -598,6 +637,37 @@ public:
     // The peer as CUDA names it, and the budget its cache was opened with.
     [[nodiscard]] const std::string& device_name() const noexcept;
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept;
+
+    // The wide entry (NINFER_PEER_PREFILL): one layer of a wide prefill call whose experts the primary does not hold,
+    // computed by the peer beside the primary's own (ops::moe_peer_split, then moe_peer_place).
+    //
+    // wide_submit hands the service the layer and returns at once. Once `stream`'s work so far is done (the layer's
+    // moe_peer_split), a service thread reads the packed column count, copies the packed x, ids and weights to pinned
+    // memory in pieces of Options::wide_piece columns, has the library compute them (ninfer_peer_compute_wide, each
+    // piece as soon as its copy is done) and copies each piece's sums back into `exchange` as the library writes
+    // them; no piece's sums are written over columns of `exchange` still being read. `candidates` are the layer's
+    // experts the primary does not hold (whose records the library may need to load: their RAM copies).
+    //
+    // wide_join blocks the calling thread until the peer is done, then makes `stream` wait for the sums' copies: no
+    // kernel of the primary ever waits for the host or the peer, so nothing the primary's thread does while the peer
+    // works (a launch, a module load) can wait on the peer. It throws when the call failed, or did not end within
+    // kPeerCallLimitNs; the service has then failed (failure() says why). One call at a time: wide_submit is followed
+    // by wide_join, or by wide_abandon when the caller gives the layer up (an exception), after which the service
+    // copies nothing more into that call's exchange and the next wide_submit waits for it to end.
+    struct WideCall {
+        int layer = 0;
+        int top_k = 0;                            // 1..Options::top_k
+        MoePeerSplit split;                       // device, filled by moe_peer_split on `stream`
+        Tensor exchange;                          // BF16 [hidden, T], T <= Options::wide_columns
+        std::span<const std::int32_t> candidates; // copied by wide_submit
+    };
+    void wide_submit(const WideCall& call, cudaStream_t stream);
+    void wide_join(cudaStream_t stream);
+    void wide_abandon() noexcept;
+    [[nodiscard]] bool wide_enabled() const noexcept;
+    // Packed columns the wide entry has handed the peer, by this service and by every one of the process.
+    [[nodiscard]] std::uint64_t served_wide_columns() const noexcept;
+    [[nodiscard]] static std::uint64_t process_wide_columns() noexcept;
 
     struct Impl;
 

@@ -132,7 +132,24 @@ if(TARGET ninfer_peer_experts)
     LIBRARIES ninfer_ops ninfer_artifact ${CMAKE_DL_LIBS}
     TEST_ARGS "$<TARGET_FILE:ninfer_peer_experts>")
   add_dependencies(ninfer_peer_experts_test ninfer_peer_experts)
+  # Its wide entry (NINFER_PEER_PREFILL) on device 0: the sums bit for bit against the CPU engine's canonical sum, or
+  # within the FP64 criterion of sm_70's tensor-core pieces; pieces, callbacks, a version 1 caller and the refusals.
+  ninfer_add_op_test(ninfer_peer_wide_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_wide.cu"
+    LIBRARIES ninfer_ops ${CMAKE_DL_LIBS}
+    TEST_ARGS "$<TARGET_FILE:ninfer_peer_experts>")
+  add_dependencies(ninfer_peer_wide_test ninfer_peer_experts)
 endif()
+# The primary's side of a wide call's peer share (moe_peer_split, moe_peer_place) against a host oracle, bit for bit.
+ninfer_add_op_test(ninfer_moe_peer_split_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_peer_split.cu"
+  LIBRARIES ninfer_ops)
+# Two GPUs: a wide layer call split between the primary and the peer through PeerMissService's wide entry (the other
+# build's library, NINFER_TEST_PEER_LIBRARY), against the call with every expert on the primary. With one GPU or
+# without the library it has nothing to test (77).
+ninfer_add_op_test(ninfer_peer_prefill_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_prefill.cu"
+  LIBRARIES ninfer_ops)
 # Copies from a second GPU to the first, as an expert bank on a peer card would make them: the bytes arrive, and the
 # rate in expert-sized pieces beside a pinned host copy. With one GPU it has nothing to test.
 ninfer_add_op_test(ninfer_peer_copy_test
