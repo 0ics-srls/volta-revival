@@ -288,6 +288,9 @@ constexpr std::uint64_t kLogitDigestSeed = 0xCBF29CE484222325ULL; // FNV-1a, 64 
 std::atomic<bool> g_probe_logits{false};
 std::atomic<std::uint64_t> g_logit_digest{kLogitDigestSeed};
 std::atomic<std::uint64_t> g_logit_rounds{0};
+// The last prompt's logits read while probing (Program::process_prompt_logits).
+std::mutex g_prompt_logits_mutex;
+std::vector<std::uint16_t> g_prompt_logits;
 
 // --peer-device: NINFER_PEER_DECODE=1 hands the peer the misses of plain decode rounds too. Read when a Program is
 // planned and when it is built, never cached: one process may build Programs with either setting.
@@ -2125,6 +2128,15 @@ public:
         g_logit_digest.store(digest, std::memory_order_relaxed);
         g_logit_rounds.fetch_add(1, std::memory_order_relaxed);
     }
+    // Program::process_prompt_logits: a prompt's last logits (BF16 [V], its last call's), read back once the call
+    // synchronized; nothing while probing is off.
+    void probe_prompt() {
+        if (!g_probe_logits.load(std::memory_order_relaxed)) { return; }
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(c_.vocab_size));
+        CUDA_CHECK(cudaMemcpy(logits.data(), logits16_.data, logits.size() * 2, cudaMemcpyDeviceToHost));
+        const std::lock_guard<std::mutex> lock(g_prompt_logits_mutex);
+        g_prompt_logits = std::move(logits);
+    }
 
     // --prefill-cpu-share, before a prefill or forced-token call: whether it hands its share to the
     // CPU. Once the service thread has failed (it never answers again) prefill stays on the GPU, with
@@ -2689,6 +2701,7 @@ public:
                 const auto wait = Clock::now();
                 device_.synchronize();
                 out.timing.device_wait_ns = elapsed_ns(wait);
+                probe_prompt(); // Program::process_prompt_logits
                 const auto t_sync = Clock::now();
                 const TokenId token = sampled_token();
                 cache_after_round(device_.stream, width, promotions);
@@ -8922,6 +8935,10 @@ void Program::probe_round_logits(bool on) noexcept {
 }
 std::uint64_t Program::process_logit_digest() noexcept { return detail::g_logit_digest.load(std::memory_order_relaxed); }
 std::uint64_t Program::process_logit_rounds() noexcept { return detail::g_logit_rounds.load(std::memory_order_relaxed); }
+std::vector<std::uint16_t> Program::process_prompt_logits() {
+    const std::lock_guard<std::mutex> lock(detail::g_prompt_logits_mutex);
+    return detail::g_prompt_logits;
+}
 std::uint64_t Program::process_ngram_flag_rounds() noexcept {
     return detail::g_ngram_flag_rounds.load(std::memory_order_relaxed);
 }

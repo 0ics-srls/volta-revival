@@ -851,6 +851,10 @@ public:
     static void probe_round_logits(bool on) noexcept;
     [[nodiscard]] static std::uint64_t process_logit_digest() noexcept;
     [[nodiscard]] static std::uint64_t process_logit_rounds() noexcept;
+    // Tests, while probe_round_logits is on: the BF16 logits [V] at the last position of the last prompt any Program
+    // of this process prefilled (empty before one), read back after its last call (logits that no digest can compare
+    // when two runs are only meant to be close).
+    [[nodiscard]] static std::vector<std::uint16_t> process_prompt_logits();
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);

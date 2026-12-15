@@ -16,6 +16,16 @@
 // service refuses a peer that is the primary, a device that does not exist and a library that cannot be opened) and
 // ends as skipped (77), so a run without the model shows it as not run. With the artifact a missing
 // NINFER_TEST_PEER_LIBRARY, or a single GPU, is a failure.
+//
+// With --prefill (ctest's ninfer_peer_qwen4_prefill_test, whose environment lends wide prompt calls their frames and
+// an expert stream as the two-card serve.sh does, in calls of 8,192 columns, the peer's pieces 1,536 wide) it runs
+// the prefill case instead: a 9,000-token prompt with and without NINFER_PEER_PREFILL=1, both with the peer:
+//   prefill       its wide calls (at least one of 4,096 columns or more, none a multiple of the piece) hand the peer
+//                 their non-resident experts, which the peer computes; without the flag it is handed none. The
+//                 prompt's last logits stay within 40 * 2^-8 (normwise, relative) of the run without the flag: the
+//                 peer's experts differ from the primary's within the per-layer criterion of ninfer_peer_prefill_test
+//                 (2^-8 of a layer's MoE output beside the A8 gap, which both routes share), compounded at most
+//                 linearly over the 40 layers; a lost or misplaced sum moves them by far more.
 
 #include "models/qwen4_exp/program/program.h"
 #include "ninfer/engine.h"
@@ -24,7 +34,9 @@
 
 #include <cuda_runtime.h>
 
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -228,6 +240,68 @@ void decode_case(const std::string& artifact, const std::string& library) {
     expect(served > 0, "two rows: the peer served at least one expert");
 }
 
+// NINFER_PEER_PREFILL for the Engines built while it lives.
+class PeerPrefill {
+public:
+    PeerPrefill() {
+        if (setenv("NINFER_PEER_PREFILL", "1", 1) != 0) { throw std::runtime_error("setenv NINFER_PEER_PREFILL"); }
+    }
+    PeerPrefill(const PeerPrefill&)            = delete;
+    PeerPrefill& operator=(const PeerPrefill&) = delete;
+    ~PeerPrefill() { (void)unsetenv("NINFER_PEER_PREFILL"); }
+};
+
+// A wide prompt with the peer, without the flag and with it: the peer's wide entry serves only the flagged run, and
+// the prompt's last logits stay close.
+void prefill_case(const std::string& artifact, const std::string& library) {
+    std::puts("-- prefill: a 9,000-token prompt with the peer, without and with NINFER_PEER_PREFILL=1");
+    const std::vector<std::vector<TokenId>> prompt = {synthetic(9'000, 3)};
+    EngineOptions options = base_options(artifact, 1, 0);
+    options.max_context   = 16384;
+    options.kv_capacity   = KvCapacityPolicy::explicit_capacity(16384);
+    with_peer(options, library);
+    // sit() probes while its requests run: the prompt's last logits are read then.
+    const auto run = [&](std::uint64_t& wide) {
+        const std::uint64_t before = om::PeerMissService::process_wide_columns();
+        (void)sit(options, prompt);
+        wide = om::PeerMissService::process_wide_columns() - before;
+        return Program::process_prompt_logits();
+    };
+    std::uint64_t wide_off = 0, wide_on = 0;
+    const std::vector<std::uint16_t> off = run(wide_off);
+    std::vector<std::uint16_t> on;
+    {
+        const PeerPrefill flag;
+        on = run(wide_on);
+    }
+    const std::int32_t widest = om::PeerMissService::process_widest_wide_call();
+    std::printf("packed columns of wide calls on the peer: %llu without the flag, %llu with it; the widest layer call "
+                "%d (pieces of %s)\n",
+                static_cast<unsigned long long>(wide_off), static_cast<unsigned long long>(wide_on), widest,
+                std::getenv("NINFER_PEER_PREFILL_PIECE") != nullptr ? std::getenv("NINFER_PEER_PREFILL_PIECE") : "4096");
+    expect(wide_off == 0, "without NINFER_PEER_PREFILL the peer computed no wide call");
+    expect(wide_on > 0, "with NINFER_PEER_PREFILL the peer computed the wide calls' non-resident experts");
+    expect(widest >= 4096, "a wide layer call handed the peer 4,096 packed columns or more");
+    expect(!off.empty() && off.size() == on.size(), "both runs' prompt logits were read");
+    if (off.empty() || off.size() != on.size()) { return; }
+    const auto value = [](std::uint16_t h) { return static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16)); };
+    double d2 = 0.0, r2 = 0.0;
+    std::size_t top_off = 0, top_on = 0;
+    bool finite = true;
+    for (std::size_t i = 0; i < off.size(); ++i) {
+        const double a = value(on[i]), b = value(off[i]);
+        finite = finite && std::isfinite(a);
+        d2 += (a - b) * (a - b);
+        r2 += b * b;
+        if (b > value(off[top_off])) { top_off = i; }
+        if (a > value(on[top_on])) { top_on = i; }
+    }
+    const double normwise = r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+    std::printf("prompt logits with the flag against without: normwise %.3e (bound %.3e); top-1 %zu and %zu\n", normwise,
+                40.0 * 0x1p-8, top_on, top_off);
+    expect(finite && normwise <= 40.0 * 0x1p-8, "the prompt's logits with NINFER_PEER_PREFILL are within 40 * 2^-8 of the run without it");
+}
+
 void cuda_ok(cudaError_t error, const char* what) {
     if (error != cudaSuccess) { throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(error)); }
 }
@@ -270,13 +344,19 @@ void refusals(const std::string& library) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const char* artifact = std::getenv("NINFER_TEST_QWEN4EXP_ARTIFACT");
         const char* library  = std::getenv("NINFER_TEST_PEER_LIBRARY");
         const bool model     = artifact != nullptr && artifact[0] != '\0';
         const bool peer      = library != nullptr && library[0] != '\0';
-        refusals(peer ? library : "libninfer_peer_experts.so");
+        const bool prefill   = argc >= 2 && std::string(argv[1]) == "--prefill";
+        if (prefill && !model) {
+            std::puts("SKIP: the prefill case needs NINFER_TEST_QWEN4EXP_ARTIFACT (a Qwen4-35B-A3B artifact) and "
+                      "NINFER_TEST_PEER_LIBRARY; it was not run");
+            return 77;
+        }
+        if (!prefill) { refusals(peer ? library : "libninfer_peer_experts.so"); }
         if (!model) {
             if (!g_ok) { return 1; }
             std::puts("SKIP: the verification and decode cases need NINFER_TEST_QWEN4EXP_ARTIFACT (a Qwen4-35B-A3B "
@@ -294,8 +374,12 @@ int main() {
             std::printf("FAIL: the peer needs a second CUDA device; this process sees %d\n", devices);
             return 1;
         }
-        verification_case(artifact, library);
-        decode_case(artifact, library);
+        if (prefill) {
+            prefill_case(artifact, library);
+        } else {
+            verification_case(artifact, library);
+            decode_case(artifact, library);
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;
