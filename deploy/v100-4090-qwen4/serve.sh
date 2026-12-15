@@ -80,6 +80,10 @@ case "$host" in
   *) [ -n "${NINFER_API_KEY:-}" ] || { echo "NINFER_HOST=$host is reachable from other machines: set NINFER_API_KEY" >&2; exit 1; } ;;
 esac
 
+# Every kernel is loaded at startup. With CUDA's lazy loading, the first launch of a kernel on the primary loads its
+# module under a lock of the CUDA runtime and waits for the kernel in flight, which waits for the peer, whose thread
+# waits for that lock: the call ends only on the heartbeat timeout.
+export CUDA_MODULE_LOADING=EAGER
 export NINFER_PARTIAL_ELASTIC_KV=1               # the KV pool grows out of expert frames as a context fills
 export NINFER_PARTIAL_WIDE_LEND=1                # wide prompt calls borrow expert frames for their workspace
 export NINFER_WIDE_CHUNK=16384                   # a prompt is processed in calls of up to 16,384 tokens
@@ -105,7 +109,6 @@ args=(
   --spec mtp --draft-tokens 7
   --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts
   --cpu-verify-misses
-  --peer-device 1 --peer-library "$library"
   --ngram-ram-mib auto --ngram-volume "$ngram"
   --partial-ram-residency --no-expert-state
   --host-context-mib 4096
@@ -116,6 +119,8 @@ args=(
   --hc-int8 --moe-fused-route
   --prefill-chunk 1024
 )
+# NINFER_PEER=0 leaves the peer out: the primary alone, its misses on the CPU. For measuring what the peer adds.
+[ "${NINFER_PEER:-1}" = 0 ] || args+=(--peer-device 1 --peer-library "$library")
 [ "$copies" = 1 ] && args+=(--ngram-draft-tokens 15)
 [ -n "${NINFER_API_KEY:-}" ] && args+=(--api-key "$NINFER_API_KEY")
 [ -n "${NINFER_ALLOWED_HOST:-}" ] && args+=(--allowed-host "$NINFER_ALLOWED_HOST")
