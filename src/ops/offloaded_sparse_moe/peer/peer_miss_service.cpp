@@ -42,6 +42,7 @@ namespace {
 
 std::atomic<std::uint64_t> g_process_experts{0};      // PeerMissService::process_served_experts
 std::atomic<std::uint64_t> g_process_wide_columns{0}; // PeerMissService::process_wide_columns
+std::atomic<std::int32_t> g_process_widest{0};         // PeerMissService::process_widest_wide_call
 
 constexpr std::uint64_t kPeerReserveBytes = 1024ULL << 20; // left free on the peer by the default budget
 
@@ -170,6 +171,24 @@ std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+// The primary current on the calling thread for a scope, the previous device back after it. The library's callbacks
+// run inside its call with the peer current: the library and the engine share one CUDA runtime (libcudart.so), so the
+// current device is the thread's, and a copy issued there into the exchange, VMM memory mapped for the primary alone
+// (the expert frame pool the wide arena is lent from), fails with an invalid argument.
+class PrimaryScope {
+public:
+    explicit PrimaryScope(int primary) {
+        cuda_require(cudaGetDevice(&previous_), "cudaGetDevice");
+        cuda_require(cudaSetDevice(primary), "cudaSetDevice (the primary)");
+    }
+    ~PrimaryScope() { (void)cudaSetDevice(previous_); }
+    PrimaryScope(const PrimaryScope&)            = delete;
+    PrimaryScope& operator=(const PrimaryScope&) = delete;
+
+private:
+    int previous_ = 0;
+};
 
 // The wide entry's state: a submitted call is taken by the wide thread (Running), which ends it Done (or Idle when it
 // was abandoned); wide_join takes Done back to Idle. Failed is final.
@@ -374,6 +393,7 @@ struct PeerMissService::Impl {
     static int wide_ready_columns(void* context, std::int32_t end) {
         auto& s = *static_cast<Impl*>(context);
         try {
+            const PrimaryScope primary(s.primary);
             const auto piece = static_cast<std::size_t>((end - 1) / s.piece_columns());
             cuda_require(cudaEventSynchronize(s.wide_pieces.at(piece)), "waiting for a wide piece's copy");
             return 0;
@@ -384,9 +404,10 @@ struct PeerMissService::Impl {
         return 1;
     }
 
-    // NinferPeerWideCall::written: columns [wide_copied, end) of the sums go back into the exchange. The library calls
-    // it only after ready() of a later end, so the copies out of these columns are done: the sums never overwrite
-    // columns still being read. Nothing goes back into an abandoned call's exchange (the caller may reuse it).
+    // NinferPeerWideCall::written: columns [wide_copied, end) of the sums go back into the exchange, with the primary
+    // current (PrimaryScope). The library calls it only after ready() of a later end, so the copies out of these
+    // columns are done: the sums never overwrite columns still being read. Nothing goes back into an abandoned call's
+    // exchange (the caller may reuse it).
     static void wide_written_columns(void* context, std::int32_t end) {
         auto& s = *static_cast<Impl*>(context);
         const std::lock_guard<std::mutex> lock(s.wide_mutex);
@@ -394,10 +415,13 @@ struct PeerMissService::Impl {
         const std::size_t column = static_cast<std::size_t>(s.options.shape.hidden);
         const std::size_t from   = static_cast<std::size_t>(s.wide_copied) * column;
         const std::size_t count  = static_cast<std::size_t>(end - s.wide_copied) * column;
-        const cudaError_t copied = cudaMemcpyAsync(static_cast<std::uint16_t*>(s.wide_call.exchange.data) + from,
-                                                   s.wide_y + from, count * 2, cudaMemcpyHostToDevice, s.wide_up);
-        if (copied != cudaSuccess && s.wide_error.empty()) {
-            s.wide_error = std::string("copying a wide piece's sums back: ") + cudaGetErrorString(copied);
+        try {
+            const PrimaryScope primary(s.primary);
+            cuda_require(cudaMemcpyAsync(static_cast<std::uint16_t*>(s.wide_call.exchange.data) + from, s.wide_y + from,
+                                         count * 2, cudaMemcpyHostToDevice, s.wide_up),
+                         "copying a wide piece's sums back");
+        } catch (const std::exception& error) {
+            if (s.wide_error.empty()) { s.wide_error = error.what(); }
         }
         s.wide_copied = end;
     }
@@ -465,6 +489,8 @@ struct PeerMissService::Impl {
             }
             wide_served.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
             g_process_wide_columns.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+            std::int32_t widest = g_process_widest.load(std::memory_order_relaxed);
+            while (n > widest && !g_process_widest.compare_exchange_weak(widest, n, std::memory_order_relaxed)) {}
         }
         // wide_join's stream waits for this: every copy back is before it on wide_up.
         cuda_require(cudaEventRecord(wide_landed, wide_up), "cudaEventRecord");
@@ -657,6 +683,9 @@ std::uint64_t PeerMissService::served_wide_columns() const noexcept {
 }
 std::uint64_t PeerMissService::process_wide_columns() noexcept {
     return g_process_wide_columns.load(std::memory_order_relaxed);
+}
+std::int32_t PeerMissService::process_widest_wide_call() noexcept {
+    return g_process_widest.load(std::memory_order_relaxed);
 }
 
 void PeerMissService::wide_submit(const WideCall& call, cudaStream_t stream) {

@@ -9,14 +9,17 @@
 //     test_offloaded_moe_qwen4.cu holds sm_70's FP16 tensor-core route, which either card may take here; the peer's
 //     experts arrive summed and rounded to BF16, the sum's rounding beside), and the peer handed exactly the packed
 //     columns.
-// Calls of 100 and 3,000 columns (the peer's pieces 1,024 wide) over two layers of 64 random experts (Q8_0 + Q8_0,
-// Swift's format, and Q6_K + Q6_K); then a call given up after its submission (wide_abandon), whose exchange must be
-// left as the split wrote it, followed by one that must come out right. The time of the 3,000-column peer leg is
-// printed (a figure, not a check). With one GPU or without NINFER_TEST_PEER_LIBRARY it has nothing to test and ends
-// as skipped (77).
+// Calls of 100 and 16,384 columns (a wide prefill call's width; the peer's pieces 3,000 wide, which do not divide
+// it) over two layers of 256 random experts (Qwen4-35B-A3B's; Q8_0 + Q8_0, Swift's format, and Q6_K + Q6_K); then a
+// call given up after its submission (wide_abandon), whose exchange must be left as the split wrote it, followed by
+// one that must come out right. The exchange is VMM memory mapped for the primary alone, as the Engine's lent arena
+// (the expert frame pool, a VmmArena) is: the copies into it must be made with the primary current. The time of each
+// 16,384-column peer leg is printed (a figure, not a check). With one GPU or without NINFER_TEST_PEER_LIBRARY it has
+// nothing to test and ends as skipped (77).
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "core/vmm_arena.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "offloaded_moe_fixtures.h"
 
@@ -43,8 +46,9 @@ using namespace ninfer::test::moe;
 namespace ops = ninfer::ops;
 
 constexpr om::MoeShape kShape = om::kQwen4A3bShape;
-constexpr int kH = kShape.hidden, kExperts = 64, kTopK = 8;
-constexpr int kWideColumns = 3000, kPiece = 1024;
+constexpr int kH = kShape.hidden, kExperts = 256, kTopK = 8;
+constexpr int kWideColumns = 16384, kPiece = 3000;
+static_assert(kWideColumns % kPiece != 0, "the last piece must be a partial one");
 
 void cuda_ok(cudaError_t e, const char* what) { check(e == cudaSuccess, std::string("CUDA ") + what + ": " + cudaGetErrorString(e)); }
 
@@ -182,8 +186,19 @@ std::vector<std::uint16_t> all_on_primary(const Bank& bank, const Call& c, cudaS
     return download<std::uint16_t>(p.y.p, static_cast<std::size_t>(kH) * c.columns);
 }
 
+// The split's arrays, and the exchange in VMM memory of the primary (device 0) only, like the lent arena's.
 struct Split {
-    DeviceBuffer bytes, exchange;
+    struct Exchange {
+        VmmArena arena;
+        void* p = nullptr;
+        explicit Exchange(std::size_t bytes) : arena(0, bytes, kVmmChunk) {
+            while (arena.mapped_bytes() < bytes) { check(arena.map_chunk(), "mapping the exchange's VMM chunks"); }
+            p = arena.base();
+        }
+    };
+    static constexpr std::size_t kVmmChunk = 64ULL << 20; // ExpertResidency::kChunkBytes
+    DeviceBuffer bytes;
+    Exchange exchange;
     ops::MoePeerSplit view;
     explicit Split(int columns)
         : bytes(ops::moe_peer_split_bytes(kTopK, columns)), exchange(static_cast<std::size_t>(kH) * columns * 2),
@@ -291,7 +306,7 @@ int run(const char* library) {
     om::PeerMissService::Options options;
     options.device       = "1";
     options.library      = library;
-    options.vram_bytes   = frame_bytes * 160; // both layers' experts
+    options.vram_bytes   = frame_bytes * 2 * kExperts; // both layers' experts
     options.max_jobs     = 64;
     options.max_columns  = 64;
     options.experts      = kExperts;
@@ -325,6 +340,7 @@ int run(const char* library) {
                 }
             }
         }
+        if (l + 1 < banks.size()) { bank.decoded.clear(); } // the FP64 oracle's decoded records: GiBs at 256 experts
     }
 
     // A call given up after its submission: its exchange stays as the split wrote it; the next call is right.

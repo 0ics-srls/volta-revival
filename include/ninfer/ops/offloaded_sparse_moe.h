@@ -668,6 +668,8 @@ public:
     // Packed columns the wide entry has handed the peer, by this service and by every one of the process.
     [[nodiscard]] std::uint64_t served_wide_columns() const noexcept;
     [[nodiscard]] static std::uint64_t process_wide_columns() noexcept;
+    // The most packed columns one wide layer call of this process handed the peer (tests: the calls were wide).
+    [[nodiscard]] static std::int32_t process_widest_wide_call() noexcept;
 
     struct Impl;
 

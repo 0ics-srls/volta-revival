@@ -90,7 +90,9 @@ typedef struct NinferPeerCall {
 // the caller stream the columns in and out: ready(context, end) is called before the library reads any of columns
 // [0, end) and returns 0 once they are in place (nonzero fails the call); written(context, end) is called once
 // columns [0, end) of y are written. The ends ascend and the last is `columns`. Either callback may be null. They
-// run on the calling thread, between the library's CUDA calls.
+// run on the calling thread, between the library's CUDA calls, with the peer's device current: a callback that works
+// on another device (the library may share the caller's CUDA runtime, and so its current device) makes that device
+// current and puts the peer's back before it returns.
 typedef struct NinferPeerWideCall {
     int32_t layer;
     int32_t columns;    // 0 or more
