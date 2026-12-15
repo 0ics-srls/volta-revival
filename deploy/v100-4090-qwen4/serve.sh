@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# serve.sh ARRANGEMENT [PROFILE]: start ninfer-serve for Qwen4-35B-A3B on a Tesla V100 32 GB and an RTX 4090
+# working on the same model. One card runs the model (the primary); the other (the peer) holds experts the
+# primary has no room for and computes them through the peer library of its own architecture. The server flags
+# are those of deploy/v100-qwen4/serve.sh.
+#
+#   ARRANGEMENT   primary (binary)    peer (library)
+#   A             V100 (sm_70)        RTX 4090 (sm_89)
+#   B             RTX 4090 (sm_89)    V100 (sm_70)
+#
+#   PROFILE         sessions x context per session      n-gram copy drafts
+#   two-sessions    2 x 524,288 tokens (default)        yes, while a request decodes alone
+#   one-session     1 x 524,288 tokens                  yes
+#   three-sessions  3 x 524,288 tokens                  no
+#   four-sessions   4 x 524,288 tokens                  no
+#   four-short      4 x 262,144 tokens                  no
+#
+# Required:
+#   NINFER_MODEL          the converted model (see LLM_SETUP.md)
+#   NINFER_NGRAM_VOLUME   its n-gram table
+#   NINFER_SERVER         ninfer-serve built for the primary's architecture (70 for A, 89 for B)
+#   NINFER_PEER_LIBRARY   libninfer_peer_experts.so built for the peer's architecture (89 for A, 70 for B)
+# Optional:
+#   NINFER_PEER_DECODE    1 = plain decoding rounds also send their misses to the peer; passed on as given
+#   NINFER_PEER_PCIE_DIVISOR  passed on as given
+#   NINFER_HOST           listen address (default 127.0.0.1); NINFER_PORT (default 8080)
+#   NINFER_API_KEY        bearer key; required when NINFER_HOST is not a loopback address
+#   NINFER_ALLOWED_HOST   an extra host name clients may use in the Host header
+#   NINFER_CONTEXT_DIR    a folder on an NVMe drive for the context cache's disk tier (64 GiB)
+#   NINFER_CPU_WORKERS    CPU threads of the server (default 16)
+#   NINFER_ALLOW_SWAP=1   start even though the process could be swapped
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+usage="usage: serve.sh <A|B> [one-session|two-sessions|three-sessions|four-sessions|four-short]"
+arrangement="${1:-}"
+profile="${2:-two-sessions}"
+case "$arrangement" in
+  A) primary_name=V100 peer_name=4090 ;;
+  B) primary_name=4090 peer_name=V100 ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+case "$profile" in
+  one-session)    lanes=1 context=524288 copies=1 ;;
+  two-sessions)   lanes=2 context=524288 copies=1 ;;
+  three-sessions) lanes=3 context=524288 copies=0 ;;
+  four-sessions)  lanes=4 context=524288 copies=0 ;;
+  four-short)     lanes=4 context=262144 copies=0 ;;
+  *) echo "unknown profile '$profile'. $usage" >&2; exit 2 ;;
+esac
+
+server="${NINFER_SERVER:?set NINFER_SERVER to ninfer-serve built for the primary card}"
+library="${NINFER_PEER_LIBRARY:?set NINFER_PEER_LIBRARY to libninfer_peer_experts.so built for the peer card}"
+model="${NINFER_MODEL:?set NINFER_MODEL to the converted model file}"
+ngram="${NINFER_NGRAM_VOLUME:?set NINFER_NGRAM_VOLUME to the n-gram table of the model}"
+host="${NINFER_HOST:-127.0.0.1}"
+port="${NINFER_PORT:-8080}"
+for f in "$server" "$library" "$model" "$ngram"; do
+  [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
+done
+
+# The cards, by name: exactly one of each, with nothing on them. The server takes both.
+card() {
+  local found
+  mapfile -t found < <(nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' -v n="$1" '$2 ~ n {print $1}')
+  [ "${#found[@]}" -eq 1 ] || { echo "found ${#found[@]} cards named '$1': the arrangement needs exactly one" >&2; exit 1; }
+  local used
+  used="$(nvidia-smi -i "${found[0]}" --query-gpu=memory.used --format=csv,noheader,nounits)"
+  used="${used// /}"
+  [ "$used" -le 600 ] || { echo "the $1 already has $used MiB in use: stop what runs on it first" >&2; exit 1; }
+  echo "${found[0]}"
+}
+primary="$(card "$primary_name")"
+peer="$(card "$peer_name")"
+export CUDA_VISIBLE_DEVICES="$primary,$peer"
+
+case "$host" in
+  127.*|localhost|::1) ;;
+  *) [ -n "${NINFER_API_KEY:-}" ] || { echo "NINFER_HOST=$host is reachable from other machines: set NINFER_API_KEY" >&2; exit 1; } ;;
+esac
+
+export NINFER_PARTIAL_ELASTIC_KV=1               # the KV pool grows out of expert frames as a context fills
+export NINFER_PARTIAL_WIDE_LEND=1                # wide prompt calls borrow expert frames for their workspace
+export NINFER_WIDE_CHUNK=16384                   # a prompt is processed in calls of up to 16,384 tokens
+export NINFER_QSA_SKIP_DENSE_HIST=1
+if [ "$arrangement" = A ]; then
+  # The sm_70 routes of deploy/v100-qwen4/serve.sh: the primary is the V100.
+  export NINFER_SM70_QSA_INDEX_HMMA=1
+  export NINFER_SM70_MOE_EXPERT_HMMA=1
+  export NINFER_SM70_MOE_EXPERT_Q8_WIDE=1
+  export NINFER_SM70_MOE_EXPERT_HMMA_CPU_PREFILL=1
+  export NINFER_SM70_PROJECTION_HMMA=1
+  export NINFER_SM70_GDN_CHUNKED=1
+  export NINFER_SM70_TENSOR_CORES=1
+fi
+
+args=(
+  "$model"
+  --host "$host" --port "$port"
+  --model-id qwen4-35b-a3b
+  --config "$repo/scripts/profiles/qwen4-35b-a3b-tuned.json"
+  --max-concurrency "$lanes"
+  --max-context "$context" --kv-capacity "$context"
+  --spec mtp --draft-tokens 7
+  --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts
+  --cpu-verify-misses
+  --peer-device 1 --peer-library "$library"
+  --ngram-ram-mib auto --ngram-volume "$ngram"
+  --partial-ram-residency --no-expert-state
+  --host-context-mib 4096
+  --allow-unlocked-host-memory
+  --ram-headroom-mib 1024
+  --hot-embedding-rows 8192
+  --cpu-verify-workers "${NINFER_CPU_WORKERS:-16}"
+  --hc-int8 --moe-fused-route
+  --prefill-chunk 1024
+)
+[ "$copies" = 1 ] && args+=(--ngram-draft-tokens 15)
+[ -n "${NINFER_API_KEY:-}" ] && args+=(--api-key "$NINFER_API_KEY")
+[ -n "${NINFER_ALLOWED_HOST:-}" ] && args+=(--allowed-host "$NINFER_ALLOWED_HOST")
+if [ -n "${NINFER_CONTEXT_DIR:-}" ]; then
+  mkdir -p "$NINFER_CONTEXT_DIR"
+  args+=(--context-nvme-mib 65536 --context-nvme-dir "$NINFER_CONTEXT_DIR")
+fi
+
+# Swap: as in deploy/v100-qwen4/serve.sh, the n-gram table is pageable RAM and a host that swaps slows the
+# first prompts after a start.
+wrap=()
+cgroup="$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup 2>/dev/null || true)"
+swap_max="$(cat "/sys/fs/cgroup${cgroup%/}/memory.swap.max" 2>/dev/null || echo unknown)"
+if [ -n "$(swapon --noheadings 2>/dev/null)" ] && [ "$swap_max" != 0 ] && [ "${NINFER_ALLOW_SWAP:-0}" != 1 ]; then
+  if systemd-run --user --scope --quiet -p MemorySwapMax=0 true 2>/dev/null; then
+    wrap=(systemd-run --user --scope --quiet -p MemorySwapMax=0)
+  else
+    echo "this host has swap and this process may be swapped: run under a unit with MemorySwapMax=0, turn swap off," >&2
+    echo "or set NINFER_ALLOW_SWAP=1 to start anyway (slower first prompts)." >&2
+    exit 1
+  fi
+fi
+
+echo "arrangement $arrangement, profile $profile: $lanes x $context tokens, primary $primary_name, peer $peer_name, http://$host:$port" >&2
+exec ${wrap[@]+"${wrap[@]}"} "$server" "${args[@]}"
