@@ -2,6 +2,8 @@
 add_library(ninfer_ops STATIC)
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_archive(ninfer_ops)
+# libninfer_peer_experts.so (below) links this archive and ninfer_core.
+set_target_properties(ninfer_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(ninfer_ops PUBLIC ninfer_core)
 # The opt-in cuBLAS prefill route hands its GEMM to cuBLAS; see
 # ops/linear_swiglu/q4cublas/w4_cublas_prefill.h for why that route exists.
@@ -93,4 +95,24 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(70|80|86|89)$")
     "${CMAKE_CURRENT_LIST_DIR}/nvfp4_sm86_stubs.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fp8_sm86_stubs.cpp")
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM8X_COMPAT=1)
+endif()
+
+# The peer library: the routed experts on a second GPU, behind a C interface (include/ninfer/ops/peer_experts_abi.h).
+# Each build makes it for its own architecture and the engine of the other architecture opens it with dlopen, so
+# it exports the interface and nothing of the archives it links.
+include("${CMAKE_CURRENT_LIST_DIR}/offloaded_sparse_moe/peer/sources.cmake")
+if(NOT WIN32 AND NOT NINFER_HOST_ONLY)
+  add_library(ninfer_peer_experts SHARED ${ninfer_peer_experts_sources})
+  ninfer_internal_includes(ninfer_peer_experts)
+  ninfer_cuda_archive(ninfer_peer_experts)
+  set_target_properties(ninfer_peer_experts PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    CUDA_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LINK_DEPENDS "${ninfer_peer_experts_map}")
+  target_link_libraries(ninfer_peer_experts PRIVATE ninfer_ops)
+  target_link_options(ninfer_peer_experts PRIVATE
+    "LINKER:--exclude-libs,ALL"
+    "LINKER:--version-script=${ninfer_peer_experts_map}"
+    "LINKER:--no-undefined")
 endif()

@@ -124,6 +124,15 @@ ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
 ninfer_add_op_test(ninfer_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES ninfer_ops ninfer_artifact)
+# libninfer_peer_experts.so of this build, opened with dlopen on device 0, against the CPU miss service bit for
+# bit: the real records of three layers with NINFER_TEST_QWEN4EXP_ARTIFACT, random ones without (it never skips).
+if(TARGET ninfer_peer_experts)
+  ninfer_add_op_test(ninfer_peer_experts_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_experts.cu"
+    LIBRARIES ninfer_ops ninfer_artifact ${CMAKE_DL_LIBS}
+    TEST_ARGS "$<TARGET_FILE:ninfer_peer_experts>")
+  add_dependencies(ninfer_peer_experts_test ninfer_peer_experts)
+endif()
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"

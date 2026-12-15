@@ -1,0 +1,310 @@
+// libninfer_peer_experts.so (include/ninfer/ops/peer_experts_abi.h) against offloaded_moe::CpuMissService: the same
+// request, served by the CPU service through its mapped channel and by this build's peer library opened with dlopen
+// and placed on device 0, must give the same y bit for bit.
+//
+// With NINFER_TEST_QWEN4EXP_ARTIFACT the records are the real ones of layers 0, 13 and 39 of the model (64 experts of
+// each, every fourth); without it they are random records of three Qwen4-35B-A3B formats, so the test never skips.
+// Requests of 1, 8 and 64 jobs with 1 and 8 columns a job, then one of mixed widths in which an expert takes several
+// jobs. The peer's cache is smaller than the experts the test asks for, so records leave it and are read again.
+//
+// Usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so>
+
+#include "artifact/reader.h"
+#include "ninfer/ops/offloaded_sparse_moe.h"
+#include "ninfer/ops/peer_experts_abi.h"
+#include "offloaded_moe_fixtures.h"
+
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::test::moe;
+namespace ops = ninfer::ops;
+
+constexpr om::MoeShape kShape = om::kQwen4A3bShape;
+constexpr int kH              = kShape.hidden;
+constexpr int kExperts        = 256;
+constexpr int kLoaded         = 64; // experts of a layer the test holds: every fourth
+constexpr int kMaxJobs        = 64;
+constexpr int kMaxColumns     = 64;
+constexpr int kCacheFrames    = 80; // fewer than the 3 * 64 experts asked for
+
+void cuda_ok(cudaError_t e, const char* what) {
+    check(e == cudaSuccess, std::string("CUDA ") + what + ": " + cudaGetErrorString(e));
+}
+
+struct Mapped {
+    void* p = nullptr;
+    explicit Mapped(std::size_t bytes) {
+        cuda_ok(cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc");
+        std::memset(p, 0xFF, bytes);
+    }
+    ~Mapped() { cudaFreeHost(p); }
+    Mapped(const Mapped&)            = delete;
+    Mapped& operator=(const Mapped&) = delete;
+};
+
+struct Library {
+    void* handle = nullptr;
+    int (*open)(const NinferPeerConfig*, NinferPeer**)   = nullptr;
+    int (*compute)(NinferPeer*, const NinferPeerCall*)   = nullptr;
+    int (*close)(NinferPeer*)                            = nullptr;
+    const char* (*error)(const NinferPeer*)              = nullptr;
+
+    explicit Library(const char* path) : handle(dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+        check(handle != nullptr, std::string("dlopen ") + path + ": " + (handle == nullptr ? dlerror() : ""));
+        open    = reinterpret_cast<decltype(open)>(symbol("ninfer_peer_open"));
+        compute = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
+        close   = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
+        error   = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
+    }
+    ~Library() { dlclose(handle); }
+    Library(const Library&)            = delete;
+    Library& operator=(const Library&) = delete;
+
+private:
+    void* symbol(const char* name) const {
+        void* s = dlsym(handle, name);
+        check(s != nullptr, std::string("the peer library does not export ") + name);
+        return s;
+    }
+};
+
+// One layer's records as the engine holds them with partial RAM residency: a table of host addresses.
+struct Layer {
+    std::string name;
+    QType format                = QType::BF16;
+    std::uint64_t record_stride = 0;
+    std::vector<std::vector<std::uint8_t>> records; // [kLoaded]
+    std::vector<const std::uint8_t*> slots;         // [kExperts]: null for an expert the test does not hold
+
+    void index() {
+        slots.assign(kExperts, nullptr);
+        for (int i = 0; i < kLoaded; ++i) { slots[static_cast<std::size_t>(i) * (kExperts / kLoaded)] = records[static_cast<std::size_t>(i)].data(); }
+    }
+};
+
+std::vector<Layer> real_layers(const char* path) {
+    artifact::Reader reader(path);
+    std::vector<Layer> out;
+    for (const int number : {0, 13, 39}) {
+        Layer layer;
+        layer.name        = "text/layers/" + std::to_string(number) + "/moe/experts";
+        const auto bound = reader.directory().bindings.find(layer.name);
+        check(bound != reader.directory().bindings.end() && bound->second.parts.size() == 1,
+              layer.name + " is not bound to one object of the artifact");
+        const auto handle = bound->second.parts.front().object;
+        const auto* object = std::get_if<artifact::TensorObject>(&reader.directory().objects[handle.index]);
+        check(object != nullptr, layer.name + " is not a tensor");
+        const auto& g = reader.geometry(handle);
+        check(is_ggml_record(g.format) && g.shape.size() == 3 && g.shape[0] == kExperts && g.shape[1] == kH &&
+                  g.shape[2] == kShape.intermediate,
+              layer.name + " is not a [256, 2048, 512] bank of GGML expert records");
+        layer.format        = g.format;
+        layer.record_stride = g.record_stride;
+        for (int i = 0; i < kLoaded; ++i) {
+            const auto expert = static_cast<std::uint64_t>(i) * (kExperts / kLoaded);
+            const auto bytes  = reader.read_range(object->offset + expert * g.record_stride, g.record_bytes);
+            layer.records.emplace_back(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                       reinterpret_cast<const std::uint8_t*>(bytes.data()) + bytes.size());
+        }
+        out.push_back(std::move(layer));
+    }
+    return out;
+}
+
+std::vector<Layer> random_layers(std::mt19937& rng) {
+    std::vector<Layer> out;
+    for (const QType format : {QType::GGML_REC_Q6_K_Q6_K, QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_IQ4_XS_Q4_K}) {
+        Layer layer;
+        layer.name          = std::string("random ") + format_name(format);
+        layer.format        = format;
+        layer.record_stride = (om::record_geometry(format, kShape).bytes + 255) / 256 * 256;
+        for (int i = 0; i < kLoaded; ++i) { layer.records.push_back(random_record(format, rng, kShape)); }
+        out.push_back(std::move(layer));
+    }
+    return out;
+}
+
+// The requests of one layer: jobs x columns as the header lists them.
+struct Request {
+    std::string name;
+    std::vector<std::int32_t> expert, ncols;
+    std::vector<std::array<std::int32_t, om::kMaxColumns>> column;
+};
+
+Request make_request(std::string name, int jobs, int columns, bool mixed, std::mt19937& rng) {
+    Request r;
+    r.name = std::move(name);
+    std::vector<std::int32_t> loaded(kLoaded);
+    for (int i = 0; i < kLoaded; ++i) { loaded[static_cast<std::size_t>(i)] = i * (kExperts / kLoaded); }
+    std::shuffle(loaded.begin(), loaded.end(), rng);
+    std::vector<std::int32_t> all_columns(kMaxColumns);
+    std::iota(all_columns.begin(), all_columns.end(), 0);
+    std::uniform_int_distribution<int> width(1, om::kMaxColumns), reuse(0, 7);
+    for (int j = 0; j < jobs; ++j) {
+        // Mixed: an expert takes the next job too once in a while, as a job wider than eight columns does.
+        const bool again = mixed && j > 0 && reuse(rng) == 0;
+        r.expert.push_back(again ? r.expert.back() : loaded[static_cast<std::size_t>(j)]);
+        r.ncols.push_back(mixed ? width(rng) : columns);
+        std::shuffle(all_columns.begin(), all_columns.end(), rng);
+        std::array<std::int32_t, om::kMaxColumns> picked{};
+        std::copy_n(all_columns.begin(), r.ncols.back(), picked.begin());
+        r.column.push_back(picked);
+    }
+    return r;
+}
+
+// Plays the device's side of the CPU channel: publishes the request and waits for the service's answer.
+void serve_on_cpu(const om::CpuMissService& service, const ops::MoeCpuChannel& channel, const Request& r,
+                  std::uint32_t sequence) {
+    om::MissRequest& request = *channel.request;
+    request.layer            = channel.layer;
+    request.jobs             = static_cast<std::int32_t>(r.expert.size());
+    for (std::size_t j = 0; j < r.expert.size(); ++j) {
+        request.expert[j] = r.expert[j];
+        request.ncols[j]  = r.ncols[j];
+        std::copy(r.column[j].begin(), r.column[j].end(), request.column[j]);
+    }
+    std::atomic_ref<std::uint32_t>(request.sequence).store(sequence, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (std::atomic_ref<const std::uint32_t>(*channel.done).load(std::memory_order_acquire) != sequence) {
+        check(service.failure().empty(), "the CPU miss service failed: " + service.failure());
+        check(std::chrono::steady_clock::now() < deadline, "the CPU miss service did not answer in 120 s");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    check(argc >= 2, "usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so>");
+    int devices = 0;
+    check(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0, "no usable CUDA device");
+    cuda_ok(cudaSetDevice(0), "cudaSetDevice");
+
+    std::mt19937 rng(3606);
+    const char* artifact = std::getenv("NINFER_TEST_QWEN4EXP_ARTIFACT");
+    const bool real      = artifact != nullptr && *artifact != '\0';
+    std::vector<Layer> layers = real ? real_layers(artifact) : random_layers(rng);
+    std::printf("records: %s\n", real ? artifact : "random (NINFER_TEST_QWEN4EXP_ARTIFACT not set)");
+
+    std::vector<om::CpuMissService::Layer> cpu_layers;
+    std::vector<NinferPeerLayer> peer_layers;
+    std::uint64_t frame_bytes = 0;
+    for (Layer& layer : layers) {
+        layer.index();
+        cpu_layers.push_back({.records = nullptr, .record_stride = layer.record_stride, .format = layer.format, .slots = layer.slots.data()});
+        peer_layers.push_back({.record_stride = layer.record_stride, .format = static_cast<std::uint32_t>(layer.format), .experts = kExperts});
+        frame_bytes = std::max(frame_bytes, (om::record_geometry(layer.format, kShape).bytes + 15) / 16 * 16);
+    }
+
+    om::CpuMissService::Options options;
+    options.max_jobs    = kMaxJobs;
+    options.max_columns = kMaxColumns;
+    options.shape       = kShape;
+    const om::CpuMissService service(cpu_layers, options);
+
+    const Library library(argv[1]);
+    NinferPeerConfig config{};
+    config.abi_version  = NINFER_PEER_ABI_VERSION;
+    config.device       = 0;
+    config.hidden       = kShape.hidden;
+    config.intermediate = kShape.intermediate;
+    config.layers       = static_cast<std::int32_t>(peer_layers.size());
+    config.max_jobs     = kMaxJobs;
+    config.max_columns  = kMaxColumns;
+    config.layer        = peer_layers.data();
+    config.vram_bytes   = frame_bytes * kCacheFrames;
+    NinferPeer* peer    = nullptr;
+    check(library.open(&config, &peer) == 0 && peer != nullptr, std::string("ninfer_peer_open: ") + library.error(nullptr));
+
+    // A configuration the library must refuse, with a reason.
+    {
+        NinferPeerConfig small = config;
+        small.vram_bytes       = frame_bytes * (kMaxJobs - 1);
+        NinferPeer* refused    = nullptr;
+        check(library.open(&small, &refused) != 0 && refused == nullptr && *library.error(nullptr) != '\0',
+              "a budget below one call's experts was accepted");
+    }
+
+    const Mapped y_peer(static_cast<std::size_t>(kMaxJobs) * om::kMaxColumns * kH * 2);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::uint32_t sequence = 0;
+    int requests           = 0;
+    // The first layer once more at the end: by then the other layers' experts have taken its frames.
+    std::vector<int> order(layers.size());
+    std::iota(order.begin(), order.end(), 0);
+    order.push_back(0);
+    for (const int l : order) {
+        const ops::MoeCpuChannel channel = service.channel(l);
+        std::vector<Request> cases;
+        for (const int jobs : {1, 8, 64}) {
+            for (const int columns : {1, 8}) {
+                cases.push_back(make_request(std::to_string(jobs) + " jobs x " + std::to_string(columns), jobs, columns, false, rng));
+            }
+        }
+        cases.push_back(make_request("40 jobs of mixed widths", 40, 0, true, rng));
+        for (const Request& r : cases) {
+            for (std::size_t i = 0; i < static_cast<std::size_t>(kMaxColumns) * kH; ++i) { channel.x[i] = bf16_bits(normal(rng)); }
+            std::memset(const_cast<std::uint16_t*>(channel.y), 0xEE, static_cast<std::size_t>(kMaxJobs) * om::kMaxColumns * kH * 2);
+            std::memset(y_peer.p, 0xFF, static_cast<std::size_t>(kMaxJobs) * om::kMaxColumns * kH * 2);
+            serve_on_cpu(service, channel, r, ++sequence);
+
+            std::vector<const std::uint8_t*> records;
+            for (const std::int32_t e : r.expert) { records.push_back(layers[static_cast<std::size_t>(l)].slots[static_cast<std::size_t>(e)]); }
+            NinferPeerCall call{};
+            call.layer  = l;
+            call.jobs   = static_cast<std::int32_t>(r.expert.size());
+            call.expert = r.expert.data();
+            call.ncols  = r.ncols.data();
+            call.column = reinterpret_cast<const std::int32_t (*)[NINFER_PEER_JOB_COLUMNS]>(r.column.data());
+            call.record = records.data();
+            call.x      = channel.x;
+            call.y      = static_cast<std::uint16_t*>(y_peer.p);
+            check(library.compute(peer, &call) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
+
+            const std::string where = layers[static_cast<std::size_t>(l)].name + ", " + r.name;
+            for (std::size_t j = 0; j < r.expert.size(); ++j) {
+                for (int c = 0; c < r.ncols[j]; ++c) {
+                    const std::size_t at = (j * om::kMaxColumns + static_cast<std::size_t>(c)) * kH;
+                    check(std::memcmp(channel.y + at, static_cast<const std::uint16_t*>(y_peer.p) + at, static_cast<std::size_t>(kH) * 2) == 0,
+                          where + ": job " + std::to_string(j) + " column " + std::to_string(c) +
+                              " differs between the peer and the CPU");
+                }
+            }
+            ++requests;
+        }
+        std::printf("%s (%s): the peer equals the CPU\n", layers[static_cast<std::size_t>(l)].name.c_str(),
+                    format_name(layers[static_cast<std::size_t>(l)].format));
+    }
+    check(service.served_requests() == static_cast<std::uint64_t>(requests), "the CPU service did not serve every request");
+
+    // A call the library must refuse: it then keeps refusing, with the first reason.
+    {
+        NinferPeerCall bad{};
+        bad.layer = static_cast<std::int32_t>(layers.size());
+        bad.jobs  = 1;
+        check(library.compute(peer, &bad) != 0 && *library.error(peer) != '\0', "a call on a layer the peer does not have was accepted");
+    }
+    check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+    std::printf("peer experts: %d requests, ok\n", requests);
+    return 0;
+}

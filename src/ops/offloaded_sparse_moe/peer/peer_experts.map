@@ -1,0 +1,9 @@
+{
+  global:
+    ninfer_peer_open;
+    ninfer_peer_compute;
+    ninfer_peer_close;
+    ninfer_peer_error;
+  local:
+    *;
+};

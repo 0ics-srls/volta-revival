@@ -50,4 +50,6 @@ if(NINFER_HOST_ONLY)
 endif()
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
+# libninfer_peer_experts.so (src/ops/CMakeLists.txt) links this archive.
+set_target_properties(ninfer_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(ninfer_core PUBLIC ${NINFER_CUDART_TARGET} CUDA::nvtx3 Threads::Threads CUDA::cuda_driver)
