@@ -27,6 +27,8 @@
 #   NINFER_API_KEY        bearer key; required when NINFER_HOST is not a loopback address
 #   NINFER_ALLOWED_HOST   an extra host name clients may use in the Host header
 #   NINFER_CONTEXT_DIR    a folder on an NVMe drive for the context cache's disk tier (64 GiB)
+#   NINFER_HOST_CONTEXT_MIB  pinned RAM for conversation checkpoints (default 4096); a checkpoint of a
+#                         470,000-token conversation is 5.6 GiB, so parked conversations of that size need more
 #   NINFER_CPU_WORKERS    CPU threads of the server (default 16)
 #   NINFER_ALLOW_SWAP=1   start even though the process could be swapped
 set -euo pipefail
@@ -111,7 +113,7 @@ args=(
   --cpu-verify-misses
   --ngram-ram-mib auto --ngram-volume "$ngram"
   --partial-ram-residency --no-expert-state
-  --host-context-mib 4096
+  --host-context-mib "${NINFER_HOST_CONTEXT_MIB:-4096}"
   --allow-unlocked-host-memory
   --ram-headroom-mib 1024
   --hot-embedding-rows 8192
