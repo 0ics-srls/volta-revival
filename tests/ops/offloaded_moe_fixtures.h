@@ -288,6 +288,36 @@ inline Criterion measure(std::span<const std::uint16_t> got, std::span<const dou
 
 inline bool accept(const Criterion& c) { return c.finite && c.normwise <= 0x1p-8 && c.worst <= 0x1p-5; }
 
+// ops::moe_peer_split's resident share, stated independently: of a call's routed ids (any layout; -1 or out of
+// range ignored) and its frame table (resident: frame >= 0), the resident experts handed to the peer at `percent`:
+// whole experts in descending order of their pairs (ties to the lower id), each taken while the pairs taken before it
+// are below ceil(percent * resident pairs / 100). Returns a mask over the experts.
+inline std::vector<std::uint8_t> handed_residents(std::span<const std::int32_t> ids, std::span<const std::int32_t> frames,
+                                                  int percent) {
+    const std::size_t experts = frames.size();
+    std::vector<long long> pairs(experts, 0);
+    for (const std::int32_t id : ids) {
+        if (id >= 0 && static_cast<std::size_t>(id) < experts) { ++pairs[static_cast<std::size_t>(id)]; }
+    }
+    std::vector<std::size_t> order;
+    long long resident = 0;
+    for (std::size_t e = 0; e < experts; ++e) {
+        if (frames[e] >= 0) {
+            order.push_back(e);
+            resident += pairs[e];
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return pairs[a] > pairs[b]; });
+    const long long target = (static_cast<long long>(percent) * resident + 99) / 100;
+    std::vector<std::uint8_t> hand(experts, 0);
+    long long taken = 0;
+    for (const std::size_t e : order) {
+        if (pairs[e] > 0 && taken < target) { hand[e] = 1; }
+        taken += pairs[e];
+    }
+    return hand;
+}
+
 // The expert's exact value on one BF16 column: expert_oracle without the two A8 casts (h still rounded to binary32).
 // What sm_70's FP16 tensor-core route approximates (expert_hmma_sm70.h).
 inline std::vector<double> expert_oracle_exact(const DecodedRecord& w, const std::uint16_t* x, om::MoeShape shape = {}) {

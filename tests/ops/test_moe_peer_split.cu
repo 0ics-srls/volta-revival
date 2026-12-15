@@ -3,7 +3,9 @@
 // peer ids (-1 for a slot of the primary) and weights, the gathered x, the rewritten routing (a peer slot's id -1,
 // weight 1 for a column's first peer slot and 0 for the others); then the placement of the peer's sums into the
 // outputs, and ops::moe_combine over the result against its FP32 fma chain. Widths 17 to 16,384 with no expert, one
-// in three, a random two in five and every expert resident; plus the refusals.
+// in three, a random two in five and every expert resident; then the resident share (1, 50 and 100 percent of the
+// resident pairs, whole experts the busiest first: the fixtures' handed_residents states the choice); plus the
+// refusals.
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -63,8 +65,9 @@ struct Residency {
     int every; // 0: none resident, 1: all, n: every n-th; -1: random two in five
 };
 
-void run_case(int columns, const Residency& residency, std::mt19937& rng) {
-    const std::string where = std::string(residency.name) + " resident, T=" + std::to_string(columns);
+void run_case(int columns, const Residency& residency, int resident_percent, std::mt19937& rng) {
+    const std::string where = std::string(residency.name) + " resident, " + std::to_string(resident_percent) +
+                              "% of the resident pairs handed, T=" + std::to_string(columns);
     const std::size_t T = static_cast<std::size_t>(columns), K = kTopK, H = kH;
     // Routing from random logits (moe_route: the ids the forward sees).
     std::normal_distribution<float> normal(0.0F, 2.0F);
@@ -97,11 +100,26 @@ void run_case(int columns, const Residency& residency, std::mt19937& rng) {
     const ops::MoePeerSplit split = ops::carve_moe_peer_split(d_split.p, kTopK, columns);
     Tensor exchange(d_exchange.p, DType::BF16, {kH, columns});
     ops::moe_peer_split(Tensor(d_x.p, DType::BF16, {kH, columns}), routing, static_cast<const std::int32_t*>(d_frames.p),
-                        kExperts, split, exchange, nullptr);
+                        kExperts, split, exchange, nullptr, resident_percent);
     cuda_ok(cudaDeviceSynchronize(), "peer split");
 
-    // The oracle: columns in ascending order, those with a peer slot packed.
-    const auto peer_expert = [&](std::int32_t id) { return id >= 0 && id < kExperts && frames[static_cast<std::size_t>(id)] < 0; };
+    // The oracle: the peer's experts (the non-resident ones and the resident share), columns in ascending order,
+    // those with a peer slot packed.
+    const auto hand        = handed_residents(ids, frames, resident_percent);
+    const auto peer_expert = [&](std::int32_t id) {
+        return id >= 0 && id < kExperts && (frames[static_cast<std::size_t>(id)] < 0 || hand[static_cast<std::size_t>(id)] != 0);
+    };
+    std::size_t handed = 0, resident_pairs = 0;
+    for (const std::int32_t id : ids) {
+        if (id >= 0 && frames[static_cast<std::size_t>(id)] >= 0) {
+            ++resident_pairs;
+            handed += hand[static_cast<std::size_t>(id)];
+        }
+    }
+    check(resident_percent > 0 || handed == 0, where + ": a resident expert was handed at 0%");
+    check(resident_percent < 100 || handed == resident_pairs, where + ": not every resident pair was handed at 100%");
+    check(handed * 100 >= static_cast<std::size_t>(resident_percent) * resident_pairs,
+          where + ": fewer resident pairs handed than the percent");
     std::vector<std::int32_t> packed;
     for (std::size_t t = 0; t < T; ++t) {
         bool any = false;
@@ -201,8 +219,9 @@ void run_case(int columns, const Residency& residency, std::mt19937& rng) {
             check(got_y[t * H + h] == bf16_bits(sum), where + ": the combine over the placed sums differs from its FP32 chain");
         }
     }
-    std::printf("%-12s T=%-5d %6zu columns to the peer: split, gather, place and combine bit for bit\n", residency.name,
-                columns, n);
+    std::printf("%-12s %3d%% resident T=%-5d %6zu columns to the peer (%zu of %zu resident pairs): split, gather, place "
+                "and combine bit for bit\n",
+                residency.name, resident_percent, columns, n, handed, resident_pairs);
 }
 
 template <class F>
@@ -239,6 +258,8 @@ void refusals() {
     check(refuses([&] { ops::moe_peer_place(split, narrow, kTopK, out, nullptr); }), "place: a narrow exchange was accepted");
     check(refuses([&] { ops::moe_peer_place(split, ex, 0, out, nullptr); }), "place: top_k 0 was accepted");
     check(refuses([&] { (void)ops::moe_peer_split_bytes(17, T); }), "split bytes: top_k 17 was accepted");
+    check(refuses([&] { ops::moe_peer_split(xt, routing, f, kExperts, split, ex, nullptr, 101); }),
+          "a resident share of 101% was accepted");
     std::puts("refusals: ok");
 }
 
@@ -250,7 +271,13 @@ int main() {
     std::mt19937 rng(20261215);
     const Residency residencies[] = {{"none", 0}, {"one in three", 3}, {"two in five", -1}, {"all", 1}};
     for (const int columns : {17, 64, 1000, 4097, 16384}) {
-        for (const Residency& r : residencies) { run_case(columns, r, rng); }
+        for (const Residency& r : residencies) { run_case(columns, r, 0, rng); }
+    }
+    // The resident share (NINFER_PEER_PREFILL_RESIDENT): some resident experts, and all of them.
+    for (const int columns : {64, 4097}) {
+        for (const int percent : {1, 50, 100}) {
+            for (const Residency& r : {residencies[1], residencies[2], residencies[3]}) { run_case(columns, r, percent, rng); }
+        }
     }
     refusals();
     std::puts("moe peer split: ok");

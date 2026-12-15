@@ -11,7 +11,9 @@
 // layer's candidates evict some of the first's, and the first is asked again at the end), pieces of 512 columns:
 // calls of 1, 63, 64, 512 and 1,300 columns (three pieces, the last of 276), top-8 of the layer's experts, the slots
 // of the candidates (two experts in three) the peer's, the others -1. The callbacks' ends ascend to the call's
-// columns, and every written end follows a ready end at least as large. Then the refusals: a version 1
+// columns, and every written end follows a ready end at least as large. Records are loaded lazily: on a fresh peer
+// whose candidates have no host address (version 3) every routed expert is fetched once through the callback, and
+// none that no column routes to. Then the refusals: a version 1
 // configuration (which must not read the fields it does not have) opens and serves the narrow entry but not the
 // wide one; a budget below a layer's experts; a call that routes to an expert the peer does not hold; a top_k above
 // the configuration's.
@@ -115,11 +117,24 @@ struct Layer {
     }
 };
 
-// The callbacks' record: every end, and whether a written end ever passed the ready ends.
+// The callbacks' record: every end, and whether a written end ever passed the ready ends; with `layer`, fetch's
+// source (the records the test holds) and the experts it fetched.
 struct Ends {
     std::vector<std::int32_t> ready, written;
     bool written_early = false;
+    const Layer* layer = nullptr;
+    std::vector<std::int32_t> fetched;
 };
+
+int on_fetch(void* context, std::int32_t expert, void* destination, std::uint64_t bytes) {
+    auto& e = *static_cast<Ends*>(context);
+    if (e.layer == nullptr || expert < 0 || expert >= kExperts) { return 1; }
+    const auto& record = e.layer->records[static_cast<std::size_t>(expert)];
+    if (bytes > record.size()) { return 1; }
+    std::memcpy(destination, record.data(), bytes);
+    e.fetched.push_back(expert);
+    return 0;
+}
 
 int on_ready(void* context, std::int32_t end) {
     static_cast<Ends*>(context)->ready.push_back(end);
@@ -144,16 +159,22 @@ struct Buffers {
     Pinned y{static_cast<std::size_t>(kH) * kMaxColumns * 2, false};
 };
 
-// One wide call of `columns` columns on `layer` (index l), checked on a sample of its columns.
-void wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, int columns, Buffers& b, std::mt19937& rng,
-               std::uint64_t& canonical_columns, std::uint64_t& tensor_columns) {
-    const std::string where = std::string(format_name(layer.format)) + ", " + std::to_string(columns) + " columns";
+// One wide call of `columns` columns on `layer` (index l), checked on a sample of its columns. With `fetch_all` every
+// candidate's record address is null: the library fetches each one it must load through the callback (version 3).
+// Returns the experts it fetched.
+std::vector<std::int32_t> wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, int columns, Buffers& b,
+                                    std::mt19937& rng, std::uint64_t& canonical_columns, std::uint64_t& tensor_columns,
+                                    bool fetch_all = false) {
+    const std::string where = std::string(format_name(layer.format)) + ", " + std::to_string(columns) + " columns" +
+                              (fetch_all ? ", every record fetched" : "");
     std::vector<std::int32_t> candidates;
     for (int e = 0; e < kExperts; ++e) {
         if (e % 3 != 0) { candidates.push_back(e); }
     }
     std::vector<const std::uint8_t*> records;
-    for (const std::int32_t e : candidates) { records.push_back(layer.addresses[static_cast<std::size_t>(e)]); }
+    for (const std::int32_t e : candidates) {
+        records.push_back(fetch_all ? nullptr : layer.addresses[static_cast<std::size_t>(e)]);
+    }
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::uniform_real_distribution<float> share(0.05F, 1.0F);
     auto* xs = b.x.as<std::uint16_t>();
@@ -173,6 +194,7 @@ void wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, in
     }
     std::memset(b.y.p, 0xFF, static_cast<std::size_t>(columns) * kH * 2);
     Ends ends;
+    ends.layer = &layer;
     NinferPeerWideCall call{};
     call.layer      = l;
     call.columns    = columns;
@@ -187,6 +209,7 @@ void wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, in
     call.context    = &ends;
     call.ready      = &on_ready;
     call.written    = &on_written;
+    call.fetch      = &on_fetch;
     check(library.compute_wide(peer, &call) == 0, where + ": ninfer_peer_compute_wide: " + library.error(peer));
     check(ascends_to(ends.ready, columns) && ascends_to(ends.written, columns) && !ends.written_early,
           where + ": the callbacks' ends do not ascend to the call's columns, or a sum was announced before its columns");
@@ -240,6 +263,19 @@ void wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, in
     for (std::size_t i = 0; i < static_cast<std::size_t>(columns) * kH; ++i) {
         check(std::isfinite(bf16_value(y[i])), where + ": a sum is not finite (or was not written)");
     }
+    // Only routed experts the peer did not hold were fetched, each once.
+    std::vector<std::uint8_t> routed(kExperts, 0);
+    for (int i = 0; i < columns * kTopK; ++i) {
+        if (id[i] >= 0) { routed[static_cast<std::size_t>(id[i])] = 1; }
+    }
+    std::vector<std::int32_t> fetched = ends.fetched;
+    std::sort(fetched.begin(), fetched.end());
+    check(std::adjacent_find(fetched.begin(), fetched.end()) == fetched.end(), where + ": a record was fetched twice");
+    for (const std::int32_t e : fetched) {
+        check(routed[static_cast<std::size_t>(e)] != 0, where + ": a record no column routes to was fetched");
+    }
+    check(fetch_all || fetched.empty(), where + ": a record with a host address was fetched");
+    return fetched;
 }
 
 NinferPeerConfig make_config(const std::vector<NinferPeerLayer>& layers, std::uint64_t frame_bytes) {
@@ -373,6 +409,17 @@ int main(int argc, char** argv) {
                     kMaxColumns);
     }
     check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+    // Records with no host copy (version 3): a fresh peer fetches every routed expert, once, through the callback.
+    {
+        NinferPeer* fresh = nullptr;
+        check(library.open(&config, &fresh) == 0, std::string("ninfer_peer_open: ") + library.error(nullptr));
+        const auto fetched = wide_call(library, fresh, layers[0], 0, kMaxColumns, buffers, rng, canonical, tensor, true);
+        const auto again   = wide_call(library, fresh, layers[0], 0, kMaxColumns, buffers, rng, canonical, tensor, true);
+        std::printf("fetch: %zu records on the first call, %zu on the second (the peer held the rest)\n", fetched.size(),
+                    again.size());
+        check(!fetched.empty(), "no record was fetched");
+        check(library.close(fresh) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+    }
     std::printf("sampled columns: %llu bit for bit against the canonical sum, %llu within the FP64 criterion "
                 "(tensor-core pieces)\n",
                 static_cast<unsigned long long>(canonical), static_cast<unsigned long long>(tensor));

@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -43,6 +44,7 @@ namespace {
 std::atomic<std::uint64_t> g_process_experts{0};      // PeerMissService::process_served_experts
 std::atomic<std::uint64_t> g_process_wide_columns{0}; // PeerMissService::process_wide_columns
 std::atomic<std::int32_t> g_process_widest{0};         // PeerMissService::process_widest_wide_call
+std::atomic<std::uint64_t> g_process_resident_pairs{0}; // PeerMissService::process_resident_pairs
 
 constexpr std::uint64_t kPeerReserveBytes = 1024ULL << 20; // left free on the peer by the default budget
 
@@ -228,6 +230,7 @@ struct PeerMissService::Impl {
     std::int32_t* wide_count     = nullptr;
     cudaStream_t wide_down       = nullptr;
     cudaStream_t wide_up         = nullptr;
+    cudaStream_t wide_fetch      = nullptr; // records fetched from the primary's frames
     cudaEvent_t wide_ready       = nullptr;
     cudaEvent_t wide_landed      = nullptr;
     std::vector<cudaEvent_t> wide_pieces;
@@ -237,9 +240,18 @@ struct PeerMissService::Impl {
     bool wide_abandoned  = false;
     WideCall wide_call;                       // the call being served (its candidates in wide_candidates)
     std::vector<std::int32_t> wide_candidates;
+    std::vector<std::int32_t> wide_frames;    // its frame table (WideCall::frames)
     std::int32_t wide_copied = 0;             // columns whose sums are copied back so far
     std::string wide_error;                   // a callback's failure, raised once the library returns
     std::atomic<std::uint64_t> wide_served{0};
+    // WideStats: the counters (under wide_mutex), the submit and sums times of the call in flight and the last one
+    // (steady clock, ns; last_sums 0: none since wide_mark), and wide_join's two pairs of timing events on the
+    // primary's stream (the end of the work enqueued before the join, the stream's resumption), read two joins later.
+    WideStats stats;
+    std::int64_t submitted_ns = 0, last_sums_ns = 0;
+    std::array<cudaEvent_t, 2> local_done{}, resumed{};
+    std::array<bool, 2> timing_pending{};
+    int timing_slot = 0;
 
     std::thread thread, pulse_thread, wide_thread;
 
@@ -255,13 +267,14 @@ struct PeerMissService::Impl {
         if (pulse_thread.joinable()) { pulse_thread.join(); }
         if (wide_thread.joinable()) { wide_thread.join(); }
         if (peer != nullptr) { (void)library.close(peer); }
-        if (wide_down != nullptr) { (void)cudaStreamSynchronize(wide_down); }
-        if (wide_up != nullptr) { (void)cudaStreamSynchronize(wide_up); }
+        for (cudaStream_t s : {wide_down, wide_up, wide_fetch}) {
+            if (s != nullptr) { (void)cudaStreamSynchronize(s); }
+        }
         for (cudaEvent_t event : wide_pieces) { (void)cudaEventDestroy(event); }
-        for (cudaEvent_t event : {wide_ready, wide_landed}) {
+        for (cudaEvent_t event : {wide_ready, wide_landed, local_done[0], local_done[1], resumed[0], resumed[1]}) {
             if (event != nullptr) { (void)cudaEventDestroy(event); }
         }
-        for (cudaStream_t s : {wide_down, wide_up}) {
+        for (cudaStream_t s : {wide_down, wide_up, wide_fetch}) {
             if (s != nullptr) { (void)cudaStreamDestroy(s); }
         }
         if (wide_pinned != nullptr) { cudaFreeHost(wide_pinned); }
@@ -286,14 +299,17 @@ struct PeerMissService::Impl {
         return failure;
     }
 
-    // The host address of `expert`'s record in `layer`: its slot (partial RAM residency) or its place in the bank.
-    const std::uint8_t* record_of(const Layer& layer, std::int32_t expert) const {
+    // The host address of `expert`'s record in `layer`: its slot (partial RAM residency) or its place in the bank;
+    // null for an expert with no RAM copy (held in the primary's VRAM alone).
+    const std::uint8_t* ram_copy(const Layer& layer, std::int32_t expert) const {
         // A slot entry is an atomic its owner publishes with a release store (CpuMissService::Layer).
-        const std::uint8_t* record =
-            layer.slots != nullptr
-                ? std::atomic_ref<const std::uint8_t*>(const_cast<const std::uint8_t*&>(layer.slots[expert]))
-                      .load(std::memory_order_acquire)
-                : layer.records + static_cast<std::uint64_t>(expert) * layer.record_stride;
+        return layer.slots != nullptr
+                   ? std::atomic_ref<const std::uint8_t*>(const_cast<const std::uint8_t*&>(layer.slots[expert]))
+                         .load(std::memory_order_acquire)
+                   : layer.records + static_cast<std::uint64_t>(expert) * layer.record_stride;
+    }
+    const std::uint8_t* record_of(const Layer& layer, std::int32_t expert) const {
+        const std::uint8_t* record = ram_copy(layer, expert);
         if (record == nullptr) { throw std::runtime_error("peer miss request names an expert with no RAM copy"); }
         return record;
     }
@@ -426,6 +442,32 @@ struct PeerMissService::Impl {
         s.wide_copied = end;
     }
 
+    // NinferPeerWideCall::fetch: an expert with no RAM copy, read from its frame on the primary (the call's frame
+    // table) into the library's staging buffer, with the primary current. A synchronous copy on a stream of its own.
+    static int wide_fetch_record(void* context, std::int32_t expert, void* destination, std::uint64_t bytes) {
+        auto& s = *static_cast<Impl*>(context);
+        try {
+            if (expert < 0 || static_cast<std::size_t>(expert) >= s.wide_frames.size() ||
+                s.wide_frames[static_cast<std::size_t>(expert)] < 0 || s.wide_call.frame_base == nullptr) {
+                throw std::runtime_error("a wide call names an expert with no RAM copy and no frame on the primary");
+            }
+            const PrimaryScope primary(s.primary);
+            const std::uint8_t* frame =
+                s.wide_call.frame_base +
+                static_cast<std::uint64_t>(s.wide_frames[static_cast<std::size_t>(expert)]) * s.wide_call.frame_stride;
+            cuda_require(cudaMemcpyAsync(destination, frame, bytes, cudaMemcpyDeviceToHost, s.wide_fetch),
+                         "fetching a record from the primary");
+            cuda_require(cudaStreamSynchronize(s.wide_fetch), "fetching a record from the primary");
+            const std::lock_guard<std::mutex> lock(s.wide_mutex);
+            ++s.stats.fetched;
+            return 0;
+        } catch (const std::exception& error) {
+            const std::lock_guard<std::mutex> lock(s.wide_mutex);
+            if (s.wide_error.empty()) { s.wide_error = error.what(); }
+        }
+        return 1;
+    }
+
     // One submitted call, on the wide thread (the primary current).
     void run_wide() {
         const WideCall& c = wide_call;
@@ -437,9 +479,17 @@ struct PeerMissService::Impl {
         if (n < 0 || n > c.exchange.ne[1]) { throw std::runtime_error("a wide call's packed column count is out of range"); }
         if (n > 0) {
             const Layer& layer = layers[static_cast<std::size_t>(c.layer)];
+            // Null for a candidate without a RAM copy: the library fetches it from the primary if it must load it.
             std::vector<const std::uint8_t*> records;
             records.reserve(wide_candidates.size());
-            for (const std::int32_t e : wide_candidates) { records.push_back(record_of(layer, e)); }
+            for (const std::int32_t e : wide_candidates) {
+                const std::uint8_t* record = ram_copy(layer, e);
+                if (record == nullptr && (static_cast<std::size_t>(e) >= wide_frames.size() ||
+                                          wide_frames[static_cast<std::size_t>(e)] < 0)) {
+                    throw std::runtime_error("a wide call names an expert with no RAM copy and no frame on the primary");
+                }
+                records.push_back(record);
+            }
             // The packed columns out, a piece at a time, each piece's event marking it in pinned memory.
             const std::size_t H = static_cast<std::size_t>(options.shape.hidden);
             const std::size_t K = static_cast<std::size_t>(c.top_k);
@@ -471,6 +521,7 @@ struct PeerMissService::Impl {
             call.context    = this;
             call.ready      = &Impl::wide_ready_columns;
             call.written    = &Impl::wide_written_columns;
+            call.fetch      = &Impl::wide_fetch_record;
             int result      = 0;
             {
                 const std::lock_guard<std::mutex> lock(library_mutex);
@@ -491,9 +542,50 @@ struct PeerMissService::Impl {
             g_process_wide_columns.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
             std::int32_t widest = g_process_widest.load(std::memory_order_relaxed);
             while (n > widest && !g_process_widest.compare_exchange_weak(widest, n, std::memory_order_relaxed)) {}
+            // The pairs the peer computed, and of them those on experts the call's table holds on the primary.
+            std::uint64_t pairs = 0, resident = 0;
+            for (std::size_t e = 0; e < static_cast<std::size_t>(n) * K; ++e) {
+                const std::int32_t id = wide_ids[e];
+                if (id < 0) { continue; }
+                ++pairs;
+                if (static_cast<std::size_t>(id) < wide_frames.size() && wide_frames[static_cast<std::size_t>(id)] >= 0) {
+                    ++resident;
+                }
+            }
+            g_process_resident_pairs.fetch_add(resident, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> lock(wide_mutex);
+            stats.columns += static_cast<std::uint64_t>(n);
+            stats.pairs += pairs;
+            stats.resident_pairs += resident;
+            stats.bytes_out += static_cast<std::uint64_t>(n) * (H * 2 + K * 8);
+            stats.bytes_back += static_cast<std::uint64_t>(n) * H * 2;
         }
         // wide_join's stream waits for this: every copy back is before it on wide_up.
         cuda_require(cudaEventRecord(wide_landed, wide_up), "cudaEventRecord");
+        // The sums are in host memory and their copies back enqueued: the peer's part of the call is over.
+        const std::lock_guard<std::mutex> lock(wide_mutex);
+        const std::int64_t now = now_ns();
+        ++stats.calls;
+        stats.busy_ns += static_cast<std::uint64_t>(now - submitted_ns);
+        last_sums_ns = now;
+    }
+
+    // wide_join's timing pair in `slot`, once its events are done (waiting for them when `wait`).
+    void harvest_timing(int slot, bool wait) {
+        const auto at = static_cast<std::size_t>(slot);
+        if (!timing_pending[at]) { return; }
+        if (wait) { cuda_require(cudaEventSynchronize(resumed[at]), "a wide call's timing event"); }
+        const cudaError_t done = cudaEventQuery(resumed[at]);
+        if (done == cudaErrorNotReady) {
+            (void)cudaGetLastError(); // not an error: read it later, and leave no code for the next launch's check
+            return;
+        }
+        cuda_require(done, "a wide call's timing event");
+        float ms = 0.0F;
+        cuda_require(cudaEventElapsedTime(&ms, local_done[at], resumed[at]), "a wide call's timing");
+        timing_pending[at] = false;
+        const std::lock_guard<std::mutex> lock(wide_mutex);
+        stats.primary_idle_ns += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
     }
 
     void wide_serve() {
@@ -613,8 +705,13 @@ PeerMissService::PeerMissService(std::vector<Layer> layers, Options options) : i
         s.wide_count   = reinterpret_cast<std::int32_t*>(base + 2 * plane + 2 * route);
         cuda_require(cudaStreamCreateWithFlags(&s.wide_down, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaStreamCreateWithFlags(&s.wide_up, cudaStreamNonBlocking), "cudaStreamCreate");
+        cuda_require(cudaStreamCreateWithFlags(&s.wide_fetch, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaEventCreateWithFlags(&s.wide_ready, cudaEventDisableTiming), "cudaEventCreate");
         cuda_require(cudaEventCreateWithFlags(&s.wide_landed, cudaEventDisableTiming), "cudaEventCreate");
+        for (std::size_t slot = 0; slot < 2; ++slot) { // timing events: WideStats::primary_idle_ns
+            cuda_require(cudaEventCreate(&s.local_done[slot]), "cudaEventCreate");
+            cuda_require(cudaEventCreate(&s.resumed[slot]), "cudaEventCreate");
+        }
         const int pieces = (o.wide_columns + s.piece_columns() - 1) / s.piece_columns();
         for (int q = 0; q < pieces; ++q) {
             cudaEvent_t event = nullptr;
@@ -687,6 +784,9 @@ std::uint64_t PeerMissService::process_wide_columns() noexcept {
 std::int32_t PeerMissService::process_widest_wide_call() noexcept {
     return g_process_widest.load(std::memory_order_relaxed);
 }
+std::uint64_t PeerMissService::process_resident_pairs() noexcept {
+    return g_process_resident_pairs.load(std::memory_order_relaxed);
+}
 
 void PeerMissService::wide_submit(const WideCall& call, cudaStream_t stream) {
     Impl& s          = *impl_;
@@ -713,22 +813,51 @@ void PeerMissService::wide_submit(const WideCall& call, cudaStream_t stream) {
         throw std::runtime_error("peer miss service: the wide entry cannot take a call (" +
                                  (why.empty() ? std::string("the previous one did not end") : why) + ")");
     }
+    if (!call.frames.empty() && call.frames.size() != static_cast<std::size_t>(o.experts)) {
+        throw std::invalid_argument("peer miss service: a wide call's frame table is not one entry per expert");
+    }
     s.wide_call = call;
     s.wide_candidates.assign(call.candidates.begin(), call.candidates.end());
+    s.wide_frames.assign(call.frames.begin(), call.frames.end());
     s.wide_call.candidates = {};
+    s.wide_call.frames     = {};
     s.wide_copied          = 0;
     s.wide_abandoned       = false;
     cuda_require(cudaEventRecord(s.wide_ready, stream), "cudaEventRecord");
+    s.submitted_ns = now_ns();
+    if (s.last_sums_ns != 0) { s.stats.idle_ns += static_cast<std::uint64_t>(s.submitted_ns - s.last_sums_ns); }
     s.wide_state = WideState::Submitted;
     s.wide_cv.notify_all();
 }
 
+PeerMissService::WideStats PeerMissService::wide_stats() {
+    Impl& s = *impl_;
+    for (const int slot : {0, 1}) { s.harvest_timing(slot, true); }
+    const std::lock_guard<std::mutex> lock(s.wide_mutex);
+    return s.stats;
+}
+
+void PeerMissService::wide_mark() noexcept {
+    Impl& s = *impl_;
+    try {
+        const std::lock_guard<std::mutex> lock(s.wide_mutex);
+        s.last_sums_ns = 0;
+    } catch (...) {}
+}
+
 void PeerMissService::wide_join(cudaStream_t stream) {
     Impl& s = *impl_;
+    // The end of the work the caller enqueued for the layer, on the stream's own clock (WideStats::primary_idle_ns);
+    // the pair in this slot was recorded two joins ago, before work the wide thread has since waited for: done.
+    const int slot = s.timing_slot;
+    s.harvest_timing(slot, false);
+    cuda_require(cudaEventRecord(s.local_done[static_cast<std::size_t>(slot)], stream), "cudaEventRecord");
+    const std::int64_t blocked = now_ns();
     std::unique_lock<std::mutex> lock(s.wide_mutex);
     const bool ended = s.wide_cv.wait_for(lock, std::chrono::nanoseconds(kPeerCallLimitNs), [&] {
         return s.wide_state == WideState::Done || s.wide_state == WideState::Failed;
     });
+    s.stats.join_wait_ns += static_cast<std::uint64_t>(now_ns() - blocked);
     if (!ended) {
         s.wide_abandoned = true;
         s.record_failure("a wide call did not end within 30 s");
@@ -740,6 +869,9 @@ void PeerMissService::wide_join(cudaStream_t stream) {
     s.wide_state = WideState::Idle;
     lock.unlock();
     cuda_require(cudaStreamWaitEvent(stream, s.wide_landed, 0), "cudaStreamWaitEvent");
+    cuda_require(cudaEventRecord(s.resumed[static_cast<std::size_t>(slot)], stream), "cudaEventRecord");
+    s.timing_pending[static_cast<std::size_t>(slot)] = true;
+    s.timing_slot                                    = 1 - slot;
 }
 
 void PeerMissService::wide_abandon() noexcept {

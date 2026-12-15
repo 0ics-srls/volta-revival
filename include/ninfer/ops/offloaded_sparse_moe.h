@@ -492,8 +492,13 @@ struct MoePeerSplit {
 /// peer slot, whose weight becomes 1: moe_peer_place puts the peer's sum in that slot's output. An id outside
 /// [0, experts) (a column moe_route could not rank) is left as it is. Every T >= 1; H a multiple of 8, x and
 /// exchange 16-byte aligned.
+///
+/// `resident_percent` (0 to 100; NINFER_PEER_PREFILL_RESIDENT) hands the peer that share of the call's resident
+/// work too: whole resident experts, the most pairs (routed entries) of this call first, ties to the lower id, while
+/// the pairs handed so far are below that percent of the resident pairs, rounded up; at 100 every resident expert the
+/// call routes to. They are then the peer's like the non-resident ones. 0 hands none: the split above, unchanged.
 void moe_peer_split(const Tensor& x, MoeRouting& routing, const std::int32_t* frames, std::int32_t experts,
-                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream);
+                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream, std::int32_t resident_percent = 0);
 
 /// Once the peer's sums are in exchange[:, j] (BF16 [H, n]): for each packed column j, the output of its first peer
 /// slot (outputs column columns[j] * k + slot, BF16 [H, k * T]) becomes exchange[:, j] and those of its other peer
@@ -654,22 +659,51 @@ public:
     // kPeerCallLimitNs; the service has then failed (failure() says why). One call at a time: wide_submit is followed
     // by wide_join, or by wide_abandon when the caller gives the layer up (an exception), after which the service
     // copies nothing more into that call's exchange and the next wide_submit waits for it to end.
+    //
+    // A candidate with no RAM copy (Layer::slots null: held in the primary's VRAM alone, which a resident expert
+    // handed with moe_peer_split's resident_percent may be) is fetched from the primary when the peer must load it:
+    // its frame in `frames`, frame_base + frame * frame_stride, copied to the library's staging buffer.
     struct WideCall {
         int layer = 0;
         int top_k = 0;                            // 1..Options::top_k
         MoePeerSplit split;                       // device, filled by moe_peer_split on `stream`
         Tensor exchange;                          // BF16 [hidden, T], T <= Options::wide_columns
         std::span<const std::int32_t> candidates; // copied by wide_submit
+        std::span<const std::int32_t> frames;     // host [experts]: the call's frame table (copied), or empty
+        const std::uint8_t* frame_base = nullptr; // the primary's frame pool
+        std::uint64_t frame_stride     = 0;
     };
     void wide_submit(const WideCall& call, cudaStream_t stream);
     void wide_join(cudaStream_t stream);
     void wide_abandon() noexcept;
     [[nodiscard]] bool wide_enabled() const noexcept;
+    // What the wide entry did, since the service started (a caller takes differences):
+    //   calls, columns, pairs: layer calls handed over, their packed columns and routed entries (expert, column) the
+    //     peer computed, of them resident_pairs on experts the call's table held on the primary (the resident share);
+    //   fetched: records copied from the primary's VRAM to the peer (WideCall::frames);
+    //   bytes_out / bytes_back: what crossed each card's link each way (x and routing out, the sums back);
+    //   join_wait_ns: the time wide_join blocked its caller;
+    //   primary_idle_ns: of the primary's stream, the time between the end of the work enqueued before wide_join and
+    //     the sums' arrival, from two timing events on the stream (no synchronization: each pair is read two layer
+    //     calls later, or by wide_stats);
+    //   busy_ns: from each wide_submit to its sums in host memory; idle_ns: from one call's sums to the next submit,
+    //     not counted across wide_mark.
+    struct WideStats {
+        std::uint64_t calls = 0, columns = 0, pairs = 0, resident_pairs = 0, fetched = 0;
+        std::uint64_t bytes_out = 0, bytes_back = 0;
+        std::uint64_t join_wait_ns = 0, primary_idle_ns = 0, busy_ns = 0, idle_ns = 0;
+    };
+    // Reads the timing events still pending (it waits for them: call it once their stream has finished).
+    [[nodiscard]] WideStats wide_stats();
+    // A prompt starts: the time since the last call's sums is not the peer's idle time.
+    void wide_mark() noexcept;
     // Packed columns the wide entry has handed the peer, by this service and by every one of the process.
     [[nodiscard]] std::uint64_t served_wide_columns() const noexcept;
     [[nodiscard]] static std::uint64_t process_wide_columns() noexcept;
     // The most packed columns one wide layer call of this process handed the peer (tests: the calls were wide).
     [[nodiscard]] static std::int32_t process_widest_wide_call() noexcept;
+    // The pairs on resident experts (the resident share) the wide entries of this process have handed the peer.
+    [[nodiscard]] static std::uint64_t process_resident_pairs() noexcept;
 
     struct Impl;
 

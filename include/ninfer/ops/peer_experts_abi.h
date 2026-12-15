@@ -19,6 +19,11 @@
 // sm_70 peer pieces of 64 columns or more take the FP16 tensor-core kernels (expert_hmma_sm70.h): not the canonical
 // bits, their last bits differ. A version 1 caller still opens the library and uses the narrow entry as before.
 //
+// Version 3 lets a wide call name experts whose records have no host copy (the primary's VRAM holds them alone):
+// their record address is null, and the library asks the caller's fetch callback to write the record into a buffer
+// of its own when it needs to load one. A wide call loads, piece by piece, only the experts the piece routes to that
+// the peer does not hold. A version 2 caller's wide call ends before `fetch`, which the library then does not read.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -35,7 +40,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 2U
+#define NINFER_PEER_ABI_VERSION 3U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -83,7 +88,11 @@ typedef struct NinferPeerCall {
 //   y[:, t] = bf16(sum over slots i with ids[i, t] >= 0, in slot order, of weights[i, t] * Expert_{ids[i, t]}(x[:, t]))
 // with an FP32 fma chain (ops::moe_combine's), each expert's output BF16 as ops::moe_experts_narrow gives it. A slot
 // whose id is -1 is computed elsewhere and adds nothing. Every id >= 0 must be a candidate or an expert the peer
-// already holds.
+// already holds. Before a piece's experts run, the library loads the records of the experts the piece routes to that
+// it does not hold (the distinct experts of a piece always fit: the budget holds every expert of a layer; others leave
+// the cache, least recently used first), from the candidate's record address, or, where that is null (version 3),
+// through fetch(context, expert, destination, bytes): the caller writes the record's `bytes` bytes to `destination`
+// (pinned memory of the library's) and returns 0 (nonzero fails the call).
 //
 // The library reads x, ids and weights and writes y a piece of wide_columns columns at a time, pipelined: the next
 // piece's upload runs beside the current piece's experts and the previous piece's download. The two callbacks let
@@ -99,7 +108,8 @@ typedef struct NinferPeerWideCall {
     int32_t top_k;      // 1..the configuration's wide_top_k
     int32_t candidates; // experts the call may name that the peer may not hold yet
     const int32_t* candidate;      // [candidates] expert ids, distinct
-    const uint8_t* const* record;  // [candidates] host address of each one's record (pinned for a fast copy)
+    // [candidates] host address of each one's record (pinned for a fast copy); version 3: null for one to fetch
+    const uint8_t* const* record;
     // Pinned host memory (cudaHostAllocPortable), 16-byte aligned.
     const uint16_t* x;    // BF16 [hidden, columns]
     const int32_t* ids;   // I32 [top_k, columns]: column t's slot i at ids[t * top_k + i]
@@ -108,6 +118,8 @@ typedef struct NinferPeerWideCall {
     void* context;
     int (*ready)(void* context, int32_t end);
     void (*written)(void* context, int32_t end);
+    // Version 3: required when a record address is null.
+    int (*fetch)(void* context, int32_t expert, void* destination, uint64_t bytes);
 } NinferPeerWideCall;
 
 // Allocates the peer's cache and buffers on `config->device`. *out is set only on success.
@@ -115,8 +127,8 @@ NINFER_PEER_API int ninfer_peer_open(const NinferPeerConfig* config, NinferPeer*
 // Computes every job of `call` and returns once y is written. A record is copied from its host address the first
 // time its expert is asked for; past the budget the least recently used expert gives up its place.
 NINFER_PEER_API int ninfer_peer_compute(NinferPeer* peer, const NinferPeerCall* call);
-// Version 2: computes every column of a wide call and returns once y is written. The candidates' records are
-// copied to the peer first where it does not hold them (they must fit its budget at once). Refused by a peer opened
+// Version 2: computes every column of a wide call and returns once y is written. A piece's missing records are
+// copied to the peer before its experts run (from their host address, or through fetch). Refused by a peer opened
 // without the wide entry (wide_columns 0, or a version 1 configuration).
 NINFER_PEER_API int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerWideCall* call);
 // Frees the peer; a null peer is accepted.

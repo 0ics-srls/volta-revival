@@ -2027,13 +2027,45 @@ constexpr int kPeerSplitExperts = 1024;
 
 __global__ void __launch_bounds__(kPeerSplitThreads)
     peer_split_kernel(std::int32_t* __restrict__ ids, float* __restrict__ weights, const std::int32_t* __restrict__ frames,
-                      int experts, int top_k, int columns, MoePeerSplit split) {
+                      int experts, int top_k, int columns, int resident_percent, MoePeerSplit split) {
     __shared__ std::uint8_t peer[kPeerSplitExperts];
     __shared__ int warp_total[kPeerSplitThreads / 32];
     for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
         peer[e] = frames[e] < 0 ? 1 : 0;
     }
     __syncthreads();
+    if (resident_percent > 0) {
+        // The resident experts handed to the peer as well: whole experts, the most pairs of this call first (ties to
+        // the lower id), while the pairs handed so far are below resident_percent of the resident pairs (rounded up).
+        // Few experts carry the share, so the peer loads few records for it; the order is the call's own, so every
+        // run of the same routing hands the same experts.
+        __shared__ int pairs[kPeerSplitExperts];
+        __shared__ std::uint8_t hand[kPeerSplitExperts];
+        for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) { pairs[e] = 0; }
+        __syncthreads();
+        const int entries = columns * top_k;
+        for (int i = static_cast<int>(threadIdx.x); i < entries; i += static_cast<int>(blockDim.x)) {
+            const std::int32_t id = ids[i];
+            if (id >= 0 && id < experts) { atomicAdd(&pairs[id], 1); }
+        }
+        __syncthreads();
+        long long resident = 0;
+        for (int f = 0; f < experts; ++f) { resident += peer[f] == 0 ? pairs[f] : 0; }
+        const long long target = (static_cast<long long>(resident_percent) * resident + 99) / 100;
+        for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
+            long long before = 0; // the resident pairs of the experts ranked ahead of e
+            for (int f = 0; f < experts; ++f) {
+                const bool ahead = pairs[f] > pairs[e] || (pairs[f] == pairs[e] && f < e);
+                before += peer[f] == 0 && ahead ? pairs[f] : 0;
+            }
+            hand[e] = peer[e] == 0 && pairs[e] > 0 && before < target ? 1 : 0;
+        }
+        __syncthreads();
+        for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
+            if (hand[e] != 0) { peer[e] = 1; }
+        }
+        __syncthreads();
+    }
     const auto is_peer = [&](std::int32_t id) { return id >= 0 && id < experts && peer[id] != 0; };
     const int per   = (columns + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
     const int first = static_cast<int>(threadIdx.x) * per, end = min(columns, first + per);
@@ -2728,7 +2760,8 @@ MoePeerSplit carve_moe_peer_split(void* base, std::int32_t top_k, std::int32_t c
 }
 
 void moe_peer_split(const Tensor& x, MoeRouting& routing, const std::int32_t* frames, std::int32_t experts,
-                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream) {
+                    const MoePeerSplit& split, Tensor& exchange, cudaStream_t stream, std::int32_t resident_percent) {
+    require(resident_percent >= 0 && resident_percent <= 100, "peer split's resident share is a percent, 0 to 100");
     require(contiguous(x, DType::BF16) && contiguous(exchange, DType::BF16) && contiguous(routing.ids, DType::I32) &&
                 contiguous(routing.weights, DType::FP32),
             "peer split needs BF16 x and exchange and I32/FP32 routing");
@@ -2743,7 +2776,7 @@ void moe_peer_split(const Tensor& x, MoeRouting& routing, const std::int32_t* fr
     require(aligned16(x.data) && aligned16(exchange.data), "peer split needs 16-byte aligned x and exchange");
     peer_split_kernel<<<1, kPeerSplitThreads, 0, stream>>>(static_cast<std::int32_t*>(routing.ids.data),
                                                            static_cast<float*>(routing.weights.data), frames, experts,
-                                                           top_k, columns, split);
+                                                           top_k, columns, resident_percent, split);
     check_launch("peer split");
     const int words = hidden / 8;
     peer_gather_kernel<<<grid_blocks(columns, 1, kGridMaxX, "peer gather columns exceed the launch grid"), kThreads, 0,

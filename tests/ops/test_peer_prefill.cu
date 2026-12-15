@@ -13,8 +13,15 @@
 // it) over two layers of 256 random experts (Qwen4-35B-A3B's; Q8_0 + Q8_0, Swift's format, and Q6_K + Q6_K); then a
 // call given up after its submission (wide_abandon), whose exchange must be left as the split wrote it, followed by
 // one that must come out right. The exchange is VMM memory mapped for the primary alone, as the Engine's lent arena
-// (the expert frame pool, a VmmArena) is: the copies into it must be made with the primary current. The time of each
-// 16,384-column peer leg is printed (a figure, not a check). With one GPU or without NINFER_TEST_PEER_LIBRARY it has
+// (the expert frame pool, a VmmArena) is: the copies into it must be made with the primary current.
+//
+// With one expert in three resident, the resident share (NINFER_PEER_PREFILL_RESIDENT) at 0, 50 and 100 percent: the
+// resident experts have no RAM copy (their slots are null, as for the experts the primary's VRAM holds alone), so the
+// service fetches those the peer must load from the primary's frames; the peer's cache holds 300 records, fewer than
+// the two layers' 512, so the layers take each other's frames and records are loaded again call after call. Every
+// call's WideStats are checked against the call: its columns, the pairs of the peer's experts and of them the resident
+// ones (the fixtures' handed_residents states the share), the bytes, no idle time after wide_mark. The 16,384-column
+// calls print their counters and times (figures, not checks). With one GPU or without NINFER_TEST_PEER_LIBRARY it has
 // nothing to test and ends as skipped (77).
 
 #include "core/arena.h"
@@ -26,6 +33,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +82,15 @@ struct Bank {
     std::uint8_t* mapped = nullptr;
     DeviceBuffer frames;
     std::map<int, DecodedRecord> decoded;
+    // The service's slot table (PeerMissService::Layer::slots): each expert's RAM copy, or null for one the primary's
+    // VRAM holds alone.
+    std::vector<const std::uint8_t*> slots;
+
+    // Whether expert e has a RAM copy, published as the residency publishes it (a release store).
+    void publish(int e, bool in_ram) {
+        std::atomic_ref<const std::uint8_t*>(slots[static_cast<std::size_t>(e)])
+            .store(in_ram ? host + stride * static_cast<std::size_t>(e) : nullptr, std::memory_order_release);
+    }
 
     Bank(QType f, std::mt19937& rng) : format(f), stride((om::record_geometry(f, kShape).bytes + 255) / 256 * 256) {
         cuda_ok(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * kExperts, cudaHostAllocMapped | cudaHostAllocPortable),
@@ -86,6 +103,8 @@ struct Bank {
         }
         frames = DeviceBuffer(stride * kExperts);
         frames.copy_from_host(host, stride * kExperts);
+        slots.resize(kExperts);
+        for (int e = 0; e < kExperts; ++e) { publish(e, true); }
     }
     ~Bank() { cudaFreeHost(host); }
     Bank(const Bank&)            = delete;
@@ -209,30 +228,43 @@ struct PeerRun {
     std::vector<std::uint16_t> y;
     std::int32_t packed = 0;
     double leg_ms       = 0.0;
+    om::PeerMissService::WideStats stats; // this call's
 };
 
-// The call with the peer: the experts `resident` marks stay on the primary, the others are the peer's.
-PeerRun with_peer(om::PeerMissService& service, int layer, const Bank& bank, const Call& c,
-                  const std::vector<std::uint8_t>& resident, cudaStream_t s) {
+// The call with the peer: the experts `resident` marks stay on the primary, the others are the peer's, and with
+// `resident_percent` that share of the resident pairs too (moe_peer_split). A resident expert has no RAM copy here
+// (its slot is null, as for an expert the primary's VRAM holds alone): when the peer needs it, the service fetches
+// it from the primary's frame.
+PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Call& c,
+                  const std::vector<std::uint8_t>& resident, cudaStream_t s, int resident_percent = 0) {
     c.restore_routing();
     Primary p(c);
     std::vector<std::int32_t> frames(kExperts, -1), candidates;
     for (int e = 0; e < kExperts; ++e) {
-        if (resident[static_cast<std::size_t>(e)] != 0) {
-            frames[static_cast<std::size_t>(e)] = e;
-        } else {
-            candidates.push_back(e);
-        }
+        const bool here = resident[static_cast<std::size_t>(e)] != 0;
+        if (here) { frames[static_cast<std::size_t>(e)] = e; }
+        if (!here || resident_percent > 0) { candidates.push_back(e); }
+        bank.publish(e, !here);
     }
     upload(p.frames.p, frames);
     Split split(c.columns);
     ops::MoeRouting routing = c.routing();
     Tensor exchange(split.exchange.p, DType::BF16, {kH, c.columns});
     const std::uint64_t before = service.served_wide_columns();
-    const auto start           = std::chrono::steady_clock::now();
+    const auto stats_before    = service.wide_stats();
+    service.wide_mark();
+    const auto start = std::chrono::steady_clock::now();
     ops::moe_peer_split(Tensor(c.x.p, DType::BF16, {kH, c.columns}), routing, static_cast<const std::int32_t*>(p.frames.p),
-                        kExperts, split.view, exchange, s);
-    service.wide_submit({.layer = layer, .top_k = kTopK, .split = split.view, .exchange = exchange, .candidates = candidates}, s);
+                        kExperts, split.view, exchange, s, resident_percent);
+    service.wide_submit({.layer        = layer,
+                         .top_k        = kTopK,
+                         .split        = split.view,
+                         .exchange     = exchange,
+                         .candidates   = candidates,
+                         .frames       = frames,
+                         .frame_base   = static_cast<const std::uint8_t*>(bank.frames.p),
+                         .frame_stride = bank.stride},
+                        s);
     p.experts(bank, c, routing, s);
     service.wide_join(s);
     const auto joined = std::chrono::steady_clock::now();
@@ -246,6 +278,33 @@ PeerRun with_peer(om::PeerMissService& service, int layer, const Bank& bank, con
     out.leg_ms = std::chrono::duration<double, std::milli>(joined - start).count();
     check(service.served_wide_columns() - before == static_cast<std::uint64_t>(out.packed),
           "the peer was not handed exactly the packed columns");
+    const auto after = service.wide_stats();
+    out.stats        = {.calls           = after.calls - stats_before.calls,
+                        .columns         = after.columns - stats_before.columns,
+                        .pairs           = after.pairs - stats_before.pairs,
+                        .resident_pairs  = after.resident_pairs - stats_before.resident_pairs,
+                        .fetched         = after.fetched - stats_before.fetched,
+                        .bytes_out       = after.bytes_out - stats_before.bytes_out,
+                        .bytes_back      = after.bytes_back - stats_before.bytes_back,
+                        .join_wait_ns    = after.join_wait_ns - stats_before.join_wait_ns,
+                        .primary_idle_ns = after.primary_idle_ns - stats_before.primary_idle_ns,
+                        .busy_ns         = after.busy_ns - stats_before.busy_ns,
+                        .idle_ns         = after.idle_ns - stats_before.idle_ns};
+    // The counters against the call: its columns and bytes, the pairs of the peer's experts (the non-resident ones
+    // and the resident share, which the fixtures' oracle states), no idle time after wide_mark.
+    const auto hand = handed_residents(c.host_ids, frames, resident_percent);
+    std::uint64_t pairs = 0, resident_pairs = 0;
+    for (const std::int32_t id : c.host_ids) {
+        const bool here = frames[static_cast<std::size_t>(id)] >= 0;
+        if (!here || hand[static_cast<std::size_t>(id)] != 0) { ++pairs; }
+        if (here && hand[static_cast<std::size_t>(id)] != 0) { ++resident_pairs; }
+    }
+    const auto n = static_cast<std::uint64_t>(out.packed);
+    check(out.stats.calls == 1 && out.stats.columns == n && out.stats.pairs == pairs &&
+              out.stats.resident_pairs == resident_pairs && out.stats.bytes_out == n * (kH * 2 + kTopK * 8) &&
+              out.stats.bytes_back == n * kH * 2 && out.stats.idle_ns == 0 && out.stats.busy_ns > 0 &&
+              out.stats.join_wait_ns > 0,
+          "the wide entry's counters disagree with the call");
     return out;
 }
 
@@ -300,13 +359,16 @@ int run(const char* library) {
     std::vector<om::PeerMissService::Layer> layers;
     std::uint64_t frame_bytes = 0;
     for (const auto& b : banks) {
-        layers.push_back({b->host, b->stride, b->format});
+        layers.push_back({nullptr, b->stride, b->format, b->slots.data()});
         frame_bytes = std::max(frame_bytes, (om::record_geometry(b->format, kShape).bytes + 15) / 16 * 16);
     }
     om::PeerMissService::Options options;
     options.device       = "1";
     options.library      = library;
-    options.vram_bytes   = frame_bytes * 2 * kExperts; // both layers' experts
+    // Fewer frames than the two layers' 512 experts (a layer's 256 and a few): the layers take each other's frames,
+    // so the peer reloads records (from RAM, or fetched from the primary) call after call, as a cache that cannot
+    // hold every record does.
+    options.vram_bytes   = frame_bytes * 300;
     options.max_jobs     = 64;
     options.max_columns  = 64;
     options.experts      = kExperts;
@@ -329,14 +391,26 @@ int run(const char* library) {
             check(all.packed == 0 && all.y == ref, name + ", every expert resident: not the reference's y bit for bit");
             for (const int every : {3, 0}) {
                 for (int e = 0; e < kExperts; ++e) { resident[static_cast<std::size_t>(e)] = every > 0 && e % every == 0; }
-                const PeerRun got       = with_peer(service, static_cast<int>(l), bank, c, resident, s);
-                const std::string where = name + (every > 0 ? ", one in three resident" : ", none resident");
-                check(got.packed > 0, where + ": the peer was handed nothing");
-                check_sample(bank, c, got.y, ref, where);
-                if (columns == kWideColumns) {
-                    const double mib = static_cast<double>(got.packed) * kH * 2 / (1 << 20);
-                    std::printf("%s: %d packed columns, %.1f MiB out and %.1f MiB back, submit to join %.1f ms\n",
-                                where.c_str(), got.packed, mib, mib, got.leg_ms);
+                // With residents, their share too: none, half, all (the primary then computes no routed expert).
+                for (const int percent : every > 0 ? std::vector<int>{0, 50, 100} : std::vector<int>{0}) {
+                    const PeerRun got       = with_peer(service, static_cast<int>(l), bank, c, resident, s, percent);
+                    const std::string where = name + (every > 0 ? ", one in three resident" : ", none resident") + ", " +
+                                              std::to_string(percent) + "% of the resident pairs handed";
+                    check(got.packed > 0, where + ": the peer was handed nothing");
+                    check(percent == 0 || got.stats.resident_pairs > 0, where + ": no resident pair was handed");
+                    check_sample(bank, c, got.y, ref, where);
+                    if (columns == kWideColumns) {
+                        const auto& w = got.stats;
+                        std::printf("%s: %llu columns, %llu pairs (%llu resident), %llu records fetched, %.1f MiB out "
+                                    "and %.1f MiB back; submit to join %.1f ms, join wait %.1f ms, primary idle %.1f ms, "
+                                    "peer busy %.1f ms\n",
+                                    where.c_str(), static_cast<unsigned long long>(w.columns),
+                                    static_cast<unsigned long long>(w.pairs), static_cast<unsigned long long>(w.resident_pairs),
+                                    static_cast<unsigned long long>(w.fetched), static_cast<double>(w.bytes_out) / (1 << 20),
+                                    static_cast<double>(w.bytes_back) / (1 << 20), got.leg_ms,
+                                    static_cast<double>(w.join_wait_ns) * 1e-6, static_cast<double>(w.primary_idle_ns) * 1e-6,
+                                    static_cast<double>(w.busy_ns) * 1e-6);
+                    }
                 }
             }
         }
@@ -346,6 +420,7 @@ int run(const char* library) {
     // A call given up after its submission: its exchange stays as the split wrote it; the next call is right.
     {
         Bank& bank = *banks[0];
+        for (int e = 0; e < kExperts; ++e) { bank.publish(e, true); }
         const Call c(kPiece + 7, rng);
         c.restore_routing();
         Primary p(c);
