@@ -2536,8 +2536,11 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
 
 void Forward::run_mtp(const MtpCall& call) {
     work_->reset();
+    // NINFER_DECODE_STAGES: a draft step's wait (what ran since the last mark), then its parts (mtp_block marks the
+    // attention and the experts); a call of cells is one stage.
+    if (!call.kv_only) { decode_mark(PeerStage::MtpWait); }
     mtp_block(call);
-    decode_mark(PeerStage::Mtp);
+    decode_mark(call.kv_only ? PeerStage::MtpCells : PeerStage::Mtp);
 }
 
 void Forward::mtp_cells(const MtpChunk& chunk, const Tensor& residual) {
@@ -2631,6 +2634,7 @@ void Forward::mtp_block(const MtpCall& call) {
         Tensor xa     = mix(p.attn_hc, residual, &inject);
         Tensor y      = mtp_attention(p, xa, call);
         if (call.kv_only) { return; }
+        decode_mark(PeerStage::MtpAttention); // the fusion and the attention of a draft step
         if (call.tap != nullptr) {
             tap(call.tap->mixer_in, xa);
             tap(call.tap->attention, y);
@@ -2732,6 +2736,7 @@ void Forward::mtp_block(const MtpCall& call) {
             }
         }
         ops::hyper_connection_inject(ym, mlp_inject, residual, s);
+        decode_mark(PeerStage::MtpExperts); // the read, routing, routed and shared experts and combine of a draft step
         CUDA_CHECK(cudaMemcpyAsync(call.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
 
         // The draft: argmax of the text head over the public tokens, from BF16 logits. With a

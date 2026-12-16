@@ -590,17 +590,23 @@ public:
     // the split (the route log's copy, moe_peer_split, the peer's submit and the dispatch), the routed experts (with
     // the stream's wait for streamed records), the shared expert (its join with the side stream), the wait for the
     // peer's sums, their placement with the combine, and the head (drafter cells, final mix and logits).
-    // The decode clock (set_decode_clock) marks the same stages in decode and verification calls, and three more:
-    // the MTP drafter's call, the Program's sampling, and the time between rounds (from the last mark of a round to
-    // the first of the next: the host's, and any work of the stream left unmarked). In a decode call "routing" holds
-    // the router and the dispatch (with the fused read, its mix too) and "peer wait" the wait for the CPU's or the
-    // peer's outputs of the misses.
+    // The decode clock (set_decode_clock) marks the same stages in decode and verification calls, and more: the
+    // Program's sampling (plain rounds) or acceptance (verification rounds); the commit, from the acceptance to the
+    // drafter's catch-up (the host's wait for the round and its decision, and the commit's kernels); the drafter's
+    // cells (the catch-up, KV only); the wait before each draft step (the host's work between its calls: the expert
+    // cache's round update, the n-gram reads, the staged drafts' syncs); each draft step's fusion and attention, its
+    // experts, and its head (the rest of the step); and the time between rounds (from the last mark of a round to the
+    // first of the next: the host's, and any work of the stream left unmarked). Every stage ends at its mark. In a
+    // decode call "routing" holds the router and the dispatch (with the fused read, its mix too) and "peer wait" the
+    // wait for the CPU's or the peer's outputs of the misses.
     enum class PeerStage : std::uint8_t {
-        Ple, Mix, Attention, Gdn, Routing, Split, Experts, Shared, PeerWait, Combine, Head, Mtp, Sample, Between, Count
+        Ple, Mix, Attention, Gdn, Routing, Split, Experts, Shared, PeerWait, Combine, Head, Mtp, Sample, Between,
+        Accept, Commit, MtpCells, MtpWait, MtpAttention, MtpExperts, Count
     };
     static constexpr std::array<const char*, static_cast<std::size_t>(PeerStage::Count)> kPeerStageNames = {
         "PLE", "mix", "attention", "GDN", "routing", "split", "experts", "shared expert", "peer wait", "combine", "head",
-        "MTP drafter", "sampling", "between rounds"};
+        "MTP head", "sampling", "between rounds", "acceptance", "commit", "MTP cells", "before drafts",
+        "MTP attention", "MTP experts"};
     // The stages a wide prompt call marks (peer_stage_report): those before Mtp.
     static constexpr std::size_t kPromptStages = static_cast<std::size_t>(PeerStage::Mtp);
     static constexpr int kStageCount = static_cast<int>(PeerStage::Count);

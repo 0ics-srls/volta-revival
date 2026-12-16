@@ -6899,6 +6899,7 @@ private:
                                                   lengths, anchors, licensed, counts, accepted, plan_.token_domain,
                                                   configs_, *work_, s, relaxed ? &kept : nullptr);
         }
+        forward_->decode_mark(execution::Forward::PeerStage::Accept); // NINFER_DECODE_STAGES
         CUDA_CHECK(cudaMemcpyAsync(words + sp.w_licensed, spec_words_device() + sp.w_licensed,
                                    4ULL * (sp.w_accepted + 1 - sp.w_licensed), cudaMemcpyDeviceToHost, s));
         if (relaxed) {
@@ -7144,6 +7145,7 @@ private:
         auto* rope = reinterpret_cast<std::int32_t*>(host + plan_.io.rope);
         stage_rope(L().rope, static_cast<std::uint32_t>(S), k, std::span<std::int32_t>(rope, 3ULL * k), k, 0);
         upload_pinned(base + plan_.io.rope, rope, 12ULL * k, s);
+        forward_->decode_mark(execution::Forward::PeerStage::Commit); // NINFER_DECODE_STAGES
         mtp_catch_up(S, k);
         if (dflash2_) { dflash2_->commit(L().history, S, W, k); }
         L().phase = d.terminal ? Phase::Finishable : Phase::Decode;
@@ -7328,6 +7330,7 @@ private:
                                                   lengths, anchors, licensed, counts, accepted, plan_.token_domain,
                                                   configs_, *work_, s, relaxed ? &kept : nullptr);
         }
+        forward_->decode_mark(execution::Forward::PeerStage::Accept); // NINFER_DECODE_STAGES
         CUDA_CHECK(cudaMemcpyAsync(words + sp.w_licensed, spec_words_device() + sp.w_licensed,
                                    4ULL * (sp.w_accepted + 1 - sp.w_licensed), cudaMemcpyDeviceToHost, s));
         // `kept` was computed on the device above whenever relaxed drafting is active, but never
@@ -8302,7 +8305,7 @@ private:
                     slots[static_cast<std::size_t>(Forward::kStageCount) + static_cast<std::size_t>(Forward::PeerStage::Between)];
                 double total_ms = 0.0;
                 for (int k = 0; k < Forward::kStageCount; ++k) { total_ms += static_cast<double>(slots[static_cast<std::size_t>(k)]) * 1e-6; }
-                char figure[96];
+                char figure[192];
                 std::snprintf(figure, sizeof(figure), "; decode clock: %llu rounds, %.2f tokens a round, %.2f ms a round (",
                               static_cast<unsigned long long>(rounds),
                               rounds != 0 ? static_cast<double>(generated) / static_cast<double>(rounds) : 0.0,
@@ -8315,11 +8318,18 @@ private:
                                   rounds != 0 ? ms / static_cast<double>(rounds) : 0.0);
                     clock += figure;
                 }
-                std::snprintf(figure, sizeof(figure), "; in all %.2f s), %.1f misses a round", total_ms * 1e-3,
-                              rounds != 0 ? static_cast<double>(decode_routed - decode_hits) / static_cast<double>(rounds) : 0.0);
+                // The drafter's calls a round: its catch-ups (cells) and its draft steps, one mark each.
+                const auto calls = [&](Forward::PeerStage stage) {
+                    const std::uint64_t n = slots[static_cast<std::size_t>(Forward::kStageCount) + static_cast<std::size_t>(stage)];
+                    return rounds != 0 ? static_cast<double>(n) / static_cast<double>(rounds) : 0.0;
+                };
+                std::snprintf(figure, sizeof(figure), "; in all %.2f s), %.1f misses a round, %.2f drafter cell calls and "
+                              "%.2f draft steps a round", total_ms * 1e-3,
+                              rounds != 0 ? static_cast<double>(decode_routed - decode_hits) / static_cast<double>(rounds) : 0.0,
+                              calls(Forward::PeerStage::MtpCells), calls(Forward::PeerStage::Mtp));
                 clock += figure;
             }
-            char text[3072];
+            char text[4096];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
