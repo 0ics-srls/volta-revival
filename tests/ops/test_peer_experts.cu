@@ -199,7 +199,7 @@ void serve_on_cpu(const om::CpuMissService& service, const ops::MoeCpuChannel& c
     }
 }
 
-void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference);
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool only_8x4);
 
 // --bench: the narrow call's time on device 0 against its floor. One layer of random Q8_0 records (Swift Q8's format),
 // every record loaded first; then calls of E experts x C columns each, as a decode or verification round hands the peer
@@ -214,16 +214,22 @@ int bench(const Library& library) {
         check(setenv("NINFER_PEER_NARROW_FIT", fit, 1) == 0 && setenv("NINFER_PEER_NARROW_REGISTERS", registers, 1) == 0,
               "setenv");
         std::printf("bench: NINFER_PEER_NARROW_FIT=%s NINFER_PEER_NARROW_REGISTERS=%s\n", fit, registers);
-        bench_variant(library, reference);
+        bench_variant(library, reference, false);
     }
     (void)unsetenv("NINFER_PEER_NARROW_FIT");
     (void)unsetenv("NINFER_PEER_NARROW_REGISTERS");
+    // The 8 x 4 call once more with the library's stage split (NINFER_PEER_NARROW_PROFILE), printed when it closes.
+    check(setenv("NINFER_PEER_NARROW_PROFILE", "1", 1) == 0, "setenv");
+    std::printf("bench: NINFER_PEER_NARROW_PROFILE=1, 8 experts x 4 columns\n");
+    std::fflush(stdout);
+    bench_variant(library, reference, true);
+    (void)unsetenv("NINFER_PEER_NARROW_PROFILE");
     return 0;
 }
 
 // --bench's variant: the calls below with the switches in the environment. A call's outputs go to `reference` the first
-// time and are compared with it afterwards.
-void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference) {
+// time and are compared with it afterwards. `only_8x4`: that call alone, not compared.
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool only_8x4) {
     std::mt19937 rng(7);
     constexpr QType kFormat = QType::GGML_REC_Q8_0_Q8_0;
     const std::uint64_t bytes  = om::record_geometry(kFormat, kShape).bytes;
@@ -293,14 +299,17 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
     for (const int columns : {1, 4, 8}) {
         std::vector<std::pair<double, double>> points; // (experts, device us)
         for (const int experts : {1, 2, 4, 8, 16}) {
+            if (only_8x4 && (experts != 8 || columns != 4)) { continue; }
             const NinferPeerCall call = call_of(experts, columns, expert, ncols, column, record);
             constexpr int kWarm = 20, kTimed = 200;
             for (int i = 0; i < kWarm; ++i) { check(library.compute(peer, &call) == 0, "ninfer_peer_compute failed"); }
             const auto* out = static_cast<const std::uint16_t*>(y.p);
             const std::vector<std::uint16_t> got(out, out + static_cast<std::size_t>(experts) * om::kMaxColumns * kH);
-            if (shape == reference.size()) { reference.push_back(got); }
-            check(reference[shape++] == got, std::to_string(experts) + " experts x " + std::to_string(columns) +
-                                                 " columns: the outputs differ from the run without the switches");
+            if (!only_8x4) {
+                if (shape == reference.size()) { reference.push_back(got); }
+                check(reference[shape++] == got, std::to_string(experts) + " experts x " + std::to_string(columns) +
+                                                     " columns: the outputs differ from the run without the switches");
+            }
             std::uint64_t host0 = 0, device0 = 0, host1 = 0, device1 = 0, loaded = 0, evicted = 0, loaded1 = 0;
             check(library.narrow_timing(peer, 1, &host0, &device0) == 0, "ninfer_peer_narrow_timing failed");
             check(library.records(peer, &loaded, &evicted) == 0, "ninfer_peer_records failed");
@@ -318,6 +327,7 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
                         experts, columns, dev, hst, wall, floor, static_cast<double>(bytes) * experts / (dev * 1e3));
             points.emplace_back(experts, dev);
         }
+        if (points.size() < 2) { continue; } // no line through one point
         double sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (const auto& [px, py] : points) { sx += px, sy += py, sxx += px * px, sxy += px * py; }
         const auto n      = static_cast<double>(points.size());

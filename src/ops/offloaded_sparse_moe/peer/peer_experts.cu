@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -304,6 +305,25 @@ private:
     // template to the call's widest expert instead of all its entries; NINFER_PEER_NARROW_REGISTERS=1 takes the register
     // gate/up kernel (GateUpVariant::Registers) instead of the staged one.
     bool narrow_fit_ = false, narrow_registers_ = false;
+    // NINFER_PEER_NARROW_PROFILE=1 (benches): the narrow calls' stream split by two more events, the control block and
+    // the gather, the expert kernels, and the scatter, printed when the peer closes.
+    struct NarrowProfile {
+        std::array<TimedEvent, 4> events;
+        double in_ms = 0.0, experts_ms = 0.0, out_ms = 0.0;
+        std::uint64_t calls = 0;
+    };
+    std::unique_ptr<NarrowProfile> profile_;
+    void profile_mark(int k) {
+        if (profile_) { cuda_require(cudaEventRecord(profile_->events[static_cast<std::size_t>(k)].e, stream_.s), "cudaEventRecord"); }
+    }
+public:
+    ~Peer() {
+        if (!profile_ || profile_->calls == 0) { return; }
+        const double n = static_cast<double>(profile_->calls);
+        std::fprintf(stderr, "peer narrow profile: %llu calls, a call: control and gather %.1f us, experts %.1f us, scatter %.1f us\n",
+                     static_cast<unsigned long long>(profile_->calls), profile_->in_ms * 1e3 / n,
+                     profile_->experts_ms * 1e3 / n, profile_->out_ms * 1e3 / n);
+    }
 };
 
 Peer::Peer(const NinferPeerConfig& c) {
@@ -368,6 +388,7 @@ Peer::Peer(const NinferPeerConfig& c) {
     };
     narrow_fit_       = on("NINFER_PEER_NARROW_FIT");
     narrow_registers_ = on("NINFER_PEER_NARROW_REGISTERS");
+    if (on("NINFER_PEER_NARROW_PROFILE")) { profile_ = std::make_unique<NarrowProfile>(); }
     at_.reserve(static_cast<std::size_t>(frames));
     for (std::int32_t f = 0; f < static_cast<std::int32_t>(frames); ++f) { at_.push_back(lru_.insert(lru_.end(), f)); }
     cursor_.assign(static_cast<std::size_t>(max_experts_), 0);
@@ -504,6 +525,7 @@ void Peer::compute(const NinferPeerCall& call) {
         first += narrow.entries;
         calls.push_back(narrow);
     }
+    profile_mark(0);
     cuda_require(cudaMemcpyAsync(control_device_.p, control_host_.p, control_.dispatches + calls.size() * dispatch_bytes_,
                                  cudaMemcpyHostToDevice, stream_.s),
                  "upload of the control block");
@@ -519,6 +541,7 @@ void Peer::compute(const NinferPeerCall& call) {
                                                                  device_words(control_.source_column),
                                                                  static_cast<uint4*>(x_.p), nullptr, words);
     cuda_require(cudaGetLastError(), "gather of x");
+    profile_mark(1);
 
     ops::MoeExpertSource records;
     records.format        = layer.geometry.format;
@@ -542,11 +565,13 @@ void Peer::compute(const NinferPeerCall& call) {
         ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s,
                                 /*wait_for_cpu=*/true, ops::MoeA8Input{}, narrow_fit_ ? narrow.widest : 0);
     }
+    profile_mark(2);
 
     copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(static_cast<const uint4*>(outputs_.p), nullptr,
                                                                  static_cast<uint4*>(y_mapped),
                                                                  device_words(control_.target_column), words);
     cuda_require(cudaGetLastError(), "scatter of y");
+    profile_mark(3);
     if (narrow_timed_) {
         cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord");
         narrow_host_ns_ += static_cast<std::uint64_t>(
@@ -557,6 +582,19 @@ void Peer::compute(const NinferPeerCall& call) {
         float ms = 0.0F;
         cuda_require(cudaEventElapsedTime(&ms, (*narrow_events_)[0].e, (*narrow_events_)[1].e), "cudaEventElapsedTime");
         narrow_device_ns_ += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
+    }
+    if (profile_) {
+        const auto part = [&](int a, int b) {
+            float ms = 0.0F;
+            cuda_require(cudaEventElapsedTime(&ms, profile_->events[static_cast<std::size_t>(a)].e,
+                                              profile_->events[static_cast<std::size_t>(b)].e),
+                         "cudaEventElapsedTime");
+            return static_cast<double>(ms);
+        };
+        profile_->in_ms += part(0, 1);
+        profile_->experts_ms += part(1, 2);
+        profile_->out_ms += part(2, 3);
+        ++profile_->calls;
     }
 }
 
