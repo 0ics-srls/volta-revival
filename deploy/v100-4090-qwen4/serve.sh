@@ -42,6 +42,8 @@
 #                         halves one after the other (the same results, without the overlap); 0 (default) whole calls
 #   NINFER_SM89_WIDE_TC=1 the RTX 4090's wide prompt calls compute Swift Q8's experts with int8 tensor cores instead of
 #                         the dp4a kernels: the same results bit for bit; decode is unchanged; passed on as given
+#   NINFER_DECODE_PROMOTION_INTERVAL  tokens between two decode promotions of a layer (0-1024, default 64 here; 0
+#                         stops them once the cache has filled)
 #   NINFER_DECODE_STAGES=1  each request line adds a "decode clock" clause: the decode rounds' stages on the GPU's
 #                         clock, per round and in all (a timer kernel at each stage boundary: some cost per round)
 #   NINFER_PEER_PREFILL_ROUTED=0  with it, the peer loads each piece's expert records once the piece arrives instead
@@ -118,6 +120,10 @@ export CUDA_MODULE_LOADING=EAGER
 export NINFER_PARTIAL_ELASTIC_KV=1               # the KV pool grows out of expert frames as a context fills
 export NINFER_PARTIAL_WIDE_LEND=1                # wide prompt calls borrow expert frames for their workspace
 export NINFER_WIDE_CHUNK=16384                   # a prompt is processed in calls of up to 16,384 tokens
+# One decode promotion per layer every 64 tokens (the server's own default on this link is 8): the peer computes the
+# misses, and fewer promotions leave the link to them. Measured 2026-12-16, 24 varied prompts, writing at 30k / 469k
+# tokens: 8 -> 207 / 177 t/s, 32 -> 229 / 200 and 227 / 192, 64 -> 233 / 203, 128 -> 233 / 199.
+export NINFER_DECODE_PROMOTION_INTERVAL="${NINFER_DECODE_PROMOTION_INTERVAL:-64}"
 export NINFER_QSA_SKIP_DENSE_HIST=1
 if [ "$arrangement" = A ]; then
   # The sm_70 routes of deploy/v100-qwen4/serve.sh: the primary is the V100.
