@@ -134,7 +134,9 @@ if(TARGET ninfer_peer_experts)
   add_dependencies(ninfer_peer_experts_test ninfer_peer_experts)
   # --bench: the narrow call's time on device 0 against the records' bytes at 900 GB/s, at 1 to 16 resident Q8_0
   # experts of 1, 4 and 8 columns (a decode round hands the peer about 8 of 3 to 5), with the library's narrow switches
-  # (each set bit for bit against the run without them) and its stage split; the figures are in the log.
+  # (each set bit for bit against the run without them) and its stage split; then, with NINFER_TEST_PEER_LIBRARY and a
+  # second device, the calls' legs through PeerMissService, answered by the host and by the peer's own kernels
+  # (NINFER_PEER_ARMED), bit for bit against the bench. The figures are in the log.
   ninfer_add_test_variant(ninfer_peer_experts_bench_test ninfer_peer_experts_test "$<TARGET_FILE:ninfer_peer_experts>" --bench)
   # Its wide entry (NINFER_PEER_PREFILL) on device 0: the sums bit for bit against the CPU engine's canonical sum, or
   # within the FP64 criterion of sm_70's tensor-core pieces; pieces, callbacks, a version 1 caller and the refusals.

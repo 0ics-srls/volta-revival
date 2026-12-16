@@ -2,7 +2,11 @@
 // service (src/ops/offloaded_sparse_moe/cpu/miss_service.cpp), answered by the peer library on a second GPU.
 //
 // The service thread watches the mapped request that moe_experts publishes, hands it to ninfer_peer_compute with the
-// host address of each expert's record, and answers with the request's sequence.
+// host address of each expert's record, and answers with the request's sequence. With NINFER_PEER_ARMED=1 the peer
+// answers on its own: the thread queues the answer to the next request on the peer (ninfer_peer_arm), whose kernels
+// wait for it, compute it and write done; the thread then counts it and queues the next, and answers itself only the
+// requests the peer leaves to it (an expert it does not hold, a call wider than its kernels' grids). The counters of a
+// request the peer answered are counted after its answer.
 //
 // The wide entry (wide_submit / wide_join) has a thread of its own, woken by a condition variable: it waits for the
 // primary's split of the layer (an event), copies the packed columns to pinned memory, calls
@@ -24,6 +28,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -124,7 +129,7 @@ Device find_device(const std::string& wanted, int primary) {
     return devices[static_cast<std::size_t>(found.front())];
 }
 
-// The peer library's eight functions. The handle is closed when the last user of the functions is gone.
+// The peer library's twelve functions. The handle is closed when the last user of the functions is gone.
 struct Library {
     void* handle                                                      = nullptr;
     int (*open)(const NinferPeerConfig*, NinferPeer**)                = nullptr;
@@ -133,6 +138,10 @@ struct Library {
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
     int (*narrow_timing)(NinferPeer*, int, std::uint64_t*, std::uint64_t*) = nullptr;
+    int (*channel)(NinferPeer*, const NinferPeerChannel*)              = nullptr;
+    int (*arm)(NinferPeer*, std::uint32_t, const volatile std::uint64_t**) = nullptr;
+    int (*armed_end)(NinferPeer*, NinferPeerArmed*)                    = nullptr;
+    int (*disarm)(NinferPeer*, NinferPeerArmed*)                       = nullptr;
     int (*close)(NinferPeer*)                                         = nullptr;
     const char* (*error)(const NinferPeer*)                           = nullptr;
 
@@ -170,6 +179,10 @@ struct Library {
         records      = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         primary      = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
         narrow_timing = reinterpret_cast<decltype(narrow_timing)>(symbol("ninfer_peer_narrow_timing"));
+        channel      = reinterpret_cast<decltype(channel)>(symbol("ninfer_peer_channel"));
+        arm          = reinterpret_cast<decltype(arm)>(symbol("ninfer_peer_arm"));
+        armed_end    = reinterpret_cast<decltype(armed_end)>(symbol("ninfer_peer_armed_end"));
+        disarm       = reinterpret_cast<decltype(disarm)>(symbol("ninfer_peer_disarm"));
         close        = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error        = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
 #endif
@@ -219,6 +232,9 @@ struct PeerMissService::Impl {
     std::uint32_t* heartbeat = nullptr; // mapped, beside done; incremented atomically (see beat())
     std::uint32_t* sequence  = nullptr; // device (the primary)
     std::atomic<bool> stop{false};
+    // NINFER_PEER_ARMED=1 (read at construction): the narrow requests are answered by the peer's own kernels, queued
+    // ahead of each request (ninfer_peer_arm); the service thread only takes the ends and the requests left to it.
+    bool armed = false;
     // When the call that is inside the library started (steady clock, ns); 0 while none is.
     std::atomic<std::int64_t> call_started{0};
     std::atomic<std::uint64_t> served{0}, experts{0};
@@ -231,18 +247,21 @@ struct PeerMissService::Impl {
     std::atomic<std::uint64_t> shape_entries{0}, shape_columns{0};
 
     // A request's shape: its experts, each expert's columns (its consecutive slots together), its entries and the x
-    // columns it reads (the request's columns are compacted: 0 .. the largest + 1).
-    void count_shape(const MissRequest& r, int count, std::uint64_t distinct) {
+    // columns it reads (the request's columns are compacted: 0 .. the largest + 1). `column`: [count][kMaxColumns].
+    void count_shape(const std::int32_t* expert, const std::int32_t* ncols, const std::int32_t* column, int count,
+                     std::uint64_t distinct) {
         experts_per_call[PeerMissService::expert_bucket(distinct)].fetch_add(1, std::memory_order_relaxed);
         std::uint64_t entries = 0;
         std::int32_t widest   = 0, columns = 0;
         for (int j = 0; j < count; ++j) {
-            entries += static_cast<std::uint64_t>(r.ncols[j]);
-            widest = j > 0 && r.expert[j] == r.expert[j - 1] ? widest + r.ncols[j] : r.ncols[j];
-            if (j + 1 == count || r.expert[j + 1] != r.expert[j]) {
+            entries += static_cast<std::uint64_t>(ncols[j]);
+            widest = j > 0 && expert[j] == expert[j - 1] ? widest + ncols[j] : ncols[j];
+            if (j + 1 == count || expert[j + 1] != expert[j]) {
                 columns_per_expert[PeerMissService::column_bucket(widest)].fetch_add(1, std::memory_order_relaxed);
             }
-            for (int c = 0; c < r.ncols[j]; ++c) { columns = std::max(columns, r.column[j][c] + 1); }
+            for (int c = 0; c < ncols[j]; ++c) {
+                columns = std::max(columns, column[static_cast<std::size_t>(j) * kMaxColumns + static_cast<std::size_t>(c)] + 1);
+            }
         }
         shape_entries.fetch_add(entries, std::memory_order_relaxed);
         shape_columns.fetch_add(static_cast<std::uint64_t>(columns), std::memory_order_relaxed);
@@ -384,21 +403,105 @@ struct PeerMissService::Impl {
         }
     }
 
+    // A library call's result: nonzero is a refusal, with the library's reason.
+    void library_ok(int result, const char* what) const {
+        if (result != 0) {
+            const char* why = library.error(peer);
+            throw std::runtime_error(std::string("the peer library refused ") + what + ": " + (why != nullptr ? why : "unknown error"));
+        }
+    }
+
+    // The library's narrow times with set_timed (under library_mutex).
+    void read_narrow_times() {
+        if (!timed.load(std::memory_order_relaxed)) { return; }
+        std::uint64_t host = 0, device = 0;
+        if (library.narrow_timing(peer, 1, &host, &device) == 0) {
+            narrow_host_ns.store(host, std::memory_order_relaxed);
+            narrow_device_ns.store(device, std::memory_order_relaxed);
+        }
+    }
+
+    // An answered request's counters. A job wider than kMaxColumns takes consecutive slots of one expert: one expert,
+    // counted once.
+    void count_answer(const std::int32_t* expert, const std::int32_t* ncols, const std::int32_t* column, int count,
+                      std::uint64_t loaded, std::uint64_t evicted, std::int64_t busy) {
+        std::uint64_t distinct = 0;
+        for (int j = 0; j < count; ++j) { distinct += j == 0 || expert[j] != expert[j - 1] ? 1U : 0U; }
+        narrow_distinct.fetch_add(distinct, std::memory_order_relaxed);
+        if (timed.load(std::memory_order_relaxed)) { count_shape(expert, ncols, column, count, distinct); }
+        narrow_loaded.fetch_add(loaded, std::memory_order_relaxed);
+        narrow_evicted.fetch_add(evicted, std::memory_order_relaxed);
+        narrow_busy_ns.fetch_add(static_cast<std::uint64_t>(busy), std::memory_order_relaxed);
+        served.fetch_add(1, std::memory_order_relaxed);
+        experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
+        g_process_experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
+    }
+
+    // The request in the channel, answered on the host's side: ninfer_peer_compute, then its sequence to done.
+    void answer_on_host(std::uint32_t current, std::vector<const std::uint8_t*>& records) {
+        const MissRequest& r = *request;
+        if (r.layer < 0 || r.layer >= static_cast<std::int32_t>(layers.size())) {
+            throw std::runtime_error("peer miss request names a layer the model does not have");
+        }
+        const Layer& layer = layers[static_cast<std::size_t>(r.layer)];
+        const int count    = r.jobs;
+        if (count < 0 || count > options.max_jobs) { throw std::runtime_error("peer miss request has too many jobs"); }
+        for (int j = 0; j < count; ++j) {
+            if (r.expert[j] < 0 || r.expert[j] >= options.experts) {
+                throw std::runtime_error("peer miss request names an expert the layer does not have");
+            }
+            records[static_cast<std::size_t>(j)] = record_of(layer, r.expert[j]);
+        }
+        NinferPeerCall call{};
+        call.layer  = r.layer;
+        call.jobs   = count;
+        call.expert = r.expert;
+        call.ncols  = r.ncols;
+        call.column = r.column;
+        call.record = records.data();
+        call.x      = x;
+        call.y      = y;
+        int result  = 0;
+        std::uint64_t loaded_before = 0, evicted_before = 0, loaded = 0, evicted = 0;
+        std::int64_t busy = 0;
+        {
+            const std::lock_guard<std::mutex> lock(library_mutex);
+            (void)library.records(peer, &loaded_before, &evicted_before);
+            const std::int64_t began = now_ns();
+            call_started.store(began, std::memory_order_release);
+            result = library.compute(peer, &call);
+            call_started.store(0, std::memory_order_release);
+            busy = now_ns() - began;
+            if (library.records(peer, &loaded, &evicted) != 0) { loaded = loaded_before, evicted = evicted_before; }
+            read_narrow_times();
+        }
+        library_ok(result, "a request");
+        // Counted before the answer: a caller that has seen `done` reads counters that include this request.
+        count_answer(r.expert, r.ncols, &r.column[0][0], count, loaded - loaded_before, evicted - evicted_before, busy);
+        std::atomic_thread_fence(std::memory_order_release);
+        *reinterpret_cast<volatile std::uint32_t*>(done) = current;
+    }
+
     void serve() {
+        // NINFER_PEER_ARMED: the state word of the answer queued on the peer (null: none queued).
+        const volatile std::uint64_t* armed_state = nullptr;
         try {
             beat();
             std::vector<const std::uint8_t*> records(static_cast<std::size_t>(options.max_jobs));
             auto* volatile_sequence = reinterpret_cast<volatile std::uint32_t*>(&request->sequence);
-            auto* volatile_done     = reinterpret_cast<volatile std::uint32_t*>(done);
             // 0 at construction, and not read here: a call may already have published request 1 (see the CPU
             // service's serve()).
             std::uint32_t seen  = 0;
             auto last           = std::chrono::steady_clock::now();
             std::uint32_t polls = 0;
             while (!stop.load(std::memory_order_acquire)) {
-                const std::uint32_t current = *volatile_sequence;
+                if (armed && armed_state == nullptr) {
+                    const std::lock_guard<std::mutex> lock(library_mutex);
+                    library_ok(library.arm(peer, seen, &armed_state), "to queue an answer");
+                }
+                const std::uint32_t current = armed ? 0U : *volatile_sequence;
                 beat();
-                if (current == seen) {
+                if (armed ? *armed_state == 0 : current == seen) {
                     relax();
                     // Spin while decoding; after 20 ms without a request, poll every 50 us.
                     if (++polls % 4096 == 0 && std::chrono::steady_clock::now() - last > std::chrono::milliseconds(20)) {
@@ -407,70 +510,32 @@ struct PeerMissService::Impl {
                     continue;
                 }
                 std::atomic_thread_fence(std::memory_order_acquire);
-                seen                 = current;
-                const MissRequest& r = *request;
-                if (r.layer < 0 || r.layer >= static_cast<std::int32_t>(layers.size())) {
-                    throw std::runtime_error("peer miss request names a layer the model does not have");
-                }
-                const Layer& layer = layers[static_cast<std::size_t>(r.layer)];
-                const int count    = r.jobs;
-                if (count < 0 || count > options.max_jobs) { throw std::runtime_error("peer miss request has too many jobs"); }
-                for (int j = 0; j < count; ++j) {
-                    if (r.expert[j] < 0 || r.expert[j] >= options.experts) {
-                        throw std::runtime_error("peer miss request names an expert the layer does not have");
+                std::uint32_t taken = current;
+                bool answered       = false;
+                if (armed) {
+                    // The queued answer ended: answered on the peer (its counters now, after the answer), left to
+                    // the host, or cancelled by a wide call (queued again).
+                    NinferPeerArmed ended{};
+                    {
+                        const std::lock_guard<std::mutex> lock(library_mutex);
+                        library_ok(library.armed_end(peer, &ended), "an answer");
+                        read_narrow_times();
                     }
-                    records[static_cast<std::size_t>(j)] = record_of(layer, r.expert[j]);
+                    armed_state = nullptr;
+                    if (ended.outcome == NINFER_PEER_ARMED_CANCELLED) { continue; }
+                    taken    = ended.sequence;
+                    answered = ended.outcome == NINFER_PEER_ARMED_ANSWERED;
+                    if (answered) { count_answer(ended.expert, ended.ncols, ended.column, ended.jobs, 0, 0, 0); }
                 }
-                NinferPeerCall call{};
-                call.layer  = r.layer;
-                call.jobs   = count;
-                call.expert = r.expert;
-                call.ncols  = r.ncols;
-                call.column = r.column;
-                call.record = records.data();
-                call.x      = x;
-                call.y      = y;
-                int result  = 0;
-                std::uint64_t loaded_before = 0, evicted_before = 0, loaded = 0, evicted = 0;
-                std::int64_t busy = 0;
-                {
-                    const std::lock_guard<std::mutex> lock(library_mutex);
-                    (void)library.records(peer, &loaded_before, &evicted_before);
-                    const std::int64_t began = now_ns();
-                    call_started.store(began, std::memory_order_release);
-                    result = library.compute(peer, &call);
-                    call_started.store(0, std::memory_order_release);
-                    busy = now_ns() - began;
-                    if (library.records(peer, &loaded, &evicted) != 0) { loaded = loaded_before, evicted = evicted_before; }
-                    if (timed.load(std::memory_order_relaxed)) {
-                        std::uint64_t host = 0, device = 0;
-                        if (library.narrow_timing(peer, 1, &host, &device) == 0) {
-                            narrow_host_ns.store(host, std::memory_order_relaxed);
-                            narrow_device_ns.store(device, std::memory_order_relaxed);
-                        }
-                    }
-                }
-                if (result != 0) {
-                    const char* why = library.error(peer);
-                    throw std::runtime_error(std::string("the peer library refused a request: ") +
-                                             (why != nullptr ? why : "unknown error"));
-                }
-                // Counted before the answer: a caller that has seen `done` reads counters that include this request.
-                // A job wider than kMaxColumns takes consecutive slots of one expert: one expert, counted once.
-                std::uint64_t distinct = 0;
-                for (int j = 0; j < count; ++j) { distinct += j == 0 || call.expert[j] != call.expert[j - 1] ? 1U : 0U; }
-                narrow_distinct.fetch_add(distinct, std::memory_order_relaxed);
-                if (timed.load(std::memory_order_relaxed)) { count_shape(r, count, distinct); }
-                narrow_loaded.fetch_add(loaded - loaded_before, std::memory_order_relaxed);
-                narrow_evicted.fetch_add(evicted - evicted_before, std::memory_order_relaxed);
-                narrow_busy_ns.fetch_add(static_cast<std::uint64_t>(busy), std::memory_order_relaxed);
-                served.fetch_add(1, std::memory_order_relaxed);
-                experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
-                g_process_experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
-                std::atomic_thread_fence(std::memory_order_release);
-                *volatile_done = current;
+                seen = taken;
+                // Not answered on the peer: the request is still in the channel, its caller waiting.
+                if (!answered) { answer_on_host(taken, records); }
                 last  = std::chrono::steady_clock::now();
                 polls = 0;
+            }
+            if (armed_state != nullptr) { // stopping: nothing may wait on the peer's stream for a request
+                const std::lock_guard<std::mutex> lock(library_mutex);
+                library_ok(library.disarm(peer, nullptr), "to cancel the queued answer");
             }
         } catch (const std::exception& error) {
             // A failed service never answers: the device wait ends after its timeout, and failure() says why.
@@ -932,6 +997,18 @@ PeerMissService::PeerMissService(std::vector<Layer> layers, Options options) : i
         s.peer          = nullptr;
         throw std::runtime_error("peer miss service: " + o.library + " did not open " + s.device.name + ": " +
                                  (why != nullptr ? why : "unknown error"));
+    }
+    const char* armed = std::getenv("NINFER_PEER_ARMED");
+    if (armed != nullptr && std::strcmp(armed, "1") == 0) {
+        const NinferPeerChannel channel{&s.request->sequence, &s.request->layer, &s.request->jobs, s.request->expert,
+                                        s.request->ncols,     &s.request->column[0][0], s.x,       s.y,
+                                        s.done};
+        if (s.library.channel(s.peer, &channel) != 0) {
+            const char* why = s.library.error(s.peer);
+            throw std::runtime_error("peer miss service: NINFER_PEER_ARMED=1, but " + o.library + " cannot answer on " +
+                                     s.device.name + ": " + (why != nullptr ? why : "unknown error"));
+        }
+        s.armed = true;
     }
     s.thread       = std::thread([&s] { s.serve(); });
     s.pulse_thread = std::thread([&s] { s.pulse(); });

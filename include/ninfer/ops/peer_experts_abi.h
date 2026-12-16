@@ -38,6 +38,10 @@
 //
 // Version 8 adds ninfer_peer_narrow_timing: the narrow calls' host and device time.
 //
+// Version 9 adds the armed narrow entry (ninfer_peer_channel, ninfer_peer_arm, ninfer_peer_armed_end,
+// ninfer_peer_disarm): the peer's kernels wait for the caller's next request on the device and answer it themselves,
+// with no host work between the request and the answer.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -54,7 +58,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 8U
+#define NINFER_PEER_ABI_VERSION 9U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -180,6 +184,56 @@ NINFER_PEER_API int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, 
 // device_ns the peer's stream from its first copy to its last kernel. Zero stops the timing; either way the sums so
 // far are written where the pointers are not null. Not while a call runs on another thread.
 NINFER_PEER_API int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, uint64_t* device_ns);
+
+// Version 9: the caller's narrow channel, as the primary uses it (offloaded_moe::MissRequest and its buffers). Every
+// address is host memory mapped for every device (cudaHostAllocMapped | cudaHostAllocPortable); `column` is
+// [max_jobs][NINFER_PEER_JOB_COLUMNS]. The primary writes a request's fields and x, then its sequence (never 0); it
+// waits for `done` to hold that sequence, then reads y as ninfer_peer_compute writes it.
+typedef struct NinferPeerChannel {
+    const uint32_t* sequence;
+    const int32_t* layer;
+    const int32_t* jobs;
+    const int32_t* expert; // [max_jobs]
+    const int32_t* ncols;  // [max_jobs]
+    const int32_t* column; // [max_jobs][NINFER_PEER_JOB_COLUMNS]
+    const uint16_t* x;     // BF16 [hidden, max_columns]
+    uint16_t* y;           // BF16 [hidden, max_jobs * NINFER_PEER_JOB_COLUMNS]
+    uint32_t* done;
+} NinferPeerChannel;
+
+// How an armed answer ended (NinferPeerArmed::outcome).
+#define NINFER_PEER_ARMED_ANSWERED 1  // the peer wrote y and then the sequence to done
+#define NINFER_PEER_ARMED_LEFT 2      // the request is the caller's to answer: ninfer_peer_compute, then done
+#define NINFER_PEER_ARMED_CANCELLED 3 // no request was taken (ninfer_peer_disarm, or another call of the peer's)
+
+typedef struct NinferPeerArmed {
+    int32_t outcome;   // NINFER_PEER_ARMED_*
+    uint32_t sequence; // the request's (answered or left)
+    // Answered: the request as the peer read it, the library's copy until the next ninfer_peer_arm.
+    int32_t layer;
+    int32_t jobs;
+    const int32_t* expert; // [jobs]
+    const int32_t* ncols;  // [jobs]
+    const int32_t* column; // [jobs][NINFER_PEER_JOB_COLUMNS]
+} NinferPeerArmed;
+
+// Names the channel the armed answers watch. Refused when the peer cannot answer on the device: layers of different
+// formats, strides or expert counts, or a hidden size other than 2048 (one block casts a column).
+NINFER_PEER_API int ninfer_peer_channel(NinferPeer* peer, const NinferPeerChannel* channel);
+// Queues on the peer the answer to the channel's first request whose sequence differs from `seen`: a kernel that
+// waits for it on the device, checks that the peer holds every expert it names and that it fits one narrow call
+// (NINFER_PEER_ARMED_LEFT otherwise), builds the call's control on the device, and the narrow call's kernels after it,
+// whose last writes y and then done. The results are ninfer_peer_compute's bit for bit (its kernels, the column
+// template of eight columns). *state is 0 until the queued work ends, then not 0: then ninfer_peer_armed_end. Another
+// call of the peer's (compute, compute_wide, close) first cancels a queued answer that has taken no request, or waits
+// for it to end.
+NINFER_PEER_API int ninfer_peer_arm(NinferPeer* peer, uint32_t seen, const volatile uint64_t** state);
+// Once *state is not 0 (it waits until then): how the answer ended. An answered call's experts are touched in the
+// cache, as ninfer_peer_compute touches them.
+NINFER_PEER_API int ninfer_peer_armed_end(NinferPeer* peer, NinferPeerArmed* out);
+// Cancels a queued answer that has taken no request and waits for the queued work to end; `out`, when not null, then
+// holds what ninfer_peer_armed_end gives. Nothing queued: NINFER_PEER_ARMED_CANCELLED.
+NINFER_PEER_API int ninfer_peer_disarm(NinferPeer* peer, NinferPeerArmed* out);
 
 NINFER_PEER_API int ninfer_peer_close(NinferPeer* peer);
 NINFER_PEER_API const char* ninfer_peer_error(const NinferPeer* peer);

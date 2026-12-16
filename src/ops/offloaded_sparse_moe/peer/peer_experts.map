@@ -6,6 +6,10 @@
     ninfer_peer_records;
     ninfer_peer_primary;
     ninfer_peer_narrow_timing;
+    ninfer_peer_channel;
+    ninfer_peer_arm;
+    ninfer_peer_armed_end;
+    ninfer_peer_disarm;
     ninfer_peer_close;
     ninfer_peer_error;
   local:

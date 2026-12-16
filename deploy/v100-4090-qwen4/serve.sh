@@ -27,6 +27,8 @@
 #                         size the column template to a call's widest expert and take their input in one launch (each
 #                         x column cast to A8 once, the control words copied by it); the same results
 #   NINFER_PEER_GATHER_ONCE=1  without NINFER_PEER_FUSED_INPUT, each x column across the link once; passed on as given
+#   NINFER_PEER_ARMED=1   the peer answers the narrow requests with its own kernels, queued ahead of each request (no
+#                         host work between a request and its answer); the same results; passed on as given
 #   NINFER_PEER_EVICT_HELD=1  the peer's cache makes room first with the records the primary holds (decode never asks
 #                         the peer for them) instead of the least recently used; the same results; passed on as given
 #   NINFER_PEER_PREFILL=1 wide prompt calls (NINFER_WIDE_CHUNK) hand the peer the experts the primary does not hold:

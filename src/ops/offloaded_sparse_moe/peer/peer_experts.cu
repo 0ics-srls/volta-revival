@@ -14,6 +14,12 @@
 // wide_sums_kernel: each column's peer slots' weighted outputs in slot order (moe_combine's chain). Three streams
 // overlap the next piece's upload, this piece's experts and the previous piece's download; with the whole routing
 // first (version 5) a fourth copies every piece's missing records ahead of its experts.
+//
+// The armed entry (version 9, ninfer_peer_arm) queues a narrow call before its request exists: armed_take_kernel waits
+// on the device for the caller's next request and builds the call's control there from a device copy of the frame
+// tables, fused_input_kernel casts its columns, ops::moe_experts_narrow computes it over grids sized for kArmedJobs
+// experts (the ones past the call's end return at once), and armed_answer_kernel writes y and then the request's
+// sequence to the caller's done word. A request it cannot answer there goes back to the host (ninfer_peer_compute).
 
 #include "ninfer/ops/peer_experts_abi.h"
 
@@ -197,6 +203,8 @@ constexpr int kCopyThreads = 256;
 // (ops::MoeA8Input: codes [entries][hidden], scales [entries][groups]). The CTAs after them copy the control words the
 // kernels read, the ranges [from[r], from[r] + words[r]) of the host block to the same places of the device block.
 // kCopyThreads lanes cast one column (hidden / 32 groups of four lanes each); source: `entries` words of mapped memory.
+// `counted` (the armed answer, ArmedPlan::entries and columns): the call's entries and columns are read there instead,
+// and the grid's CTAs past them do nothing.
 struct ControlRanges {
     int from[2], words[2];
 };
@@ -204,7 +212,11 @@ __global__ void __launch_bounds__(kCopyThreads)
     fused_input_kernel(const uint4* __restrict__ x, const std::int32_t* __restrict__ source, int entries, int columns,
                        int hidden, std::int8_t* __restrict__ codes, float* __restrict__ scales,
                        const std::int32_t* __restrict__ control_host, std::int32_t* __restrict__ control_device,
-                       ControlRanges ranges, int control_ctas) {
+                       ControlRanges ranges, int control_ctas, const std::int32_t* __restrict__ counted) {
+    if (counted != nullptr) {
+        entries = counted[0];
+        columns = counted[1];
+    }
     if (static_cast<int>(blockIdx.x) >= columns) {
         const int k = static_cast<int>(blockIdx.x) - columns;
         for (int r = 0; r < 2; ++r) {
@@ -233,6 +245,224 @@ __global__ void __launch_bounds__(kCopyThreads)
 
 // The CTAs fused_input_kernel copies the control words with.
 constexpr int kControlCtas = 2;
+
+// ---------------------------------------------------------------------------------------- the armed answer
+
+// The caller's channel as the peer's kernels address it (ninfer_peer_channel: mapped host memory).
+struct ArmedChannel {
+    const std::uint32_t* sequence = nullptr;
+    const std::int32_t* layer     = nullptr;
+    const std::int32_t* jobs      = nullptr;
+    const std::int32_t* expert    = nullptr;
+    const std::int32_t* ncols     = nullptr;
+    const std::int32_t* column    = nullptr; // [jobs][kJobColumns]
+    const uint4* x                = nullptr;
+    uint4* y                      = nullptr;
+    std::uint32_t* done           = nullptr;
+};
+
+// What armed_take_kernel decided, for the kernels after it (device memory): the call's entries and x columns (read as
+// fused_input_kernel's `counted`), the request's sequence and the outcome (NINFER_PEER_ARMED_*); armed_answer_kernel's
+// CTAs count their arrivals in `arrivals`.
+struct ArmedPlan {
+    std::int32_t entries;
+    std::int32_t columns;
+    std::uint32_t sequence;
+    std::int32_t outcome;
+    std::uint32_t arrivals;
+};
+
+// An armed answer's bounds: the layers and the experts of each, the channel's jobs and x columns, and one narrow call's
+// entries and experts (the grids of the kernels after armed_take_kernel).
+struct ArmedLimits {
+    int layers, experts, max_jobs, max_columns, entries, jobs;
+};
+
+constexpr int kArmedThreads = 256;
+// Entries of an armed answer, at most: below the width of sm_70's tensor-core kernels and of sm_89's wide Q8_0 route
+// (64 columns), so its call takes the narrow kernels on either card.
+constexpr int kArmedEntries = 63;
+constexpr int kArmedJobs    = 16; // experts of an armed answer, at most: the expert kernels' grids are sized for them
+// The armed answer's host block (pinned, read by the device through its mapping): the state word armed_answer_kernel
+// writes last (outcome << 32 | sequence; 0 while the queued work runs), the cancel word the host writes, and the
+// request as armed_take_kernel read it: layer, jobs, then each job's expert, its columns' count and its columns.
+constexpr std::size_t kArmedState = 0, kArmedCancel = 8, kArmedServed = 16;
+constexpr std::size_t kServedExpert = 2, kServedNcols = kServedExpert + kArmedEntries,
+                      kServedColumn = kServedNcols + kArmedEntries;
+constexpr std::size_t kArmedHostBytes = kArmedServed + (kServedColumn + static_cast<std::size_t>(kArmedEntries) * kJobColumns) * 4;
+
+__device__ __forceinline__ std::uint32_t load_volatile(const std::uint32_t* p) {
+    return *reinterpret_cast<const volatile std::uint32_t*>(p);
+}
+__device__ __forceinline__ std::int32_t load_volatile(const std::int32_t* p) {
+    return *reinterpret_cast<const volatile std::int32_t*>(p);
+}
+
+// Thread 0 of armed_take_kernel looks at the host's cancel word once in this many looks at the request's sequence (each
+// look is a round trip over PCIe).
+constexpr int kCancelLooks = 16;
+
+// The armed answer's first kernel, one CTA. Thread 0 waits for a request whose sequence differs from `seen` (or for
+// the host's cancel word); the CTA then reads the request in one round trip (the fields of its first kArmedEntries job
+// slots, whatever its job count), checks it, and writes what the narrow kernels read of the control ninfer_peer_compute
+// builds for one narrow call: the frames of the call's experts, the source and target column planes, and of the
+// dispatch the jobs (the experts in ascending id), job_count, the entries (an expert's in job order) and the offsets of
+// the call's experts (offsets[e] and offsets[e + 1]; the others are not read). A request it cannot answer (one the host
+// would refuse, an expert the cache does not hold, more entries or experts than the grids after it take) is left to the
+// host: job_count and the plan's entries 0, so the kernels after it do nothing.
+__global__ void __launch_bounds__(kArmedThreads)
+    armed_take_kernel(ArmedChannel ch, std::uint32_t seen, const std::uint32_t* cancel,
+                      const std::int32_t* __restrict__ table, ArmedLimits lim, std::int32_t* __restrict__ source,
+                      std::int32_t* __restrict__ target, std::int32_t* __restrict__ frames, ops::MoeDispatch d,
+                      ArmedPlan* __restrict__ plan, std::int32_t* __restrict__ served) {
+    __shared__ std::uint32_t s_sequence;
+    __shared__ int s_layer, s_jobs, s_bad, s_cancelled, s_entries, s_columns, s_distinct;
+    __shared__ int s_expert[kArmedEntries], s_ncols[kArmedEntries], s_first[kArmedEntries];
+    __shared__ int s_column[kArmedEntries][kJobColumns];
+    const int t = static_cast<int>(threadIdx.x);
+    if (t == 0) {
+        std::uint32_t sequence = seen;
+        int cancelled          = 0;
+        for (int look = 1;; ++look) {
+            sequence = load_volatile(ch.sequence);
+            if (sequence != seen) { break; }
+            if (look % kCancelLooks == 0 && load_volatile(cancel) != 0) {
+                cancelled = 1;
+                break;
+            }
+        }
+        __threadfence_system(); // the request's fields after its sequence, as the primary wrote them before it
+        s_sequence  = sequence;
+        s_cancelled = cancelled;
+        s_bad       = cancelled;
+        s_layer     = -1;
+        s_jobs = s_entries = s_columns = s_distinct = 0;
+    }
+    __syncthreads();
+    if (s_cancelled == 0) {
+        if (t == 0) {
+            s_layer = load_volatile(ch.layer);
+            s_jobs  = load_volatile(ch.jobs);
+        }
+        // Consecutive threads read consecutive words: a warp's load is one request of 128 bytes over PCIe.
+        const int slots = min(kArmedEntries, lim.max_jobs);
+        if (t < slots) {
+            s_expert[t] = load_volatile(ch.expert + t);
+            s_ncols[t]  = load_volatile(ch.ncols + t);
+        }
+        for (int i = t; i < slots * kJobColumns; i += kArmedThreads) {
+            s_column[i / kJobColumns][i % kJobColumns] = load_volatile(ch.column + i);
+        }
+    }
+    __syncthreads();
+    if (t == 0 && s_bad == 0) {
+        s_bad = s_layer < 0 || s_layer >= lim.layers || s_jobs < 1 || s_jobs > lim.max_jobs || s_jobs > lim.entries;
+    }
+    __syncthreads();
+    const std::size_t row = static_cast<std::size_t>(s_bad != 0 ? 0 : s_layer) * static_cast<std::size_t>(lim.experts);
+    if (s_bad == 0 && t < s_jobs) {
+        const int e = s_expert[t], n = s_ncols[t];
+        bool bad    = e < 0 || e >= lim.experts || n < 1 || n > kJobColumns || table[row + static_cast<std::size_t>(e)] < 0;
+        int columns = 0;
+        for (int c = 0; c < n && !bad; ++c) {
+            bad     = s_column[t][c] < 0 || s_column[t][c] >= lim.max_columns;
+            columns = max(columns, s_column[t][c] + 1);
+        }
+        if (bad) { atomicOr(&s_bad, 1); }
+        atomicMax(&s_columns, columns);
+    }
+    __syncthreads();
+    if (t == 0 && s_bad == 0) {
+        int entries = 0;
+        for (int j = 0; j < s_jobs; ++j) {
+            s_first[j] = entries;
+            entries += s_ncols[j];
+        }
+        s_entries = entries;
+        if (entries > lim.entries) { s_bad = 1; }
+    }
+    __syncthreads();
+    if (s_bad == 0 && t < s_jobs) {
+        // Job t's expert e: its rank among the call's experts (each counted at its first job), the entries of the
+        // experts below it, its own, and its own before this job.
+        const int e = s_expert[t];
+        bool lead   = true;
+        int rank = 0, below = 0, own = 0, before = 0;
+        for (int k = 0; k < s_jobs; ++k) {
+            const int other = s_expert[k];
+            if (other < e) {
+                below += s_ncols[k];
+                bool first = true;
+                for (int i = 0; i < k && first; ++i) { first = s_expert[i] != other; }
+                rank += first ? 1 : 0;
+            } else if (other == e) {
+                own += s_ncols[k];
+                before += k < t ? s_ncols[k] : 0;
+                lead = lead && k >= t;
+            }
+        }
+        if (lead) {
+            d.jobs[rank]      = e;
+            d.offsets[e]      = below;
+            d.offsets[e + 1]  = below + own; // the next expert's start, should it be in the call
+            frames[e]         = table[row + static_cast<std::size_t>(e)];
+            atomicAdd(&s_distinct, 1);
+        }
+        for (int c = 0; c < s_ncols[t]; ++c) {
+            const int n              = s_first[t] + c;
+            d.entries[below + before + c] = n;
+            source[n]                = s_column[t][c];
+            target[n]                = t * kJobColumns + c;
+        }
+        served[kServedExpert + t] = e;
+        served[kServedNcols + t]  = s_ncols[t];
+        for (int c = 0; c < kJobColumns; ++c) { served[kServedColumn + static_cast<std::size_t>(t) * kJobColumns + c] = s_column[t][c]; }
+    }
+    __syncthreads();
+    if (t == 0) {
+        const int outcome = s_cancelled != 0                    ? NINFER_PEER_ARMED_CANCELLED
+                            : s_bad != 0 || s_distinct > lim.jobs ? NINFER_PEER_ARMED_LEFT
+                                                                : NINFER_PEER_ARMED_ANSWERED;
+        const bool answered = outcome == NINFER_PEER_ARMED_ANSWERED;
+        served[0]           = s_layer;
+        served[1]           = answered ? s_jobs : 0;
+        *d.job_count        = answered ? s_distinct : 0;
+        plan->entries       = answered ? s_entries : 0;
+        plan->columns       = answered ? s_columns : 0;
+        plan->sequence      = s_cancelled != 0 ? 0U : s_sequence;
+        plan->outcome       = outcome;
+        __threadfence_system();
+    }
+}
+
+// The armed answer's last kernel: CTA n below the call's entries copies entry n's output to its y column (the target
+// plane); the last CTA to finish then writes the request's sequence to done (an answered request), and the state word.
+__global__ void __launch_bounds__(kCopyThreads)
+    armed_answer_kernel(const uint4* __restrict__ outputs, const std::int32_t* __restrict__ target, uint4* y, int words,
+                        ArmedPlan* plan, std::uint32_t* done, std::uint64_t* state) {
+    const int n = static_cast<int>(blockIdx.x);
+    if (n < plan->entries) {
+        const uint4* from = outputs + static_cast<std::size_t>(n) * words;
+        uint4* to         = y + static_cast<std::size_t>(target[n]) * words;
+        for (int i = static_cast<int>(threadIdx.x); i < words; i += static_cast<int>(blockDim.x)) { to[i] = from[i]; }
+    }
+    // One system fence a CTA, after the barrier: it orders the whole CTA's y writes (fences are cumulative) before the
+    // CTA's arrival. A fence by every thread costs the call about 15 us on the V100.
+    __syncthreads();
+    if (threadIdx.x != 0) { return; }
+    __threadfence_system();
+    if (atomicAdd(&plan->arrivals, 1U) == gridDim.x - 1) {
+        __threadfence();
+        plan->arrivals = 0;
+        const auto outcome  = static_cast<std::uint32_t>(*reinterpret_cast<volatile std::int32_t*>(&plan->outcome));
+        const auto sequence = *reinterpret_cast<volatile std::uint32_t*>(&plan->sequence);
+        if (outcome == NINFER_PEER_ARMED_ANSWERED) {
+            *reinterpret_cast<volatile std::uint32_t*>(done) = sequence;
+            __threadfence_system();
+        }
+        *reinterpret_cast<volatile std::uint64_t*>(state) = static_cast<std::uint64_t>(outcome) << 32U | sequence;
+    }
+}
 
 // A wide piece's sums: y[:, t] = bf16(the FP32 fma chain, in slot order, of weights[i, t] * outputs[:, t K + i] over the
 // slots with ids[i, t] >= 0), then + 0 (ops::moe_combine's chain with a zero shared term and zero outputs for the other
@@ -286,8 +516,29 @@ public:
         if (host_ns != nullptr) { *host_ns = narrow_host_ns_; }
         if (device_ns != nullptr) { *device_ns = narrow_device_ns_; }
     }
+    // The armed entry: ninfer_peer_channel, ninfer_peer_arm, ninfer_peer_armed_end and ninfer_peer_disarm.
+    void set_channel(const NinferPeerChannel& c);
+    const volatile std::uint64_t* arm(std::uint32_t seen);
+    NinferPeerArmed armed_end() {
+        finish_armed(false);
+        return ended_;
+    }
+    NinferPeerArmed disarm() {
+        finish_armed(true);
+        return ended_;
+    }
+    // A queued armed answer that has taken no request ends without waiting for one (ninfer_peer_close, whose device
+    // synchronization then waits for the queued work).
+    void cancel_armed() noexcept {
+        if (armed_) { *reinterpret_cast<volatile std::uint32_t*>(armed_block() + kArmedCancel) = 1; }
+    }
 
 private:
+    // The queued armed answer's end (with `cancel`, cancelled first if it has taken no request): waits for its state
+    // word, keeps the outcome in ended_ and touches an answered call's experts. Nothing queued: nothing.
+    void finish_armed(bool cancel);
+    // A narrow call's times, its stream done: the device time (`timed`) and the stage split (profile_).
+    void add_narrow_times(bool timed);
     // Per call, the host builds one control block and uploads it once: the layer's frame table, the two column
     // index planes, then one dispatch per narrow call.
     struct Control {
@@ -363,6 +614,18 @@ private:
         std::uint64_t calls = 0;
     };
     std::unique_ptr<NarrowProfile> profile_;
+    // The armed entry (ninfer_peer_channel): the channel's device addresses; the frame table of every layer on the device
+    // (table_, [layers][max_experts]) and its pinned copy, whose rows frame_of keeps and marks dirty, uploaded before
+    // each answer is queued; the host block (kArmedState ...) and the plan. armed_: an answer is queued; ended_: how the
+    // last one ended. An answer's narrow call holds armed_entries_ entries and armed_jobs_ experts at most.
+    bool channel_set_ = false, armed_ = false, armed_timed_ = false;
+    ArmedChannel channel_;
+    DeviceBlock table_, plan_;
+    PinnedBlock table_host_, armed_host_;
+    std::vector<std::uint8_t> table_dirty_; // [layers]
+    std::int32_t armed_entries_ = 0, armed_jobs_ = 0;
+    NinferPeerArmed ended_{NINFER_PEER_ARMED_CANCELLED, 0, -1, 0, nullptr, nullptr, nullptr};
+    std::uint8_t* armed_block() const { return static_cast<std::uint8_t*>(armed_host_.p); }
     void profile_mark(int k) {
         if (profile_) { cuda_require(cudaEventRecord(profile_->events[static_cast<std::size_t>(k)].e, stream_.s), "cudaEventRecord"); }
     }
@@ -503,10 +766,19 @@ std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::
     if (frame < 0) {
         frame             = victim();
         FrameOwner& owner = owner_[static_cast<std::size_t>(frame)];
+        // The armed entry's copy of the frame tables, uploaded before the next answer is queued.
+        const auto mirror = [&](std::int32_t l_at, std::int32_t e_at, std::int32_t value) {
+            if (!channel_set_) { return; }
+            static_cast<std::int32_t*>(table_host_.p)[static_cast<std::size_t>(l_at) * static_cast<std::size_t>(max_experts_) +
+                                                      static_cast<std::size_t>(e_at)] = value;
+            table_dirty_[static_cast<std::size_t>(l_at)] = 1;
+        };
         if (owner.layer >= 0) {
             layers_[static_cast<std::size_t>(owner.layer)].frames[static_cast<std::size_t>(owner.expert)] = -1;
+            mirror(owner.layer, owner.expert, -1);
             ++evicted_;
         }
+        mirror(layer, expert, frame);
         owner = FrameOwner{layer, expert};
         ++loaded_;
         cuda_require(cudaMemcpyAsync(static_cast<std::uint8_t*>(cache_.p) + static_cast<std::uint64_t>(frame) * frame_stride_,
@@ -519,6 +791,7 @@ std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::
 }
 
 void Peer::compute(const NinferPeerCall& call) {
+    finish_armed(true); // the stream, and the frames, are this call's from here on
     require(call.layer >= 0 && call.layer < static_cast<std::int32_t>(layers_.size()), "no such layer");
     require(call.jobs >= 0 && call.jobs <= max_jobs_, "the call has too many jobs");
     if (call.jobs == 0) { return; }
@@ -609,7 +882,7 @@ void Peer::compute(const NinferPeerCall& call) {
             static_cast<const uint4*>(x_mapped), control_mapped + control_.source_column / 4, entries, distinct,
             shape_.hidden, static_cast<std::int8_t*>(a8_.p),
             reinterpret_cast<float*>(static_cast<std::uint8_t*>(a8_.p) + a8_scales_at), control_mapped,
-            static_cast<std::int32_t*>(control_device_.p), ranges, kControlCtas);
+            static_cast<std::int32_t*>(control_device_.p), ranges, kControlCtas, nullptr);
         cuda_require(cudaGetLastError(), "fused input");
     } else {
         cuda_require(cudaMemcpyAsync(control_device_.p, control_host_.p, control_.dispatches + calls.size() * dispatch_bytes_,
@@ -676,7 +949,11 @@ void Peer::compute(const NinferPeerCall& call) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - entered).count());
     }
     cuda_require(cudaStreamSynchronize(stream_.s), "cudaStreamSynchronize");
-    if (narrow_timed_) {
+    add_narrow_times(narrow_timed_);
+}
+
+void Peer::add_narrow_times(bool timed) {
+    if (timed) {
         float ms = 0.0F;
         cuda_require(cudaEventElapsedTime(&ms, (*narrow_events_)[0].e, (*narrow_events_)[1].e), "cudaEventElapsedTime");
         narrow_device_ns_ += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
@@ -694,6 +971,162 @@ void Peer::compute(const NinferPeerCall& call) {
         profile_->out_ms += part(2, 3);
         ++profile_->calls;
     }
+}
+
+void Peer::set_channel(const NinferPeerChannel& c) {
+    require(c.sequence != nullptr && c.layer != nullptr && c.jobs != nullptr && c.expert != nullptr &&
+                c.ncols != nullptr && c.column != nullptr && c.x != nullptr && c.y != nullptr && c.done != nullptr,
+            "the channel is incomplete");
+    require(reinterpret_cast<std::uintptr_t>(c.x) % 16 == 0 && reinterpret_cast<std::uintptr_t>(c.y) % 16 == 0,
+            "x and y must be 16-byte aligned");
+    require(shape_.hidden / 32 * ops::offloaded_moe::device::kPrecastLanes == kCopyThreads,
+            "an armed answer casts a column with one block: the hidden size must be 2048");
+    const LayerState& first = layers_.front();
+    for (const LayerState& l : layers_) {
+        require(l.geometry.format == first.geometry.format && l.record_stride == first.record_stride &&
+                    static_cast<std::int32_t>(l.frames.size()) == max_experts_,
+                "an armed answer needs layers of one format, one stride and one expert count");
+    }
+    finish_armed(true);
+    const auto mapped = [](const void* host) {
+        void* p = nullptr;
+        cuda_require(cudaHostGetDevicePointer(&p, const_cast<void*>(host), 0), "cudaHostGetDevicePointer of the channel");
+        return p;
+    };
+    channel_.sequence = static_cast<const std::uint32_t*>(mapped(c.sequence));
+    channel_.layer    = static_cast<const std::int32_t*>(mapped(c.layer));
+    channel_.jobs     = static_cast<const std::int32_t*>(mapped(c.jobs));
+    channel_.expert   = static_cast<const std::int32_t*>(mapped(c.expert));
+    channel_.ncols    = static_cast<const std::int32_t*>(mapped(c.ncols));
+    channel_.column   = static_cast<const std::int32_t*>(mapped(c.column));
+    channel_.x        = static_cast<const uint4*>(mapped(c.x));
+    channel_.y        = static_cast<uint4*>(mapped(c.y));
+    channel_.done     = static_cast<std::uint32_t*>(mapped(c.done));
+    armed_entries_    = std::min(call_entries_, kArmedEntries);
+    armed_jobs_       = std::min({armed_entries_, kArmedJobs, max_jobs_, max_experts_});
+    if (!channel_set_) {
+        const std::size_t cells = layers_.size() * static_cast<std::size_t>(max_experts_);
+        table_                  = DeviceBlock(cells * 4, "cudaMalloc of the armed frame tables");
+        table_host_             = PinnedBlock(cells * 4, "cudaHostAlloc of the armed frame tables");
+        armed_host_             = PinnedBlock(kArmedHostBytes, "cudaHostAlloc of the armed block");
+        plan_                   = DeviceBlock(sizeof(ArmedPlan), "cudaMalloc of the armed plan");
+        cuda_require(cudaMemsetAsync(plan_.p, 0, sizeof(ArmedPlan), stream_.s), "cudaMemsetAsync of the armed plan");
+        std::memset(armed_host_.p, 0, kArmedHostBytes);
+        if (a8_.p == nullptr) {
+            a8_ = DeviceBlock(static_cast<std::size_t>(max_jobs_) * kJobColumns * static_cast<std::size_t>(shape_.hidden) * 2,
+                              "cudaMalloc of the A8 planes");
+        }
+        for (std::size_t l = 0; l < layers_.size(); ++l) {
+            std::copy(layers_[l].frames.begin(), layers_[l].frames.end(),
+                      static_cast<std::int32_t*>(table_host_.p) + l * static_cast<std::size_t>(max_experts_));
+        }
+        table_dirty_.assign(layers_.size(), 1);
+        channel_set_ = true;
+    }
+}
+
+const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
+    require(channel_set_, "no channel is named (ninfer_peer_channel)");
+    finish_armed(true);
+    ended_ = NinferPeerArmed{NINFER_PEER_ARMED_CANCELLED, 0, -1, 0, nullptr, nullptr, nullptr};
+    // The frame tables' rows that changed since the last answer was queued.
+    const auto row_bytes = static_cast<std::size_t>(max_experts_) * 4;
+    for (std::size_t l = 0; l < layers_.size(); ++l) {
+        if (table_dirty_[l] == 0) { continue; }
+        cuda_require(cudaMemcpyAsync(static_cast<std::uint8_t*>(table_.p) + l * row_bytes,
+                                     static_cast<const std::uint8_t*>(table_host_.p) + l * row_bytes, row_bytes,
+                                     cudaMemcpyHostToDevice, stream_.s),
+                     "upload of an armed frame table");
+        table_dirty_[l] = 0;
+    }
+    std::uint8_t* block = armed_block();
+    *reinterpret_cast<volatile std::uint64_t*>(block + kArmedState) = 0;
+    *reinterpret_cast<volatile std::uint32_t*>(block + kArmedCancel) = 0;
+    const auto mapped = [](void* host) {
+        void* p = nullptr;
+        cuda_require(cudaHostGetDevicePointer(&p, host, 0), "cudaHostGetDevicePointer of the armed block");
+        return p;
+    };
+    auto* state  = static_cast<std::uint64_t*>(mapped(block + kArmedState));
+    auto* cancel = static_cast<const std::uint32_t*>(mapped(block + kArmedCancel));
+    auto* served = static_cast<std::int32_t*>(mapped(block + kArmedServed));
+    auto* plan   = static_cast<ArmedPlan*>(plan_.p);
+    auto* words  = static_cast<std::int32_t*>(control_device_.p);
+    const ops::MoeDispatch dispatch = ops::carve_moe_dispatch(words + control_.dispatches / 4, max_experts_, call_entries_);
+    const ArmedLimits limits{static_cast<int>(layers_.size()), max_experts_, max_jobs_, max_columns_, armed_entries_, armed_jobs_};
+    armed_take_kernel<<<1, kArmedThreads, 0, stream_.s>>>(channel_, seen, cancel, static_cast<const std::int32_t*>(table_.p),
+                                                          limits, words + control_.source_column / 4,
+                                                          words + control_.target_column / 4, words + control_.frames / 4,
+                                                          dispatch, plan, served);
+    cuda_require(cudaGetLastError(), "armed take");
+    armed_timed_ = narrow_timed_;
+    if (armed_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[0].e, stream_.s), "cudaEventRecord"); }
+    profile_mark(0);
+    // The call's input (fused_input_kernel, its counts from the plan), its experts, and the answer.
+    const std::size_t a8_scales_at = static_cast<std::size_t>(max_jobs_) * kJobColumns * static_cast<std::size_t>(shape_.hidden);
+    auto* codes  = static_cast<std::int8_t*>(a8_.p);
+    auto* scales = reinterpret_cast<float*>(static_cast<std::uint8_t*>(a8_.p) + a8_scales_at);
+    fused_input_kernel<<<max_columns_, kCopyThreads, static_cast<std::size_t>(armed_entries_) * 4, stream_.s>>>(
+        channel_.x, words + control_.source_column / 4, 0, 0, shape_.hidden, codes, scales, nullptr, nullptr,
+        ControlRanges{{0, 0}, {0, 0}}, 0, &plan->entries);
+    cuda_require(cudaGetLastError(), "armed input");
+    profile_mark(1);
+    const LayerState& layer = layers_.front();
+    ops::MoeExpertSource records;
+    records.format        = layer.geometry.format;
+    records.precast_input = true;
+    records.frame_base    = static_cast<const std::uint8_t*>(cache_.p);
+    records.frames        = words + control_.frames / 4;
+    records.host_records  = static_cast<const std::uint8_t*>(cache_.p); // never read: every expert has a frame
+    records.record_stride = layer.record_stride;
+    records.frame_stride  = frame_stride_;
+    if (narrow_registers_) { records.gate_up_variant = ops::GateUpVariant::Registers; }
+    const Tensor x(x_.p, DType::BF16, {shape_.hidden, armed_entries_});
+    Tensor out(outputs_.p, DType::BF16, {shape_.hidden, armed_entries_});
+    ops::moe_experts_narrow(shape_, x, dispatch, records, 1, armed_jobs_, workspace_.p, out, stream_.s,
+                            /*wait_for_cpu=*/true, ops::MoeA8Input{codes, scales}, kJobColumns);
+    profile_mark(2);
+    armed_answer_kernel<<<armed_entries_, kCopyThreads, 0, stream_.s>>>(
+        static_cast<const uint4*>(outputs_.p), words + control_.target_column / 4, channel_.y, shape_.hidden / 8, plan,
+        channel_.done, state);
+    cuda_require(cudaGetLastError(), "armed answer");
+    profile_mark(3);
+    if (armed_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord"); }
+    armed_ = true;
+    return reinterpret_cast<const volatile std::uint64_t*>(block + kArmedState);
+}
+
+void Peer::finish_armed(bool cancel) {
+    if (!armed_) { return; }
+    std::uint8_t* block = armed_block();
+    if (cancel) { *reinterpret_cast<volatile std::uint32_t*>(block + kArmedCancel) = 1; }
+    const auto* state = reinterpret_cast<const volatile std::uint64_t*>(block + kArmedState);
+    // Cancelled, the queued work ends within microseconds, or within one narrow call when it has taken a request.
+    const auto began = std::chrono::steady_clock::now();
+    std::uint64_t ended = 0;
+    while ((ended = *state) == 0) {
+        require(!cancel || std::chrono::steady_clock::now() - began < std::chrono::seconds(10),
+                "a cancelled armed answer did not end in 10 s");
+    }
+    armed_ = false;
+    // The state word is the queued work's last write: the events after it, for the times.
+    if (armed_timed_ || profile_ != nullptr) { cuda_require(cudaStreamSynchronize(stream_.s), "cudaStreamSynchronize"); }
+    const auto* served = reinterpret_cast<const std::int32_t*>(block + kArmedServed);
+    ended_          = NinferPeerArmed{static_cast<std::int32_t>(ended >> 32U), static_cast<std::uint32_t>(ended), served[0],
+                             0, nullptr, nullptr, nullptr};
+    if (ended_.outcome != NINFER_PEER_ARMED_ANSWERED) { return; }
+    ended_.jobs   = served[1];
+    ended_.expert = served + kServedExpert;
+    ended_.ncols  = served + kServedNcols;
+    ended_.column = served + kServedColumn;
+    // The experts it answered, touched as ninfer_peer_compute touches them; every one has its frame.
+    ++call_;
+    LayerState& layer = layers_[static_cast<std::size_t>(ended_.layer)];
+    for (std::int32_t j = 0; j < ended_.jobs; ++j) {
+        require(layer.frames[static_cast<std::size_t>(ended_.expert[j])] >= 0, "an armed answer's expert has no frame");
+        (void)frame_of(ended_.layer, ended_.expert[j], nullptr, stream_.s);
+    }
+    add_narrow_times(armed_timed_);
 }
 
 // The experts that ids[first, first + count) route to, held by the cache before their kernels run: the held ones
@@ -751,6 +1184,7 @@ void Peer::upload_frames(const LayerState& layer, int s) {
 
 void Peer::compute_wide(const NinferPeerWideCall& call, bool counted) {
     require(wide_columns_ > 0, "the peer was opened without the wide entry");
+    finish_armed(true); // the stream, and the frames, are this call's from here on
     ++call_;
     require(call.layer >= 0 && call.layer < static_cast<std::int32_t>(layers_.size()), "no such layer");
     require(call.columns >= 0, "a wide call's column count is negative");
@@ -998,12 +1432,58 @@ int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, u
     });
 }
 
+int ninfer_peer_channel(NinferPeer* peer, const NinferPeerChannel* channel) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    const int result = guarded(peer->error, [&] {
+        require(channel != nullptr, "ninfer_peer_channel needs a channel");
+        require(peer->version >= 9, "the armed entry needs a version 9 caller");
+        const DeviceScope scope(peer->device);
+        peer->peer->set_channel(*channel);
+    });
+    if (result != 0) { peer->failed = true; }
+    return result;
+}
+
+int ninfer_peer_arm(NinferPeer* peer, uint32_t seen, const volatile uint64_t** state) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    const int result = guarded(peer->error, [&] {
+        require(state != nullptr, "ninfer_peer_arm needs a place for the state word");
+        const DeviceScope scope(peer->device);
+        *state = peer->peer->arm(seen);
+    });
+    if (result != 0) { peer->failed = true; }
+    return result;
+}
+
+int ninfer_peer_armed_end(NinferPeer* peer, NinferPeerArmed* out) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    const int result = guarded(peer->error, [&] {
+        require(out != nullptr, "ninfer_peer_armed_end needs a result");
+        const DeviceScope scope(peer->device);
+        *out = peer->peer->armed_end();
+    });
+    if (result != 0) { peer->failed = true; }
+    return result;
+}
+
+int ninfer_peer_disarm(NinferPeer* peer, NinferPeerArmed* out) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    const int result = guarded(peer->error, [&] {
+        const DeviceScope scope(peer->device);
+        const NinferPeerArmed ended = peer->peer->disarm();
+        if (out != nullptr) { *out = ended; }
+    });
+    if (result != 0) { peer->failed = true; }
+    return result;
+}
+
 int ninfer_peer_close(NinferPeer* peer) {
     if (peer == nullptr) { return 0; }
     const std::unique_ptr<NinferPeer> owned(peer);
     return guarded(g_open_error, [&] {
         const DeviceScope scope(owned->device);
-        // Nothing may still read the buffers when they are freed.
+        // Nothing may still read the buffers when they are freed: a queued armed answer is cancelled first.
+        owned->peer->cancel_armed();
         (void)cudaDeviceSynchronize();
         owned->peer.reset();
     });

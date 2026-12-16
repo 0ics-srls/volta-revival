@@ -205,6 +205,85 @@ struct BenchReference {
     std::vector<std::uint64_t> drawn;
 };
 void bench_variant(const Library& library, BenchReference& reference, bool profiled);
+void leg_bench(const BenchReference& reference);
+
+// The bench's layer: random Q8_0 records (Swift Q8's format) of its experts, and x, from one seed.
+constexpr QType kBenchFormat = QType::GGML_REC_Q8_0_Q8_0;
+constexpr int kBenchExperts = 32, kBenchColumns = 64;
+struct BenchData {
+    std::uint64_t bytes = 0, stride = 0; // a record's, and the records' stride
+    std::vector<std::vector<std::uint8_t>> records;
+    std::vector<const std::uint8_t*> slots; // [kExperts]: null past the bench's experts
+    std::vector<std::uint16_t> x;            // BF16 [kBenchColumns][kH]
+};
+BenchData bench_data() {
+    std::mt19937 rng(7);
+    BenchData out;
+    out.bytes  = om::record_geometry(kBenchFormat, kShape).bytes;
+    out.stride = (out.bytes + 255) / 256 * 256;
+    out.slots.assign(kExperts, nullptr);
+    for (int e = 0; e < kBenchExperts; ++e) {
+        out.records.push_back(random_record(kBenchFormat, rng, kShape));
+        out.slots[static_cast<std::size_t>(e)] = out.records.back().data();
+    }
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    out.x.resize(static_cast<std::size_t>(kBenchColumns) * kH);
+    for (std::uint16_t& v : out.x) { v = bf16_bits(normal(rng)); }
+    return out;
+}
+
+// The server's calls: 400 drawn (seeded) from its histograms (run 20261216-1922, 469k and 30k, 261k calls): experts a
+// call 1: 10.5%, 2: 11.4%, 3-4: 22.2%, 5-8: 32.6%, 9-12: 13.7%, 13-16: 5.2%, 17-32: 4.3%, more: 0.1% (as 32), uniform
+// within a bucket; each expert's columns 1: 62.6%, 2: 22.7%, 3: 7.8%, 4: 3.5%, 5-8: 3.4%; a round of 3 tokens 7 times in
+// 10, else 4 (at least the widest expert's columns), an expert's columns consecutive tokens from a drawn one.
+struct DrawnCall {
+    std::vector<std::int32_t> expert, ncols;
+    std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
+};
+constexpr int kDrawn = 400;
+std::vector<DrawnCall> drawn_calls(double& experts_sum, double& entries_sum) {
+    constexpr std::array<std::pair<int, int>, 8> kExpertRange = {{{1, 1}, {2, 2}, {3, 4}, {5, 8}, {9, 12}, {13, 16}, {17, 32}, {32, 32}}};
+    constexpr std::array<std::pair<int, int>, 5> kColumnRange = {{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 8}}};
+    std::mt19937 draw(11);
+    std::discrete_distribution<int> experts_bucket({10.5, 11.4, 22.2, 32.6, 13.7, 5.2, 4.3, 0.1});
+    std::discrete_distribution<int> columns_bucket({62.6, 22.7, 7.8, 3.5, 3.4});
+    std::vector<DrawnCall> drawn(kDrawn);
+    experts_sum = entries_sum = 0.0;
+    for (DrawnCall& d : drawn) {
+        const auto [elo, ehi] = kExpertRange[static_cast<std::size_t>(experts_bucket(draw))];
+        const int experts     = std::uniform_int_distribution<int>(elo, ehi)(draw);
+        int widest = 0;
+        for (int e = 0; e < experts; ++e) {
+            const auto [clo, chi] = kColumnRange[static_cast<std::size_t>(columns_bucket(draw))];
+            d.ncols.push_back(std::uniform_int_distribution<int>(clo, chi)(draw));
+            widest = std::max(widest, d.ncols.back());
+        }
+        const int tokens = std::max(std::uniform_int_distribution<int>(0, 9)(draw) < 7 ? 3 : 4, widest);
+        for (int e = 0; e < experts; ++e) {
+            const int start = std::uniform_int_distribution<int>(0, tokens - 1)(draw);
+            std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS> c{};
+            for (int k = 0; k < d.ncols[static_cast<std::size_t>(e)]; ++k) { c[static_cast<std::size_t>(k)] = (start + k) % tokens; }
+            d.expert.push_back(e);
+            d.column.push_back(c);
+            entries_sum += d.ncols[static_cast<std::size_t>(e)];
+        }
+        experts_sum += experts;
+    }
+    return drawn;
+}
+
+// A 64-bit FNV-1a digest of every column a call answers in y ([jobs * 8][kH]).
+std::uint64_t digest_of(const std::uint16_t* y, const std::vector<std::int32_t>& ncols) {
+    std::uint64_t digest = 0xCBF29CE484222325ULL;
+    const auto* out      = reinterpret_cast<const std::uint8_t*>(y);
+    for (std::size_t j = 0; j < ncols.size(); ++j) {
+        for (int c = 0; c < ncols[j]; ++c) {
+            const std::uint8_t* at = out + (j * om::kMaxColumns + static_cast<std::size_t>(c)) * kH * 2;
+            for (int b = 0; b < kH * 2; ++b) { digest = (digest ^ at[b]) * 0x100000001B3ULL; }
+        }
+    }
+    return digest;
+}
 
 // --bench: the narrow call's time on device 0 against its floor. One layer of random Q8_0 records (Swift Q8's format),
 // every record loaded first; then calls of E experts x C columns each, every expert reading the same C columns, and
@@ -244,23 +323,111 @@ int bench(const Library& library) {
         check(setenv(kSwitches[kProfile], "0", 1) == 0, "setenv");
     }
     for (const char* name : kSwitches) { (void)unsetenv(name); }
+    leg_bench(reference);
     return 0;
+}
+
+// --bench's legs: with NINFER_TEST_PEER_LIBRARY (the other architecture's library, as the server pairs them) and a
+// second device, the drawn calls through PeerMissService, the peer on device 1 and the primary on device 0 played by
+// this thread: it writes a request's fields, then its sequence, and spins until done holds it; a call's leg is that
+// span on the host's clock (the primary's wait adds its own look at done). Between calls it waits kGapUs, as a decode
+// round's layer on the primary does before its next request (at 469k a layer takes about 400 us, its peer leg about
+// 100). With NINFER_PEER_NARROW_FIT and NINFER_PEER_FUSED_INPUT (serve.sh's), answered by the service thread, then
+// with NINFER_PEER_ARMED=1 by the peer's own kernels; every call's outputs equal the bench's (its digest), bit for bit.
+void leg_bench(const BenchReference& reference) {
+    const char* path = std::getenv("NINFER_TEST_PEER_LIBRARY");
+    int devices      = 0;
+    if (path == nullptr || *path == '\0' || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
+        std::printf("bench: no legs (they need NINFER_TEST_PEER_LIBRARY and a second device)\n");
+        return;
+    }
+    cuda_ok(cudaSetDevice(0), "cudaSetDevice");
+    const BenchData data = bench_data();
+    double experts_sum = 0.0, entries_sum = 0.0;
+    const std::vector<DrawnCall> draws = drawn_calls(experts_sum, entries_sum);
+    check(reference.drawn.size() == draws.size(), "the legs need the bench's digests");
+    constexpr int kPasses = 5, kGapUs = 200;
+    for (const bool armed : {false, true}) {
+        check(setenv("NINFER_PEER_NARROW_FIT", "1", 1) == 0 && setenv("NINFER_PEER_FUSED_INPUT", "1", 1) == 0 &&
+                  setenv("NINFER_PEER_ARMED", armed ? "1" : "0", 1) == 0,
+              "setenv");
+        om::PeerMissService::Options options;
+        options.device      = "1";
+        options.library     = path;
+        options.vram_bytes  = data.stride * (kBenchExperts + 32);
+        options.max_jobs    = kMaxJobs;
+        options.max_columns = kBenchColumns;
+        options.experts     = kExperts;
+        options.shape       = kShape;
+        std::vector<om::CpuMissService::Layer> layers = {
+            {.records = nullptr, .record_stride = data.stride, .format = kBenchFormat, .slots = data.slots.data()}};
+        om::PeerMissService service(layers, options);
+        const ops::MoeCpuChannel channel = service.channel(0);
+        std::copy(data.x.begin(), data.x.end(), channel.x);
+        std::uint32_t sequence = 0;
+        // One call: its fields, then its sequence; the leg until done holds it, in microseconds.
+        const auto leg = [&](const DrawnCall& d) {
+            om::MissRequest& request = *channel.request;
+            request.layer            = 0;
+            request.jobs             = static_cast<std::int32_t>(d.expert.size());
+            for (std::size_t j = 0; j < d.expert.size(); ++j) {
+                request.expert[j] = d.expert[j];
+                request.ncols[j]  = d.ncols[j];
+                std::copy(d.column[j].begin(), d.column[j].end(), request.column[j]);
+            }
+            ++sequence;
+            const auto start = std::chrono::steady_clock::now();
+            std::atomic_ref<std::uint32_t>(request.sequence).store(sequence, std::memory_order_release);
+            for (std::uint64_t spins = 1; std::atomic_ref<const std::uint32_t>(*channel.done).load(std::memory_order_acquire) != sequence; ++spins) {
+                if (spins % (1U << 20U) == 0) {
+                    check(service.failure().empty(), "the peer miss service failed: " + service.failure());
+                    check(std::chrono::steady_clock::now() - start < std::chrono::seconds(30), "the peer did not answer in 30 s");
+                }
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            const auto gap  = std::chrono::steady_clock::now() + std::chrono::microseconds(kGapUs);
+            while (std::chrono::steady_clock::now() < gap) {}
+            return us;
+        };
+        // Every record into the peer's cache first: one call naming each expert once.
+        DrawnCall all;
+        for (int e = 0; e < kBenchExperts; ++e) {
+            all.expert.push_back(e);
+            all.ncols.push_back(1);
+            all.column.push_back({0});
+        }
+        (void)leg(all);
+        for (std::size_t i = 0; i < draws.size(); ++i) { // the pass not counted, and each call's digest
+            (void)leg(draws[i]);
+            check(digest_of(channel.y, draws[i].ncols) == reference.drawn[i],
+                  "leg " + std::to_string(i) + (armed ? " (armed)" : "") + ": the outputs differ from the bench's");
+        }
+        service.set_timed(true);
+        const om::PeerMissService::NarrowStats before = service.narrow_stats();
+        double sum = 0.0;
+        for (int pass = 0; pass < kPasses; ++pass) {
+            for (const DrawnCall& d : draws) { sum += leg(d); }
+        }
+        const om::PeerMissService::NarrowStats after = service.narrow_stats();
+        service.set_timed(false);
+        const double calls = static_cast<double>(draws.size()) * kPasses;
+        // The library's host time is the calls it answered from the host (all of them without NINFER_PEER_ARMED).
+        std::printf("bench: legs, the server's calls through PeerMissService on %s%s: leg %.1f us a call (host clock), "
+                    "the peer's stream %.1f us, the library's host time %.1f us\n",
+                    service.device_name().c_str(), armed ? " with NINFER_PEER_ARMED=1" : "", sum / calls,
+                    static_cast<double>(after.device_ns - before.device_ns) * 1e-3 / calls,
+                    static_cast<double>(after.host_ns - before.host_ns) * 1e-3 / calls);
+    }
+    for (const char* name : {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_FUSED_INPUT", "NINFER_PEER_ARMED"}) { (void)unsetenv(name); }
 }
 
 // --bench's variant: the calls below with the switches in the environment. A call's outputs go to `reference` the first
 // time and are compared with it afterwards. `profiled`: the drawn calls alone, not compared.
 void bench_variant(const Library& library, BenchReference& reference, bool profiled) {
-    std::mt19937 rng(7);
-    constexpr QType kFormat = QType::GGML_REC_Q8_0_Q8_0;
-    const std::uint64_t bytes  = om::record_geometry(kFormat, kShape).bytes;
-    const std::uint64_t stride = (bytes + 255) / 256 * 256;
-    constexpr int kBenchExperts = 32, kBenchColumns = 64;
-    std::vector<std::vector<std::uint8_t>> records;
-    std::vector<const std::uint8_t*> slots(kExperts, nullptr);
-    for (int e = 0; e < kBenchExperts; ++e) {
-        records.push_back(random_record(kFormat, rng, kShape));
-        slots[static_cast<std::size_t>(e)] = records.back().data();
-    }
+    constexpr QType kFormat = kBenchFormat;
+    const BenchData data    = bench_data();
+    const std::uint64_t bytes = data.bytes, stride = data.stride;
+    const std::vector<const std::uint8_t*>& slots = data.slots;
     const NinferPeerLayer layer{.record_stride = stride, .format = static_cast<std::uint32_t>(kFormat), .experts = kExperts};
     NinferPeerConfig config{};
     config.abi_version  = NINFER_PEER_ABI_VERSION;
@@ -276,10 +443,7 @@ void bench_variant(const Library& library, BenchReference& reference, bool profi
     check(library.open(&config, &peer) == 0 && peer != nullptr, std::string("ninfer_peer_open: ") + library.error(nullptr));
     const Mapped x(static_cast<std::size_t>(kBenchColumns) * kH * 2);
     const Mapped y(static_cast<std::size_t>(kMaxJobs) * om::kMaxColumns * kH * 2);
-    std::normal_distribution<float> normal(0.0F, 1.0F);
-    for (std::size_t i = 0; i < static_cast<std::size_t>(kBenchColumns) * kH; ++i) {
-        static_cast<std::uint16_t*>(x.p)[i] = bf16_bits(normal(rng));
-    }
+    std::copy(data.x.begin(), data.x.end(), static_cast<std::uint16_t*>(x.p));
     // E experts of C columns each. tokens 0: the columns of a round of C tokens, every expert reading all of them;
     // else a round of `tokens` tokens whose columns the experts share out, expert e's k-th the token (e C + k) mod
     // tokens (a decode round at 469k: about 6 experts a call, of 1 or 2 of the round's 3 tokens).
@@ -371,51 +535,26 @@ void bench_variant(const Library& library, BenchReference& reference, bool profi
                     static_cast<double>(bytes) / 900e9 * 1e6);
     }
 
-    // The server's calls: 400 drawn (seeded) from its histograms (run 20261216-1922, 469k and 30k, 261k calls):
-    // experts a call 1: 10.5%, 2: 11.4%, 3-4: 22.2%, 5-8: 32.6%, 9-12: 13.7%, 13-16: 5.2%, 17-32: 4.3%, more: 0.1% (as
-    // 32), uniform within a bucket; each expert's columns 1: 62.6%, 2: 22.7%, 3: 7.8%, 4: 3.5%, 5-8: 3.4%; a round of 3
-    // tokens 7 times in 10, else 4 (at least the widest expert's columns), an expert's columns consecutive tokens from
-    // a drawn one. The figures are means over the calls, each call once a pass, five passes after one not counted; a
-    // call's outputs (every column it answers) are compared with the run without the switches by a 64-bit FNV-1a digest.
+    // The server's calls (drawn_calls). The figures are means over the calls, each call once a pass, five passes after
+    // one not counted; a call's outputs (every column it answers) are compared with the run without the switches by
+    // their digest.
     struct Drawn {
-        std::vector<std::int32_t> expert, ncols;
-        std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
         std::vector<const std::uint8_t*> record;
         NinferPeerCall call{};
     };
-    constexpr int kDrawn = 400, kPasses = 5;
-    constexpr std::array<std::pair<int, int>, 8> kExpertRange = {{{1, 1}, {2, 2}, {3, 4}, {5, 8}, {9, 12}, {13, 16}, {17, 32}, {32, 32}}};
-    constexpr std::array<std::pair<int, int>, 5> kColumnRange = {{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 8}}};
-    std::mt19937 draw(11);
-    std::discrete_distribution<int> experts_bucket({10.5, 11.4, 22.2, 32.6, 13.7, 5.2, 4.3, 0.1});
-    std::discrete_distribution<int> columns_bucket({62.6, 22.7, 7.8, 3.5, 3.4});
-    std::vector<Drawn> drawn(kDrawn);
+    constexpr int kPasses = 5;
     double experts_sum = 0.0, entries_sum = 0.0;
-    for (Drawn& d : drawn) {
-        const auto [elo, ehi] = kExpertRange[static_cast<std::size_t>(experts_bucket(draw))];
-        const int experts     = std::uniform_int_distribution<int>(elo, ehi)(draw);
-        int widest = 0;
-        for (int e = 0; e < experts; ++e) {
-            const auto [clo, chi] = kColumnRange[static_cast<std::size_t>(columns_bucket(draw))];
-            d.ncols.push_back(std::uniform_int_distribution<int>(clo, chi)(draw));
-            widest = std::max(widest, d.ncols.back());
-        }
-        const int tokens = std::max(std::uniform_int_distribution<int>(0, 9)(draw) < 7 ? 3 : 4, widest);
-        for (int e = 0; e < experts; ++e) {
-            const int start = std::uniform_int_distribution<int>(0, tokens - 1)(draw);
-            std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS> c{};
-            for (int k = 0; k < d.ncols[static_cast<std::size_t>(e)]; ++k) { c[static_cast<std::size_t>(k)] = (start + k) % tokens; }
-            d.expert.push_back(e);
-            d.column.push_back(c);
-            d.record.push_back(slots[static_cast<std::size_t>(e)]);
-            entries_sum += d.ncols[static_cast<std::size_t>(e)];
-        }
-        experts_sum += experts;
+    const std::vector<DrawnCall> draws = drawn_calls(experts_sum, entries_sum);
+    std::vector<Drawn> drawn(draws.size());
+    for (std::size_t i = 0; i < draws.size(); ++i) {
+        const DrawnCall& c = draws[i];
+        Drawn& d           = drawn[i];
+        for (const std::int32_t e : c.expert) { d.record.push_back(slots[static_cast<std::size_t>(e)]); }
         d.call.layer  = 0;
-        d.call.jobs   = experts;
-        d.call.expert = d.expert.data();
-        d.call.ncols  = d.ncols.data();
-        d.call.column = reinterpret_cast<const std::int32_t (*)[NINFER_PEER_JOB_COLUMNS]>(d.column.data());
+        d.call.jobs   = static_cast<std::int32_t>(c.expert.size());
+        d.call.expert = c.expert.data();
+        d.call.ncols  = c.ncols.data();
+        d.call.column = reinterpret_cast<const std::int32_t (*)[NINFER_PEER_JOB_COLUMNS]>(c.column.data());
         d.call.record = d.record.data();
         d.call.x      = static_cast<const std::uint16_t*>(x.p);
         d.call.y      = static_cast<std::uint16_t*>(y.p);
@@ -424,14 +563,7 @@ void bench_variant(const Library& library, BenchReference& reference, bool profi
         const Drawn& d = drawn[i];
         check(library.compute(peer, &d.call) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
         if (profiled) { continue; }
-        std::uint64_t digest = 0xCBF29CE484222325ULL;
-        const auto* out      = static_cast<const std::uint8_t*>(y.p);
-        for (std::size_t j = 0; j < d.ncols.size(); ++j) {
-            for (int c = 0; c < d.ncols[j]; ++c) {
-                const std::uint8_t* at = out + (j * om::kMaxColumns + static_cast<std::size_t>(c)) * kH * 2;
-                for (int b = 0; b < kH * 2; ++b) { digest = (digest ^ at[b]) * 0x100000001B3ULL; }
-            }
-        }
+        const std::uint64_t digest = digest_of(static_cast<const std::uint16_t*>(y.p), draws[i].ncols);
         if (i == reference.drawn.size()) { reference.drawn.push_back(digest); }
         check(reference.drawn[i] == digest,
               "drawn call " + std::to_string(i) + ": the outputs differ from the run without the switches");
