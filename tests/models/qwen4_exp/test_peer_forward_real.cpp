@@ -28,7 +28,12 @@
 //                 peer's experts differ from the primary's within the per-layer criterion of ninfer_peer_prefill_test
 //                 (2^-8 of a layer's MoE output beside the A8 gap, which both routes share), compounded at most
 //                 linearly over the 40 layers; a lost or misplaced sum moves them by far more.
+//   halves        then NINFER_PEER_PREFILL_INTERLEAVE at resident shares 0 and 50: every wide call runs in halves,
+//                 interleaved (1) and in sequence (2). The prompt's logits, every decode round's logits and the ids
+//                 are the same bit for bit either way (the overlap changes when work runs, never what it computes),
+//                 and within 40 * 2^-8 of the run without the flag.
 
+#include "models/qwen4_exp/execution/forward.h"
 #include "models/qwen4_exp/program/program.h"
 #include "ninfer/engine.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -53,6 +58,7 @@
 using namespace ninfer;
 namespace om = ninfer::ops::offloaded_moe;
 using ninfer::models::qwen4_exp::Program;
+using ninfer::models::qwen4_exp::execution::Forward;
 
 namespace {
 
@@ -289,17 +295,20 @@ void prefill_case(const std::string& artifact, const std::string& library) {
     options.max_context   = 16384;
     options.kv_capacity   = KvCapacityPolicy::explicit_capacity(16384);
     with_peer(options, library);
-    // sit() probes while its requests run: the prompt's last logits are read then.
+    // sit() probes while its requests run: the prompt's last logits are read then, and every round's digest.
     struct Run {
         std::vector<std::uint16_t> logits;
-        std::uint64_t wide = 0, resident = 0;
+        std::uint64_t wide = 0, resident = 0, interleaved = 0;
+        Sitting sitting;
     };
     const auto run = [&] {
         const std::uint64_t wide = om::PeerMissService::process_wide_columns();
         const std::uint64_t resident = om::PeerMissService::process_resident_pairs();
-        (void)sit(options, prompt);
+        const std::uint64_t interleaved = Forward::process_interleaved_calls();
+        Sitting sitting = sit(options, prompt);
         return Run{Program::process_prompt_logits(), om::PeerMissService::process_wide_columns() - wide,
-                   om::PeerMissService::process_resident_pairs() - resident};
+                   om::PeerMissService::process_resident_pairs() - resident,
+                   Forward::process_interleaved_calls() - interleaved, std::move(sitting)};
     };
     const Run off = run();
     expect(off.wide == 0, "without NINFER_PEER_PREFILL the peer computed no wide call");
@@ -326,43 +335,101 @@ void prefill_case(const std::string& artifact, const std::string& library) {
                     label.c_str(), g.normwise, 40.0 * 0x1p-8, g.top_on, g.top_off);
         expect(g.finite && g.normwise <= 40.0 * 0x1p-8,
                label + ": the prompt's logits are within 40 * 2^-8 of the run without NINFER_PEER_PREFILL");
+        expect(on.interleaved == 0, label + ": no call ran in halves without NINFER_PEER_PREFILL_INTERLEAVE");
+    }
+    // NINFER_PEER_PREFILL_INTERLEAVE: the wide calls in interleaved halves (1) against the same halves in sequence
+    // (2), at resident shares 0 and 50. The prompt's two calls (8,192 columns in halves of 4,096; 808 in halves of 448
+    // and 360) both run in halves. The prompt's logits, every round's logits (the decode reads the KV, GDN, PLE and
+    // pooled state the prompt left) and the ids are the same bit for bit, and within 40 * 2^-8 of the run without the
+    // flag.
+    for (const int percent : {0, 50}) {
+        const ScopedEnv share("NINFER_PEER_PREFILL_RESIDENT", std::to_string(percent));
+        const auto halves = [&](const char* mode) {
+            const ScopedEnv interleave("NINFER_PEER_PREFILL_INTERLEAVE", mode);
+            return run();
+        };
+        const Run sequence      = halves("2");
+        const Run overlap       = halves("1");
+        const std::string label = "NINFER_PEER_PREFILL_RESIDENT=" + std::to_string(percent) + ", in halves";
+        std::printf("%s: %llu calls in halves interleaved, %llu in sequence; %llu packed columns on the peer\n",
+                    label.c_str(), static_cast<unsigned long long>(overlap.interleaved),
+                    static_cast<unsigned long long>(sequence.interleaved), static_cast<unsigned long long>(overlap.wide));
+        expect(overlap.interleaved == 2 && sequence.interleaved == 2, label + ": both prompt calls ran in halves");
+        expect(overlap.wide > 0 && overlap.wide == sequence.wide && overlap.resident == sequence.resident,
+               label + ": the peer was handed the same columns and resident pairs either way");
+        expect(!overlap.logits.empty() && overlap.logits == sequence.logits,
+               label + ": the prompt's logits interleaved are those in sequence, bit for bit");
+        const Sitting& a = sequence.sitting;
+        const Sitting& b = overlap.sitting;
+        std::printf("%s: in sequence %llu rounds, digest %016llx; interleaved %llu rounds, digest %016llx\n",
+                    label.c_str(), static_cast<unsigned long long>(a.rounds), static_cast<unsigned long long>(a.digest),
+                    static_cast<unsigned long long>(b.rounds), static_cast<unsigned long long>(b.digest));
+        expect(a.runs.size() == 1 && b.runs.size() == 1 && a.runs[0].ids.size() == kTokens &&
+                   a.runs[0].ids == b.runs[0].ids,
+               label + ": the same " + std::to_string(kTokens) + " greedy ids interleaved and in sequence");
+        expect(b.rounds > 0 && a.rounds == b.rounds && a.digest == b.digest,
+               label + ": every round's logits interleaved are those in sequence, bit for bit");
+        if (overlap.logits.size() != off.logits.size()) { continue; }
+        const LogitsGap g = logits_gap(overlap.logits, off.logits);
+        std::printf("%s: prompt logits against the run without the flag: normwise %.3e (bound %.3e); top-1 %zu and %zu\n",
+                    label.c_str(), g.normwise, 40.0 * 0x1p-8, g.top_on, g.top_off);
+        expect(g.finite && g.normwise <= 40.0 * 0x1p-8,
+               label + ": the prompt's logits are within 40 * 2^-8 of the run without NINFER_PEER_PREFILL");
     }
 }
 
 // The peer leg's bench (--bench): with NINFER_PEER_PREFILL=1, in calls of 16,384 columns, on a 12 GiB expert cache (as
 // the 4090 holds about 37% of the experts at a 469k context), a 17,000-token prompt that loads the peer's cache (one
 // full call), then the measured 33,000-token prompt (two full calls and a short one), one generated token each (decode
-// promotions would take the RAM slots the next prompt's lend needs). The figures are the request lines' peer prefill
-// clauses (the Engine's diagnostics); the case checks that the peer computed wide calls of 16,384 packed columns and
-// that the prompt's logits are finite.
+// promotions would take the RAM slots the next prompt's lend needs), at NINFER_PEER_PREFILL_RESIDENT 0, 50 and 100, an
+// Engine each. The figures are the request lines' peer prefill clauses (the Engine's diagnostics): the prompt's prefill
+// time, the primary's idle time at the joins, the peer's leg and its idle time (split wait and idle). With
+// NINFER_PEER_PREFILL_INTERLEAVE in the environment (ctest's ninfer_peer_qwen4_prefill_interleave_bench_test sets 1)
+// the calls run in halves. The case checks that the peer computed wide calls of 16,384 packed columns (8,192 in
+// halves, the full calls then in halves) and that the prompt's logits are finite.
 void bench_case(const std::string& artifact, const std::string& library) {
-    std::puts("-- bench: a 17,000-token prompt (the peer's cache), then a 33,000-token one, with NINFER_PEER_PREFILL=1 "
-              "in calls of 16,384 columns");
+    const char* mode    = std::getenv("NINFER_PEER_PREFILL_INTERLEAVE");
+    const bool halves   = mode != nullptr && *mode != '\0' && std::string(mode) != "0";
+    const int widest_at = halves ? 8000 : 16000;
+    std::printf("-- bench: a 17,000-token prompt (the peer's cache), then a 33,000-token one, with NINFER_PEER_PREFILL=1 "
+                "in calls of 16,384 columns%s, at resident shares 0, 50 and 100\n",
+                halves ? " in halves (NINFER_PEER_PREFILL_INTERLEAVE)" : "");
     EngineOptions options                 = base_options(artifact, 1, 0);
     options.max_context                   = 40960;
     options.kv_capacity                   = KvCapacityPolicy::explicit_capacity(40960);
     options.flash_next.expert_cache_bytes = 12ULL << 30;
     with_peer(options, library);
     const ScopedEnv flag("NINFER_PEER_PREFILL", "1");
-    const std::uint64_t before = om::PeerMissService::process_wide_columns();
-    {
-        Engine engine(options);
-        Program::probe_round_logits(true);
-        (void)generate(engine, synthetic(17'000, 5), 1);
-        (void)generate(engine, synthetic(33'000, 4), 1);
-        Program::probe_round_logits(false);
+    for (const int percent : {0, 50, 100}) {
+        const ScopedEnv share("NINFER_PEER_PREFILL_RESIDENT", std::to_string(percent));
+        const std::uint64_t before      = om::PeerMissService::process_wide_columns();
+        const std::uint64_t interleaved = Forward::process_interleaved_calls();
+        {
+            Engine engine(options);
+            Program::probe_round_logits(true);
+            (void)generate(engine, synthetic(17'000, 5), 1);
+            (void)generate(engine, synthetic(33'000, 4), 1);
+            Program::probe_round_logits(false);
+        }
+        const std::uint64_t wide  = om::PeerMissService::process_wide_columns() - before;
+        const std::uint64_t calls = Forward::process_interleaved_calls() - interleaved;
+        const auto logits         = Program::process_prompt_logits();
+        const std::string label   = "bench, NINFER_PEER_PREFILL_RESIDENT=" + std::to_string(percent);
+        std::printf("%s: %llu packed columns on the peer, the widest layer call %d, %llu calls in halves\n",
+                    label.c_str(), static_cast<unsigned long long>(wide), om::PeerMissService::process_widest_wide_call(),
+                    static_cast<unsigned long long>(calls));
+        expect(wide > 0 && om::PeerMissService::process_widest_wide_call() >= widest_at,
+               label + ": the peer computed wide calls of about " + std::to_string(halves ? 8192 : 16384) +
+                   " packed columns");
+        // The prompts' three calls of 16,384 columns at least (a short tail of fewer than 512 runs whole).
+        expect(halves ? calls >= 3 : calls == 0,
+               label + (halves ? ": the full calls ran in halves" : ": no call ran in halves"));
+        bool finite = !logits.empty();
+        for (const std::uint16_t h : logits) {
+            finite = finite && std::isfinite(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16));
+        }
+        expect(finite, label + ": the prompt's logits are finite");
     }
-    const std::uint64_t wide = om::PeerMissService::process_wide_columns() - before;
-    const auto logits        = Program::process_prompt_logits();
-    std::printf("bench: %llu packed columns on the peer, the widest layer call %d\n", static_cast<unsigned long long>(wide),
-                om::PeerMissService::process_widest_wide_call());
-    expect(wide > 0 && om::PeerMissService::process_widest_wide_call() >= 16000,
-           "the peer computed wide calls of about 16,384 packed columns");
-    bool finite = !logits.empty();
-    for (const std::uint16_t h : logits) {
-        finite = finite && std::isfinite(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16));
-    }
-    expect(finite, "the prompt's logits are finite");
 }
 
 void cuda_ok(cudaError_t error, const char* what) {

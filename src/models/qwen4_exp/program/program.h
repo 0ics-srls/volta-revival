@@ -756,15 +756,18 @@ inline constexpr std::int32_t kDraftVocabCjkEnd    = 120000;
 // pcie_divisor 0 (or NINFER_PEER_PCIE_DIVISOR), a miss of up to verify_job_columns columns. With
 // NINFER_PEER_DECODE=1 (`peer_decode`) plain decode rounds use that channel too, so it exists without MTP and
 // verify_columns covers a round of max_concurrency rows. With NINFER_PEER_PREFILL=1 the peer service also has its
-// wide entry (`wide_columns`: the wide prefill call's columns, the planned wide chunk; `wide_piece`, `wide_share`
-// and `wide_resident` from NINFER_PEER_PREFILL_PIECE, _SHARE and _RESIDENT), whose pinned buffers `pinned` counts.
+// wide entry (`wide_columns`: the wide prefill call's columns, the planned wide chunk; `wide_piece`, `wide_share`,
+// `wide_resident` and `wide_interleave` from NINFER_PEER_PREFILL_PIECE, _SHARE, _RESIDENT and _INTERLEAVE), whose
+// pinned buffers `pinned` counts.
 struct CpuMissPlan {
     int workers = 0, max_jobs = 0, max_columns = 0;
     int verify_jobs = 0, verify_columns = 0, pcie_divisor = 0;
     int verify_jobs_slow_link = 0; // verify_jobs on a link below half the reference (the CPU takes more)
     int verify_job_columns    = 0; // the verification channel's max_job_columns
     bool peer = false, peer_decode = false;
-    int wide_columns = 0, wide_piece = 0, wide_share = 0, wide_resident = 0;
+    int wide_columns = 0, wide_piece = 0, wide_share = 0, wide_resident = 0, wide_interleave = 0;
+    // The wide calls in flight (PeerMissService::Options::wide_depth): two with the interleave's halves.
+    [[nodiscard]] int wide_depth() const noexcept { return wide_interleave != 0 ? 2 : 1; }
     int prefill_jobs = 0, prefill_columns = 0, share_num = 0, share_den = 0;
     std::uint64_t device   = 0;
     std::uint64_t pinned   = 0;

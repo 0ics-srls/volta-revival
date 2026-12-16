@@ -341,6 +341,11 @@ int peer_prefill_piece() {
     }
     return piece;
 }
+// NINFER_PEER_PREFILL_INTERLEAVE=n (with NINFER_PEER_PREFILL=1; execution::Forward::PeerInterleave): 1 runs each wide
+// call in two halves whose layers alternate, so that the primary computes one half while the peer computes the
+// other's experts; 2 runs the same halves one after the other in each layer (the same bits without the overlap); 0,
+// the default, runs the calls whole.
+int peer_prefill_interleave() { return env_whole("NINFER_PEER_PREFILL_INTERLEAVE", 0, 2, 0); }
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -1965,19 +1970,26 @@ public:
             o.wide_columns = p.wide_columns;
             o.wide_piece   = std::max(p.wide_piece, 1);
             o.top_k        = static_cast<int>(c_.moe->top_k);
+            o.wide_depth   = p.wide_depth();
             auto peer      = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
             peer_decode_   = p.peer_decode;
             peer_prefill_  = p.wide_columns > 0;
             peer_prefill_share_    = p.wide_share;
             peer_prefill_resident_ = p.wide_resident;
+            peer_prefill_interleave_ = static_cast<execution::Forward::PeerInterleave>(p.wide_interleave);
             peer_wide_     = peer.get();
+            static constexpr const char* kInterleave[] = {"", ", in interleaved halves", ", in halves in sequence"};
             diagnostic("peer miss service: device " + peer->device_name() + ", library " + options_.peer_library +
                        ", budget " + std::to_string(peer->vram_bytes() >> 20) + " MiB, decode " +
                        (peer_decode_ ? "on" : "off") + ", prefill " +
                        (peer_prefill_ ? "on (" + std::to_string(p.wide_share) + "% of the non-resident experts, " +
                                             std::to_string(p.wide_resident) + "% of the resident pairs, pieces of " +
-                                            std::to_string(p.wide_piece) + " columns)"
+                                            std::to_string(p.wide_piece) + " columns" +
+                                            kInterleave[p.wide_interleave] + ")"
                                       : std::string("off")));
+            if (!peer_prefill_ && detail::peer_prefill_interleave() != 0) {
+                diagnostic("NINFER_PEER_PREFILL_INTERLEAVE: ignored, it needs NINFER_PEER_PREFILL=1");
+            }
             miss_service_ = std::move(peer);
             return;
         }
@@ -5214,11 +5226,17 @@ private:
         std::int32_t widest = 0;
         std::size_t work = 0;
         std::uint32_t work_frames = 0;
+        // NINFER_PEER_PREFILL_INTERLEAVE: a call in halves holds both halves' workspaces at once (about a whole
+        // call's), which the configuration-only plan does not bound.
+        const bool halves = peer_prefill_live() && peer_prefill_interleave_ != execution::Forward::PeerInterleave::Off;
         for (const std::int32_t cap : {wide_call(), 8192, 6144, 4096, 2048}) {
             const std::int32_t w = std::min({cap, wide_call(), remaining});
-            const std::size_t bytes = std::min<std::size_t>(
-                plan_.wide_work, forward_->call_workspace_bytes(w, keys, DeviceExecutionView{nullptr, plan_.sms},
-                                                                forward_->residual_outside(work_.get(), w)));
+            const DeviceExecutionView execution{nullptr, plan_.sms};
+            const bool outside      = forward_->residual_outside(work_.get(), w);
+            const std::size_t bytes = halves && forward_->interleave_split(w) > 0
+                                          ? forward_->interleave_workspace_bytes(w, keys, execution, outside)
+                                          : std::min<std::size_t>(plan_.wide_work,
+                                                                  forward_->call_workspace_bytes(w, keys, execution, outside));
             const auto frames = static_cast<std::uint32_t>((tables + bytes + stride - 1) / stride);
             if (can >= frames + kMinLendRing) {
                 widest = w; work = bytes; work_frames = frames;
@@ -5735,7 +5753,7 @@ private:
             const bool streaming = ring_frames_ > 0 && stream_tables_ != nullptr;
             // NINFER_PEER_PREFILL=1: the stream leaves the peer's share of each layer's non-resident experts out (the
             // coldest), and the call's layers hand them to the peer.
-            forward_->set_peer_prefill(peer_call, peer_prefill_resident_);
+            forward_->set_peer_prefill(peer_call, peer_prefill_resident_, peer_prefill_interleave_);
             // The peer's idle time is counted between the layer calls of one forward call only: what lies between two
             // calls (or before a prompt's first) is the host's, not a gap of the layer pipeline.
             if (peer_call) { peer_wide_->wide_mark(); }
@@ -8159,13 +8177,15 @@ private:
                 const auto w = peer_wide_->wide_stats();
                 const auto& b = L().peer_at_admission;
                 const auto s  = [](std::uint64_t now, std::uint64_t then) { return static_cast<double>(now - then) * 1e-9; };
+                static constexpr const char* kHalves[] = {"", " in interleaved halves", " in halves in sequence"};
                 std::snprintf(peer, sizeof(peer),
-                              "; peer prefill %llu layer calls, %llu columns, %llu pairs (%llu resident), %llu records "
+                              "; peer prefill %llu layer calls%s, %llu columns, %llu pairs (%llu resident), %llu records "
                               "fetched, %.0f MiB out and %.0f MiB back, peer leg %.2f s (primary out %.2f s, back %.2f s; "
                               "peer upload %.2f s, load %.2f s, dispatch %.2f s, experts %.2f s, combine %.2f s, download "
                               "%.2f s, span %.2f s), split wait %.2f s, peer idle %.2f s, join wait %.2f s (primary idle "
                               "%.2f s)",
                               static_cast<unsigned long long>(w.calls - b.calls),
+                              kHalves[static_cast<std::size_t>(peer_prefill_interleave_)],
                               static_cast<unsigned long long>(w.columns - b.columns),
                               static_cast<unsigned long long>(w.pairs - b.pairs),
                               static_cast<unsigned long long>(w.resident_pairs - b.resident_pairs),
@@ -8331,6 +8351,7 @@ private:
     bool peer_prefill_off_reported_ = false;
     int peer_prefill_share_         = 0;
     int peer_prefill_resident_      = 0; // NINFER_PEER_PREFILL_RESIDENT
+    execution::Forward::PeerInterleave peer_prefill_interleave_ = execution::Forward::PeerInterleave::Off; // _INTERLEAVE
     ops::offloaded_moe::PeerMissService* peer_wide_ = nullptr; // miss_service_, when it is the peer's
     std::vector<std::uint8_t> probe_host_; // probe_logits' copy of a round's logits
     // The error word's host side: armed before a call that may hand the service jobs, read after it
@@ -8875,18 +8896,20 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
         // The wide entry: calls of up to the planned wide chunk (plan_device's wide_chunk), in pieces.
         p.wide_columns = std::min(configured_wide_chunk(), static_cast<std::int32_t>(options.max_context));
         p.wide_piece    = std::min(detail::peer_prefill_piece(), p.wide_columns);
-        p.wide_share    = detail::peer_prefill_share();
-        p.wide_resident = detail::peer_prefill_resident();
+        p.wide_share      = detail::peer_prefill_share();
+        p.wide_resident   = detail::peer_prefill_resident();
+        p.wide_interleave = detail::peer_prefill_interleave();
     }
     p.device      = sizeof(std::uint32_t);
     // The service's mapped request, x [H, max_columns], y [H, max_jobs * 8] and its done/heartbeat
     // line (CpuMissService's constructor), then the Program's 64-byte error word.
     p.pinned = sizeof(om::MissRequest) + 2ULL * om::kHidden * static_cast<std::uint64_t>(p.max_columns) +
                2ULL * om::kHidden * static_cast<std::uint64_t>(p.max_jobs) * om::kMaxColumns + 64 + 64;
-    // The wide entry's packed x and sums [H, wide_columns], ids and weights [top_k, wide_columns] (top_k at
-    // moe_route's bound, 16) and the column count's line.
+    // The wide entry's packed x [H, wide_columns], the sums of each call in flight (two with the interleave's
+    // halves), ids and weights [top_k, wide_columns] (top_k at moe_route's bound, 16) and the column count's line.
     constexpr std::uint64_t kWideTopKBound = 16;
-    p.pinned += p.wide_columns > 0 ? 2ULL * 2 * om::kHidden * static_cast<std::uint64_t>(p.wide_columns) +
+    const std::uint64_t planes = 1 + static_cast<std::uint64_t>(p.wide_depth());
+    p.pinned += p.wide_columns > 0 ? planes * 2 * om::kHidden * static_cast<std::uint64_t>(p.wide_columns) +
                                          2ULL * 4 * kWideTopKBound * static_cast<std::uint64_t>(p.wide_columns) + 64
                                    : 0;
     // The worker team's buffers (CpuExpertTeam: per job column the A8 codes and scales of x and of

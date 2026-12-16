@@ -28,6 +28,7 @@
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ninfer/ops/qsa.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -525,7 +526,10 @@ public:
     // Not between run_front and run_back: the front's residual lives in the workspace.
     // `residual_work`: an idle arena (the static one, during a wide call) that the call's residual is allocated
     // from when it holds it (residual_outside), which leaves the lent arena 16 KiB a token more for the layers.
+    // An interleaved call a failure left between its parts is given up first (interleave_reset), while its arena
+    // still exists.
     void use_workspace(WorkspaceArena& work, WorkspaceArena* residual_work = nullptr) noexcept {
+        interleave_reset();
         work_          = &work;
         residual_work_ = residual_work;
     }
@@ -540,13 +544,44 @@ public:
     // The next prefill calls' CPU share (ForwardBatch::cpu_share) takes every miss of at most 8
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).
     void set_prefill_cpu_all(bool all) noexcept { prefill_cpu_all_ = all; }
+    // How a wide call whose layers hand the peer their experts runs them (NINFER_PEER_PREFILL_INTERLEAVE's 0, 1, 2):
+    //   Off       whole: each layer's mixer, then its MoE beside the peer's leg (the peer waits for the mixer, this
+    //             GPU for the peer's sums);
+    //   Overlap   in two halves of its columns (interleave_split) whose layers alternate half a layer apart: while the
+    //             peer computes one half's experts of a layer, this GPU runs the other half's mixer and experts, so
+    //             the two cards work at the same time instead of in turn. The peer service holds two calls in flight
+    //             (PeerMissService::Options::wide_depth 2);
+    //   Sequence  the same halves, each layer's two one after the other: the same work and the same bits as Overlap
+    //             without its overlap (its reference, and the cost of the halves alone).
+    // Each half's layer reads what the other's left as a call of its columns alone would (the first half's KV, GDN and
+    // PLE states, pooled keys and tail before the second's, layer by layer), so halves are the call's columns run as
+    // two consecutive calls. A call runs whole when it is not a plain streamed prompt call with the peer (a tap,
+    // verification, segments, vision, LoRA or drafter taps) or interleave_split leaves it whole.
+    enum class PeerInterleave : std::uint8_t { Off, Overlap, Sequence };
     // The next calls' layers hand ForwardExperts::peer_prefill the experts their stream leaves out (only streamed
     // calls of more than ops::kMoeRouteDispatchColumns columns, with no CPU channel; ignored without the entry), and
-    // `resident_percent` of their resident work besides (ops::moe_peer_split's; NINFER_PEER_PREFILL_RESIDENT).
-    void set_peer_prefill(bool on, std::int32_t resident_percent = 0) noexcept {
+    // `resident_percent` of their resident work besides (ops::moe_peer_split's; NINFER_PEER_PREFILL_RESIDENT), in
+    // halves as `interleave` says.
+    void set_peer_prefill(bool on, std::int32_t resident_percent = 0,
+                          PeerInterleave interleave = PeerInterleave::Off) noexcept {
         peer_prefill_on_       = on;
         peer_prefill_resident_ = on ? resident_percent : 0;
+        peer_interleave_       = on ? interleave : PeerInterleave::Off;
     }
+    // The columns of an interleaved call's first half: half the call's, rounded up to whole 64-column chunks (the GDN
+    // recurrence's), when each half has at least kInterleaveMinColumns columns and the second starts a pooled block
+    // or more into the call (its block start is then one of the call's RoPE positions); 0: a call of `columns`
+    // columns runs whole.
+    static constexpr std::int32_t kInterleaveMinColumns = 256;
+    [[nodiscard]] std::int32_t interleave_split(std::int32_t columns) const noexcept;
+    // The workspace an interleaved call of `columns` columns takes (call_workspace_bytes when interleave_split leaves
+    // it whole): its residual (unless `residual_outside`), each half's RoPE words and block start, and each half's
+    // own arena, call_workspace_bytes of its columns with the residual outside. The halves' arenas are released
+    // before the call's head, whose final mix and drafter cells take far less than they did.
+    [[nodiscard]] std::size_t interleave_workspace_bytes(std::int32_t columns, std::uint32_t max_visible_keys,
+                                                         DeviceExecutionView execution, bool residual_outside) const;
+    // The calls every Forward of this process has run in interleaved halves (tests).
+    [[nodiscard]] static std::uint64_t process_interleaved_calls() noexcept;
     // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
     void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
@@ -654,6 +689,76 @@ private:
     private:
         Forward& forward_;
     };
+    // A layer's wide call on the peer (ForwardExperts::peer_prefill), given up when the layer throws before joining
+    // it: the service then copies nothing more into the layer's exchange, which the arena hands out again.
+    class PeerLeg {
+    public:
+        explicit PeerLeg(ops::offloaded_moe::PeerMissService& service) : service_(&service) {}
+        ~PeerLeg() {
+            if (service_ != nullptr) { service_->wide_abandon(); }
+        }
+        PeerLeg(const PeerLeg&)            = delete;
+        PeerLeg& operator=(const PeerLeg&) = delete;
+        // The peer's sums: `stream` waits for them; a failed or late call throws (and is given up).
+        void join(cudaStream_t stream) {
+            service_->wide_join(stream);
+            service_ = nullptr;
+        }
+
+    private:
+        ops::offloaded_moe::PeerMissService* service_ = nullptr;
+    };
+    // ForwardOptions::hc_fused_read's view of a routed-expert block's input: the mixer's output and
+    // inject, the routing and dispatch, and the A8 planes of x, all in the call's workspace.
+    struct MoeRead {
+        Tensor x;
+        Tensor inject;
+        ops::MoeRouting routing;
+        ops::MoeDispatch dispatch;
+        ops::MoeA8Input cast;
+        bool forked = false; // the side stream's fork event is recorded after x
+    };
+    // A routed-expert block from its experts' launch to its combine (moe_start, then moe_finish; moe() runs both at
+    // once): what the CPU's wait, the peer's placement, the LoRA ablation and the combine read, and the peer's leg
+    // while its sums are out.
+    struct MoePending {
+        std::uint32_t layer = 0;
+        std::int32_t top_k  = 0;
+        Tensor x, shared, outputs;
+        ops::MoeRouting routing;
+        ops::MoeDispatch dispatch;
+        ops::MoeExpertSource source;
+        DeviceSpan expert_ws;
+        std::int32_t max_jobs = 0;
+        bool cpu              = false;
+        ops::MoePeerSplit peer_split;
+        Tensor exchange;
+        std::optional<PeerLeg> peer_leg;
+        const Tensor* inject = nullptr;
+        Tensor* residual     = nullptr;
+        const Tensor* y_out  = nullptr;
+    };
+    // A block's feed-forward from its input to its MoE's combine (feed_forward_start, feed_forward_finish;
+    // feed_forward runs both): the fused read's tensors, the input xm and output ym, and the MoE between its parts.
+    struct FeedForwardPending {
+        std::optional<MoeRead> read;
+        Tensor xm, ym;
+        std::optional<MoePending> moe;
+    };
+    // A layer from its start to its MoE's combine (layer_start, layer_finish; layer() runs both at once): its
+    // workspace scope and LoRA selection, the mixer's inject and output, and its feed-forward.
+    struct LayerPending {
+        std::optional<WorkspaceArena::Scope> scope;
+        std::optional<LoraLayerScope> lora;
+        Tensor inject, y;
+        FeedForwardPending ff;
+    };
+    // layer(): the PLE, the mixer, and the feed-forward up to the MoE's experts (with the peer: its leg submitted).
+    void layer_start(LayerPending& pending, std::uint32_t layer, const ForwardBatch& batch, Tensor& residual,
+                     const ForwardTap* tap);
+    // layer(): the rest, from the MoE's waits (the CPU's, the peer's sums) through the combine, steering and taps.
+    void layer_finish(LayerPending& pending, std::uint32_t layer, const ForwardBatch& batch, Tensor& residual,
+                      const ForwardTap* tap);
     // Adds the selected adapter's mixer-output update to `y` from the projection's input `x`.
     void adapt_mixer_output(const Tensor& x, Tensor& y);
     void ple(const PleParameters& p, Tensor& residual, const ForwardBatch& batch);
@@ -674,16 +779,6 @@ private:
                                  const ForwardRowsVerifyBatch& batch);
     // With `inject_y`: hyper_connection_inject(*inject_y, *inject, residual) first, in the same Op where it can.
     Tensor mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, const Tensor* inject_y = nullptr);
-    // ForwardOptions::hc_fused_read's view of a routed-expert block's input: the mixer's output and
-    // inject, the routing and dispatch, and the A8 planes of x, all in the call's workspace.
-    struct MoeRead {
-        Tensor x;
-        Tensor inject;
-        ops::MoeRouting routing;
-        ops::MoeDispatch dispatch;
-        ops::MoeA8Input cast;
-        bool forked = false; // the side stream's fork event is recorded after x
-    };
     // Whether a routed-expert block's input of T columns read by `mixer` takes the fused read.
     [[nodiscard]] bool fused_read(const HyperConnectionParameters& mixer, std::int32_t T) const noexcept;
     // The fused read: `y` and `inject` (the attention block's output and inject) applied to
@@ -710,6 +805,12 @@ private:
     std::pair<Tensor, Tensor> feed_forward(const BlockParameters& block, std::uint32_t layer, const Tensor& y,
                                            Tensor& inject, Tensor& residual, Tensor* route_tap,
                                            const std::vector<ops::MoeCpuChannel>* cpu);
+    // feed_forward in two parts around the MoE's waits: `pending` keeps what the second reads, and `y`, `inject` and
+    // `residual` must outlive it.
+    void feed_forward_start(FeedForwardPending& pending, const BlockParameters& block, std::uint32_t layer,
+                            const Tensor& y, Tensor& inject, Tensor& residual, Tensor* route_tap,
+                            const std::vector<ops::MoeCpuChannel>* cpu);
+    void feed_forward_finish(FeedForwardPending& pending);
     // The dense SwiGLU of x, then R += inject * y.
     Tensor dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Tensor& inject, Tensor& residual);
     // `y_out`: a BF16 [H, T] buffer for the result (feed_forward passes the mixer's output, dead by then);
@@ -717,6 +818,13 @@ private:
     Tensor moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                const std::vector<ops::MoeCpuChannel>* cpu, const MoeRead* read = nullptr,
                const Tensor* inject = nullptr, Tensor* residual = nullptr, const Tensor* y_out = nullptr);
+    // moe() in two parts: the shared expert, the routing (and the peer's split and submit) and the routed experts'
+    // launch; then the waits for the CPU's outputs and the peer's sums, the ablation and the combine. `read`,
+    // `inject`, `residual` and `y_out` must outlive `pending`.
+    void moe_start(MoePending& pending, const MoeParameters& p, const Tensor& x, std::uint32_t layer,
+                   Tensor* route_tap, const std::vector<ops::MoeCpuChannel>* cpu, const MoeRead* read,
+                   const Tensor* inject, Tensor* residual, const Tensor* y_out);
+    Tensor moe_finish(MoePending& pending);
     // The routed experts' workspace of one call: the [E, 2048, 512] shape takes the narrow kernels' alone
     // (ops::moe_experts sends it to moe_experts_narrow at every width), 18 KiB a token where the [E, 2560, 640]
     // layout with its wide route's planes is 27.
@@ -775,7 +883,35 @@ private:
     bool prefill_cpu_all_ = false;
     bool peer_prefill_on_ = false;               // set_peer_prefill
     std::int32_t peer_prefill_resident_ = 0;
+    PeerInterleave peer_interleave_     = PeerInterleave::Off;
     std::vector<std::int32_t> peer_candidates_; // scratch: a layer's experts the peer may be handed
+    // An interleaved call's half (set_peer_prefill's interleave): its first column, whether it is the second, its
+    // batch (the call's inputs sliced to its columns, with its own RoPE words and block start), its columns of the
+    // call's residual, its own arena (carved from the call's), and the layer it left between its parts.
+    struct InterleaveHalf {
+        std::int32_t column = 0;
+        bool last           = false;
+        ForwardBatch batch;
+        Tensor residual;
+        std::unique_ptr<WorkspaceArena> work;
+        std::uint32_t layer = 0;
+        std::optional<LayerPending> pending;
+    };
+    // Whether a call of `batch` (with `tap`) runs in interleaved halves.
+    [[nodiscard]] bool interleaves(const ForwardBatch& batch, const ForwardTap* tap) const noexcept;
+    // Sets the halves up in the call's arena (work_), after its residual.
+    void interleave_begin(const ForwardBatch& batch);
+    // Layers [begin, end) of both halves, as peer_interleave_ orders them; at the last layer every half ends.
+    void interleave_layers(std::uint32_t begin, std::uint32_t end);
+    // One half's layer up to its MoE's waits, and the rest (nothing when the half has no layer pending).
+    void interleave_start(InterleaveHalf& half, std::uint32_t layer);
+    void interleave_finish(InterleaveHalf& half);
+    // Drops the halves (a pending peer leg is given up), and gives the call's arena back what they took.
+    void interleave_reset() noexcept;
+    std::array<InterleaveHalf, 2> halves_;
+    std::optional<WorkspaceArena::Scope> interleave_scope_; // the halves' share of the call's arena
+    WorkspaceArena* interleave_work_ = nullptr; // the call's arena while it runs in halves (null: it does not)
+    const InterleaveHalf* half_      = nullptr; // the half whose layer part runs (moe_start: its route log, the ring)
     std::optional<ForwardMtp> mtp_;
     std::unique_ptr<SideStream> side_; // set with ForwardOptions::shared_expert_stream
     // ForwardOptions::hot_embedding_rows and its planes (0: parameters_.token_embedding).

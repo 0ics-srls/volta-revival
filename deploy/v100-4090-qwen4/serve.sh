@@ -35,6 +35,9 @@
 #   NINFER_PEER_PREFILL_RESIDENT  with it, 0-100 (default 0): the percent of each wide call's work on experts the
 #                         primary holds that the peer takes as well (whole experts, the busiest first); the peer loads
 #                         those records too, from RAM or from the primary's VRAM, within its cache
+#   NINFER_PEER_PREFILL_INTERLEAVE  with it, 1 runs each wide call in two halves whose layers alternate, so the
+#                         primary computes one half while the peer computes the other's experts; 2 runs the same
+#                         halves one after the other (the same results, without the overlap); 0 (default) whole calls
 #   NINFER_HOST           listen address (default 127.0.0.1); NINFER_PORT (default 8080)
 #   NINFER_API_KEY        bearer key; required when NINFER_HOST is not a loopback address
 #   NINFER_ALLOWED_HOST   an extra host name clients may use in the Host header

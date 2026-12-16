@@ -37,6 +37,7 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <cstdlib>
 #include <cmath>
@@ -167,25 +168,7 @@ GdnQk gdn_qk(const Tensor& q, const Tensor& k, std::int32_t D, std::int32_t Hk, 
     return out;
 }
 
-// A layer's wide call on the peer (ForwardExperts::peer_prefill), given up when the layer throws before joining it:
-// the service then copies nothing more into the layer's exchange, which the arena hands out again.
-class PeerLeg {
-public:
-    explicit PeerLeg(ops::offloaded_moe::PeerMissService& service) : service_(&service) {}
-    ~PeerLeg() {
-        if (service_ != nullptr) { service_->wide_abandon(); }
-    }
-    PeerLeg(const PeerLeg&)            = delete;
-    PeerLeg& operator=(const PeerLeg&) = delete;
-    // The peer's sums: `stream` waits for them; a failed or late call throws (and is given up).
-    void join(cudaStream_t stream) {
-        service_->wide_join(stream);
-        service_ = nullptr;
-    }
-
-private:
-    ops::offloaded_moe::PeerMissService* service_ = nullptr;
-};
+std::atomic<std::uint64_t> g_interleaved_calls{0}; // Forward::process_interleaved_calls
 
 // ForwardExperts::cpu and prefill_cpu: each none, or one channel per layer with the error word their
 // waits report to.
@@ -819,6 +802,29 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
     return std::min(bound, r.peak);
 }
 
+std::int32_t Forward::interleave_split(std::int32_t columns) const noexcept {
+    const std::int32_t first = (columns / 2 + 63) / 64 * 64;
+    const auto least = std::max(kInterleaveMinColumns, static_cast<std::int32_t>(config_.qsa.compress_ratio));
+    return first >= least && columns - first >= kInterleaveMinColumns ? first : 0;
+}
+
+std::size_t Forward::interleave_workspace_bytes(std::int32_t columns, std::uint32_t max_visible_keys,
+                                                DeviceExecutionView execution, bool residual_outside) const {
+    const std::int32_t first = interleave_split(columns);
+    if (first == 0) { return call_workspace_bytes(columns, max_visible_keys, execution, residual_outside); }
+    const auto up     = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    std::size_t bytes = residual_outside ? 0
+                                         : up(static_cast<std::size_t>(config_.residual_width()) *
+                                              static_cast<std::size_t>(columns) * 2);
+    for (const std::int32_t w : {first, columns - first}) {
+        bytes += up(12 * static_cast<std::size_t>(w)) + up(12) +
+                 up(call_workspace_bytes(w, max_visible_keys, execution, /*residual_outside=*/true));
+    }
+    return bytes;
+}
+
+std::uint64_t Forward::process_interleaved_calls() noexcept { return g_interleaved_calls.load(std::memory_order_relaxed); }
+
 std::size_t Forward::max_shared_expert_scratch_bytes(std::int32_t columns) const {
     std::size_t bytes = 0;
     for (const auto& block : parameters_.layers) {
@@ -885,6 +891,7 @@ void Forward::run_front(const ForwardBatch& batch, std::uint32_t end, const Forw
         batch.block_start_rope.ne[0] != 3 || end > rows_layer()) {
         throw std::invalid_argument("Qwen4Exp forward: batch geometry is invalid");
     }
+    interleave_reset(); // an interleaved call a failure left between its parts
     work_->reset();
     if (residual_outside(residual_work_, T)) {
         residual_work_->reset();
@@ -923,6 +930,11 @@ void Forward::run_front(const ForwardBatch& batch, std::uint32_t end, const Forw
         }
         ops::hyper_connection_expand(x0, dim(config_.hc.streams), residual_, s);
     }
+    if (interleaves(batch, tap)) {
+        interleave_begin(batch);
+        interleave_layers(0, end);
+        return;
+    }
     layers(0, end, batch, tap);
 }
 
@@ -943,7 +955,13 @@ void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& l
         logits.ne[0] != dim(config_.vocab_size) || logits.ne[1] != batch.logit_columns.ne[0]) {
         throw std::invalid_argument("Qwen4Exp forward: the back part needs its front's batch and FP32 logits");
     }
-    layers(begin, config_.num_hidden_layers, batch, tap);
+    if (interleave_work_ != nullptr) {
+        // The halves' last layers end, and their arenas go back to the call's for the head.
+        interleave_layers(begin, config_.num_hidden_layers);
+        interleave_reset();
+    } else {
+        layers(begin, config_.num_hidden_layers, batch, tap);
+    }
     Tensor& residual = residual_;
     if (batch.residual_out.data != nullptr) {
         if (batch.residual_out.bytes() != residual.bytes()) {
@@ -965,40 +983,169 @@ void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& l
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
+    LayerPending pending;
+    layer_start(pending, layer, batch, residual, tap);
+    layer_finish(pending, layer, batch, residual, tap);
+}
+
+void Forward::layer_start(LayerPending& pending, std::uint32_t layer, const ForwardBatch& batch, Tensor& residual,
+                          const ForwardTap* tap) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = batch.ids.ne[0];
     const auto& block    = parameters_.layers[layer];
-    auto scope           = work_->scope();
-    const LoraLayerScope lora(*this, layer, batch.lora, T);
+    pending.scope.emplace(work_->scope());
+    pending.lora.emplace(*this, layer, batch.lora, T);
     if (block.ple) { ple(*block.ple, residual, batch); }
-    Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
+    pending.inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
     // The mixer's output is allocated before its input and its temporaries, so that those are released before the
     // feed-forward allocates: at prefill widths they were 60 KiB a token of the 161 a wide call's workspace peaked
     // at (in the MoE), and a call's width is what the free VRAM holds of it.
-    Tensor y = work_->alloc(DType::BF16, {dim(config_.hidden_size), T});
+    pending.y = work_->alloc(DType::BF16, {dim(config_.hidden_size), T});
     {
         auto mixer = work_->scope();
-        Tensor xa  = mix(block.attn_hc, residual, &inject);
+        Tensor xa  = mix(block.attn_hc, residual, &pending.inject);
         drafter_tap(layer, xa);
         const std::uint32_t compact = config_.compact_layer_indices[layer];
         if (config_.layer_types[layer] == MixerKind::Gdn) {
-            gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch, y);
+            gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch, pending.y);
         } else {
-            attention(std::get<AttentionParameters>(block.mixer), xa, compact, batch, y);
+            attention(std::get<AttentionParameters>(block.mixer), xa, compact, batch, pending.y);
         }
         if (tap != nullptr) {
             copy_tap(tap->mixer_inputs, layer, xa, s);
-            copy_tap(tap->mixer_outputs, layer, y, s);
+            copy_tap(tap->mixer_outputs, layer, pending.y, s);
         }
     }
     Tensor* route_tap = tap != nullptr && tap->routes != nullptr && block.moe ? &tap->routes->at(layer) : nullptr;
-    const auto [xm, ym] = feed_forward(block, layer, y, inject, residual, route_tap, cpu_channels(batch));
+    feed_forward_start(pending.ff, block, layer, pending.y, pending.inject, residual, route_tap, cpu_channels(batch));
+}
+
+void Forward::layer_finish(LayerPending& pending, std::uint32_t layer, const ForwardBatch& batch, Tensor& residual,
+                           const ForwardTap* tap) {
+    const cudaStream_t s = device_.stream;
+    feed_forward_finish(pending.ff);
     steer(layer, residual, batch.steer);
     if (tap != nullptr) {
-        copy_tap(tap->moe_inputs, layer, xm, s);
-        copy_tap(tap->moe_outputs, layer, ym, s);
+        copy_tap(tap->moe_inputs, layer, pending.ff.xm, s);
+        copy_tap(tap->moe_outputs, layer, pending.ff.ym, s);
         copy_tap(tap->residuals, layer, residual, s);
     }
+}
+
+bool Forward::interleaves(const ForwardBatch& batch, const ForwardTap* tap) const noexcept {
+    const std::int32_t T = batch.ids.ne[0];
+    return peer_interleave_ != PeerInterleave::Off && peer_prefill_on_ && experts_.peer_prefill != nullptr &&
+           experts_.stream != nullptr && experts_.stream->active() && interleave_split(T) > 0 &&
+           batch.positions_end >= static_cast<std::uint32_t>(T) && tap == nullptr && batch.verify == nullptr &&
+           !batch.cpu_share && !batch.cpu_decode && batch.segments.empty() && batch.vision == nullptr &&
+           batch.lora.data == nullptr && drafter_taps_ == nullptr;
+}
+
+void Forward::interleave_begin(const ForwardBatch& batch) {
+    const cudaStream_t s = device_.stream;
+    const std::int32_t T = batch.ids.ne[0], first = interleave_split(T);
+    // positions_end - T: the call's first position (stage_inputs writes begin .. begin + T - 1).
+    const std::int32_t begin = static_cast<std::int32_t>(batch.positions_end) - T;
+    const auto ratio         = static_cast<std::int32_t>(config_.qsa.compress_ratio);
+    const auto* rope         = static_cast<const std::int32_t*>(batch.rope_positions.data);
+    interleave_work_         = work_;
+    interleave_scope_.emplace(work_->scope());
+    for (std::size_t h = 0; h < halves_.size(); ++h) {
+        InterleaveHalf& half = halves_[h];
+        const std::int32_t c = h == 0 ? 0 : first, w = h == 0 ? first : T - first;
+        half.column          = c;
+        half.last            = h + 1 == halves_.size();
+        half.residual        = residual_.slice(1, c, w);
+        ForwardBatch& b      = half.batch;
+        b                    = ForwardBatch{};
+        b.ids                = batch.ids.slice(0, c, w);
+        b.positions          = batch.positions.slice(0, c, w);
+        if (batch.ngram_rows.data != nullptr && batch.ngram_rows.ne[2] == T) { // none without a PLE layer
+            b.ngram_rows = batch.ngram_rows.slice(2, c, w);
+        }
+        b.logit_columns      = batch.logit_columns;
+        b.positions_end      = static_cast<std::uint32_t>(begin + c + w);
+        if (batch.steer.data != nullptr) { b.steer = batch.steer.slice(0, c, w); }
+        // The call's RoPE words are axis-major [T, 3]: a column range of them is not contiguous.
+        b.rope_positions = work_->alloc(DType::I32, {w, 3});
+        CUDA_CHECK(cudaMemcpy2DAsync(b.rope_positions.data, 4ULL * w, rope + c, 4ULL * T, 4ULL * w, 3,
+                                     cudaMemcpyDeviceToDevice, s));
+        if (h == 0) {
+            b.block_start_rope = batch.block_start_rope;
+        } else {
+            // The RoPE position of the first token of the pooled block that holds the half's first position (the
+            // Program's block_start_rope of a call starting there): a column of this call, as the half starts a
+            // pooled block or more into it (interleave_split).
+            const std::int32_t start = (begin + c) / ratio * ratio - begin;
+            b.block_start_rope       = work_->alloc(DType::I32, {3});
+            CUDA_CHECK(cudaMemcpy2DAsync(b.block_start_rope.data, 4, rope + start, 4ULL * T, 4, 3,
+                                         cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    // Each half's arena: what a call of its columns takes with the residual outside (interleave_workspace_bytes).
+    for (InterleaveHalf& half : halves_) {
+        const std::int32_t w = half.residual.ne[1];
+        half.work            = std::make_unique<WorkspaceArena>(work_->alloc_bytes(
+            call_workspace_bytes(w, kv_.max_visible_keys, device_.execution_view(), /*residual_outside=*/true)));
+    }
+    g_interleaved_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Forward::interleave_layers(std::uint32_t begin, std::uint32_t end) {
+    std::uint32_t at = begin;
+    try {
+        for (; at < end; ++at) {
+            for (InterleaveHalf& half : halves_) {
+                // Overlap: a half's previous layer ends (the peer's sums placed, the combine) just before its next
+                // starts, so the other half's layer runs on this GPU while the peer computes this half's experts.
+                if (peer_interleave_ == PeerInterleave::Overlap) { interleave_finish(half); }
+                interleave_start(half, at);
+                if (peer_interleave_ != PeerInterleave::Overlap) { interleave_finish(half); }
+            }
+        }
+        if (end == config_.num_hidden_layers) {
+            for (InterleaveHalf& half : halves_) { interleave_finish(half); }
+        }
+    } catch (const std::exception& error) {
+        interleave_reset();
+        throw std::runtime_error("qwen4_exp/layers/" + std::to_string(at) + " (interleaved halves): " + error.what());
+    } catch (...) {
+        interleave_reset();
+        throw;
+    }
+}
+
+void Forward::interleave_start(InterleaveHalf& half, std::uint32_t layer) {
+    half_      = &half;
+    work_      = half.work.get();
+    half.layer = layer;
+    half.pending.emplace();
+    layer_start(*half.pending, layer, half.batch, half.residual, nullptr);
+    half_ = nullptr;
+    work_ = interleave_work_;
+}
+
+void Forward::interleave_finish(InterleaveHalf& half) {
+    if (!half.pending) { return; }
+    half_ = &half;
+    work_ = half.work.get();
+    layer_finish(*half.pending, half.layer, half.batch, half.residual, nullptr);
+    half.pending.reset();
+    half_ = nullptr;
+    work_ = interleave_work_;
+}
+
+void Forward::interleave_reset() noexcept {
+    for (InterleaveHalf& half : halves_) { half.pending.reset(); } // a peer leg still out is given up
+    for (InterleaveHalf& half : halves_) {
+        half.work.reset();
+        half.batch    = ForwardBatch{};
+        half.residual = Tensor{};
+    }
+    if (interleave_work_ != nullptr) { work_ = interleave_work_; }
+    interleave_work_ = nullptr;
+    interleave_scope_.reset();
+    half_ = nullptr;
 }
 
 Forward::LoraLayerScope::LoraLayerScope(Forward& forward, std::uint32_t layer, const Tensor& select,
@@ -1405,20 +1552,37 @@ const std::vector<ops::MoeCpuChannel>* Forward::cpu_channels(const ForwardBatch&
 std::pair<Tensor, Tensor> Forward::feed_forward(const BlockParameters& block, std::uint32_t layer, const Tensor& y,
                                                 Tensor& inject, Tensor& residual, Tensor* route_tap,
                                                 const std::vector<ops::MoeCpuChannel>* cpu) {
+    FeedForwardPending pending;
+    feed_forward_start(pending, block, layer, y, inject, residual, route_tap, cpu);
+    feed_forward_finish(pending);
+    return {pending.xm, pending.ym};
+}
+
+void Forward::feed_forward_start(FeedForwardPending& pending, const BlockParameters& block, std::uint32_t layer,
+                                 const Tensor& y, Tensor& inject, Tensor& residual, Tensor* route_tap,
+                                 const std::vector<ops::MoeCpuChannel>* cpu) {
     const std::int32_t T = residual.ne[1];
     if (block.moe && fused_read(block.mlp_hc, T)) {
-        const MoeRead read = read_moe(block.mlp_hc, block.moe->router, block.moe->shared_score, residual, y, inject,
-                                      route_log(layer, static_cast<std::size_t>(config_.moe->top_k) * T));
-        Tensor ym = moe(*block.moe, read.x, layer, route_tap, cpu, &read, &read.inject, &residual);
-        return {read.x, ym};
+        pending.read.emplace(read_moe(block.mlp_hc, block.moe->router, block.moe->shared_score, residual, y, inject,
+                                      route_log(layer, static_cast<std::size_t>(config_.moe->top_k) * T)));
+        pending.xm = pending.read->x;
+        moe_start(pending.moe.emplace(), *block.moe, pending.read->x, layer, route_tap, cpu, &*pending.read,
+                  &pending.read->inject, &residual, nullptr);
+        return;
     }
     // The inject of the mixer's output and the feed-forward's mix, one Op: at prefill widths it reads the residual
     // once for both.
-    Tensor xm = mix(block.mlp_hc, residual, &inject, &y);
+    pending.xm = mix(block.mlp_hc, residual, &inject, &y);
     // The mixer's output is in the residual now: the MoE's result takes its place.
-    Tensor ym = block.moe ? moe(*block.moe, xm, layer, route_tap, cpu, nullptr, &inject, &residual, &y)
-                          : dense_ffn(*block.dense, xm, inject, residual);
-    return {xm, ym};
+    if (block.moe) {
+        moe_start(pending.moe.emplace(), *block.moe, pending.xm, layer, route_tap, cpu, nullptr, &inject, &residual, &y);
+    } else {
+        pending.ym = dense_ffn(*block.dense, pending.xm, inject, residual);
+    }
+}
+
+void Forward::feed_forward_finish(FeedForwardPending& pending) {
+    if (pending.moe) { pending.ym = moe_finish(*pending.moe); }
 }
 
 Tensor Forward::dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Tensor& inject, Tensor& residual) {
@@ -1443,10 +1607,24 @@ std::size_t Forward::experts_workspace_bytes(std::int32_t hidden, std::int32_t m
 Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                     const std::vector<ops::MoeCpuChannel>* cpu_leg, const MoeRead* read, const Tensor* inject,
                     Tensor* residual, const Tensor* y_out) {
+    MoePending pending;
+    moe_start(pending, p, x, layer, route_tap, cpu_leg, read, inject, residual, y_out);
+    return moe_finish(pending);
+}
+
+void Forward::moe_start(MoePending& pending, const MoeParameters& p, const Tensor& x, std::uint32_t layer,
+                        Tensor* route_tap, const std::vector<ops::MoeCpuChannel>* cpu_leg, const MoeRead* read,
+                        const Tensor* inject, Tensor* residual, const Tensor* y_out) {
     const cudaStream_t s = device_.stream;
     const auto& m        = *config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
     const std::int32_t I = dim(m.shared_intermediate);
+    pending.layer        = layer;
+    pending.top_k        = K;
+    pending.x            = x;
+    pending.inject       = inject;
+    pending.residual     = residual;
+    pending.y_out        = y_out;
     // The selected sequences' LoRA on the shared expert's down projection (none in the drafter,
     // which calls shared_expert itself).
     std::optional<SharedLora> shared_lora_value;
@@ -1457,7 +1635,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // With the side stream the shared expert is enqueued first, beside everything below: its tensors
     // and the carve its Linears take scratch from are allocated before the routed experts' and stay
     // live until the join, so neither stream reuses memory the other may still be reading.
-    Tensor shared;
+    Tensor& shared = pending.shared;
     std::optional<SideFork> fork;
     if (side_) {
         // After the fused read the side stream waits for x alone (the fork event the read recorded).
@@ -1465,8 +1643,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         WorkspaceArena scratch(work_->alloc_bytes(shared_expert_scratch_bytes(p, T, T)));
         shared = shared_expert(p, x, I, H, *work_, scratch, side_->stream, ggml_decode_mma_, shared_lora);
     }
-    ops::MoeRouting routing;
-    ops::MoeDispatch dispatch;
+    ops::MoeRouting& routing   = pending.routing;
+    ops::MoeDispatch& dispatch = pending.dispatch;
     const auto copy_route_tap = [&] {
         if (route_tap != nullptr &&
             cudaMemcpyAsync(route_tap->data, routing.ids.data, routing.ids.bytes(), cudaMemcpyDeviceToDevice, s) !=
@@ -1475,16 +1653,16 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         }
     };
     ops::MoeA8Input fused_precast{};
-    const bool cpu = cpu_leg != nullptr && !cpu_leg->empty();
+    pending.cpu    = cpu_leg != nullptr && !cpu_leg->empty();
+    const bool cpu = pending.cpu;
     ExpertStream* stream = experts_.stream != nullptr && experts_.stream->active() ? experts_.stream : nullptr;
     // set_peer_prefill: the experts this streamed call neither holds nor streams (-1 in the stream's table) are the
     // peer's. Their columns go out right after the routing, and the peer computes them beside everything this GPU
     // does in the layer; its sums join the outputs before the combine.
     const bool peer = peer_prefill_on_ && experts_.peer_prefill != nullptr && stream != nullptr && read == nullptr &&
                       !cpu && T > ops::kMoeRouteDispatchColumns;
-    ops::MoePeerSplit peer_split;
-    Tensor exchange;
-    std::optional<PeerLeg> peer_leg;
+    ops::MoePeerSplit& peer_split = pending.peer_split;
+    Tensor& exchange              = pending.exchange;
     if (read != nullptr) {
         // ForwardOptions::hc_fused_read: routed and dispatched (and logged) by the read.
         routing  = read->routing;
@@ -1501,8 +1679,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             ops::moe_route(logits, K, routing, s);
             copy_route_tap();
         }
-        // The dispatch writes the raw ids to the route log (same layout as routing.ids).
-        std::int32_t* const log         = route_log(layer, static_cast<std::size_t>(K) * T);
+        // The dispatch writes the raw ids to the route log (same layout as routing.ids); an interleaved half's go to
+        // its columns of the call's.
+        const std::int32_t logged = half_ != nullptr ? half_->column : 0;
+        std::int32_t* log         = route_log(layer, static_cast<std::size_t>(K) * (logged + T));
+        if (log != nullptr) { log += static_cast<std::size_t>(K) * logged; }
         const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
         dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
         if (peer) {
@@ -1532,7 +1713,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                  .frame_base   = experts_.frame_base,
                  .frame_stride = experts_.frame_stride != 0 ? experts_.frame_stride : p.bank->record_stride},
                 s);
-            peer_leg.emplace(*experts_.peer_prefill);
+            pending.peer_leg.emplace(*experts_.peer_prefill);
             ops::moe_dispatch(routing, E, dispatch, nullptr, s);
         } else if (moe_fused_route_) {
             // ForwardOptions::moe_fused_route: one launch for a call of at most 16 columns, the two Ops
@@ -1557,16 +1738,17 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             ops::moe_dispatch(routing, E, dispatch, log, s);
         }
     }
-    ops::MoeExpertSource source{.format        = p.bank->format,
-                                .frame_base    = experts_.frame_base,
-                                .frames        = experts_.frames.at(layer),
-                                .host_records  = p.bank->device_records,
-                                .record_stride = p.bank->record_stride,
-                                .frame_stride  = experts_.frame_stride,
-                                .error         = experts_.error,
-                                .staging_base  = experts_.staging_base,
-                                .staging_slots = experts_.staging_slots,
-                                .zero_copy_misses = experts_.zero_copy_misses};
+    ops::MoeExpertSource& source = pending.source;
+    source = ops::MoeExpertSource{.format        = p.bank->format,
+                                  .frame_base    = experts_.frame_base,
+                                  .frames        = experts_.frames.at(layer),
+                                  .host_records  = p.bank->device_records,
+                                  .record_stride = p.bank->record_stride,
+                                  .frame_stride  = experts_.frame_stride,
+                                  .error         = experts_.error,
+                                  .staging_base  = experts_.staging_base,
+                                  .staging_slots = experts_.staging_slots,
+                                  .zero_copy_misses = experts_.zero_copy_misses};
     source.precast_input   = moe_precast_input_;
     source.gate_up_variant = gate_up_variant(moe_gate_up_registers_);
     if (!experts_.host_slots.empty()) { ops::set_host_slots(source, experts_.host_slots.at(layer)); }
@@ -1607,35 +1789,48 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         }
         stream->before_experts(layer, s);
     }
-    Tensor outputs              = work_->alloc(DType::BF16, {H, K * T});
-    const std::int32_t max_jobs = std::min(E, K * T);
+    pending.outputs = work_->alloc(DType::BF16, {H, K * T});
+    pending.max_jobs = std::min(E, K * T);
     const ops::MoeA8Input a8_in = read != nullptr ? read->cast : fused_precast;
     const bool ws_precast       = moe_precast_input_ && a8_in.codes == nullptr;
-    const DeviceSpan expert_ws = work_->alloc_bytes(experts_workspace_bytes(H, max_jobs, K * T, T, ws_precast));
-    ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/!cpu, a8_in);
-    if (stream != nullptr) { stream->after_experts(layer, s); }
+    pending.expert_ws = work_->alloc_bytes(experts_workspace_bytes(H, pending.max_jobs, K * T, T, ws_precast));
+    ops::moe_experts(x, dispatch, source, K, pending.max_jobs, pending.expert_ws.data, pending.outputs, s,
+                     /*wait_for_cpu=*/!cpu, a8_in);
+    // An interleaved call's first half leaves the layer's ring to its second, whose experts follow on the stream.
+    if (stream != nullptr && (half_ == nullptr || half_->last)) { stream->after_experts(layer, s); }
 
     if (fork) {
         fork->join();
     } else {
         shared = shared_expert(p, x, I, H, *work_, *work_, s, ggml_decode_mma_, shared_lora);
     }
+}
+
+Tensor Forward::moe_finish(MoePending& pending) {
+    const cudaStream_t s = device_.stream;
+    const std::int32_t T = pending.x.ne[1], H = dim(config_.hidden_size), K = pending.top_k;
     // The CPU's outputs, before the combine reads them (the experts' workspace is still reserved: it
     // was allocated before the shared expert's tensors and the scope ends with the layer).
-    if (cpu) { ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s); }
+    if (pending.cpu) {
+        ops::moe_experts_cpu_wait(pending.x, pending.dispatch, pending.source, pending.max_jobs,
+                                  pending.expert_ws.data, pending.outputs, s);
+    }
     // The peer's sums: this thread waits for the peer (the device has the layer's work queued meanwhile), then the
     // stream waits for their copy into the exchange and places them in the outputs.
-    if (peer) {
-        peer_leg->join(s);
-        ops::moe_peer_place(peer_split, exchange, K, outputs, s);
+    if (pending.peer_leg) {
+        pending.peer_leg->join(s);
+        ops::moe_peer_place(pending.peer_split, pending.exchange, K, pending.outputs, s);
     }
     // ForwardOptions::lora: the selected sequences' routed ablation on every routed expert's output.
-    if (lora_ != nullptr && lora_call_.any()) { apply_routed_ablation(*lora_, layer, outputs, K, lora_call_, s); }
-    Tensor y = y_out != nullptr ? *y_out : work_->alloc(DType::BF16, {H, T});
-    if (inject != nullptr && residual != nullptr) {
-        ops::moe_combine_inject(outputs, routing, shared, y, *inject, *residual, s);
+    if (lora_ != nullptr && lora_call_.any()) {
+        apply_routed_ablation(*lora_, pending.layer, pending.outputs, K, lora_call_, s);
+    }
+    Tensor y = pending.y_out != nullptr ? *pending.y_out : work_->alloc(DType::BF16, {H, T});
+    if (pending.inject != nullptr && pending.residual != nullptr) {
+        ops::moe_combine_inject(pending.outputs, pending.routing, pending.shared, y, *pending.inject, *pending.residual,
+                                s);
     } else {
-        ops::moe_combine(outputs, routing, shared, y, s);
+        ops::moe_combine(pending.outputs, pending.routing, pending.shared, y, s);
     }
     return y;
 }
