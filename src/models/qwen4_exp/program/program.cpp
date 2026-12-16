@@ -351,6 +351,10 @@ int peer_prefill_interleave() { return env_whole("NINFER_PEER_PREFILL_INTERLEAVE
 // ready, on its compute stream, instead of loading the call's records ahead from its whole routing (the default, 1);
 // to compare the two.
 bool peer_prefill_routed() { return env_whole("NINFER_PEER_PREFILL_ROUTED", 0, 1, 1) == 1; }
+// NINFER_DECODE_STAGES=1: the decode clock (execution::Forward::set_decode_clock). Each decode or verification round
+// of one sequence, the drafter's calls and the sampling mark their stages on the device stream's clock; the request
+// line then reports them per round. Off (the default) nothing is marked.
+bool decode_stages_requested() { return env_whole("NINFER_DECODE_STAGES", 0, 1, 0) == 1; }
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -1685,6 +1689,11 @@ public:
         forward_ = std::make_unique<execution::Forward>(
             parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts), std::move(drafter),
             forward_options());
+        if (detail::decode_stages_requested()) { // NINFER_DECODE_STAGES=1
+            decode_clock_ = DeviceBuffer(sizeof(std::uint64_t) * (2 * execution::Forward::kStageCount + 1));
+            decode_clock_.fill(0);
+            forward_->set_decode_clock(static_cast<std::uint64_t*>(decode_clock_.p));
+        }
         // --spec dflash2: the drafter, and the taps every forward call writes for it from here on.
         if (options_.dflash2) {
             dflash2_reserve_ = DeviceBuffer();
@@ -3255,6 +3264,7 @@ public:
                 L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
                 L().cache_at_decode     = cache_stats();
                 L().ngram_at_decode     = ngram_counters();
+                start_decode_clock();
             }
             L().history.push_back(pending_token_);
             // The drafter's cell of the round's position, from its exported residual.
@@ -5837,6 +5847,14 @@ private:
     // Samples the next token from the last call's logits (`logits`, or the shared logits16_) at
     // `position` into sampled_, with the row's grammar mask when constrained. Returns whether the
     // grammar has a dead end there.
+    // NINFER_DECODE_STAGES: a request's decode starts (its first token commits): the clock restarts, after the
+    // prompt's calls on the stream.
+    void start_decode_clock() {
+        if (decode_clock_.p == nullptr) { return; }
+        CUDA_CHECK(cudaMemsetAsync(decode_clock_.p, 0, decode_clock_.bytes, device_.stream));
+        decode_served_at_ = miss_service_ ? miss_service_->served_experts() : 0;
+    }
+
     bool sample(std::int32_t position, runtime::TokenMaskProvider* masks, const Tensor* logits = nullptr) {
         ops::SamplingConfig config = L().sampling;
         std::uint32_t dead         = 0;
@@ -5856,6 +5874,7 @@ private:
         ops::sample(logits != nullptr ? *logits : logits16_, sampled_, plan_.token_domain, configs_, sample_position_,
                     ops::kSamplePurposeDecode, *work_, device_.stream);
         CUDA_CHECK(cudaMemcpyAsync(host_token_.data(), sampled_.data, 4, cudaMemcpyDeviceToHost, device_.stream));
+        forward_->decode_mark(execution::Forward::PeerStage::Sample); // NINFER_DECODE_STAGES
         return (dead & 1U) != 0;
     }
 
@@ -6203,6 +6222,7 @@ private:
                 L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
                 L().cache_at_decode     = cache_stats();
                 L().ngram_at_decode     = ngram_counters();
+                start_decode_clock();
             }
             L().history.push_back(round_tokens_[b]);
             // The drafter's cell of the round's position, from the row's exported residual.
@@ -7076,6 +7096,7 @@ private:
             L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
             L().cache_at_decode     = cache_stats();
             L().ngram_at_decode     = ngram_counters();
+            start_decode_clock();
         }
         for (std::int32_t j = 0; j < k; ++j) { L().history.push_back(pending_tokens_[static_cast<std::size_t>(j)]); }
         L().state_tokens += static_cast<std::uint32_t>(k);
@@ -8208,7 +8229,7 @@ private:
                               s(w.join_wait_ns, b.join_wait_ns), s(w.primary_idle_ns, b.primary_idle_ns));
                 // The primary's stages in those calls (Forward::peer_stage_report): a line per call, and their sums.
                 using Forward = execution::Forward;
-                std::array<double, Forward::kPeerStageNames.size()> total{};
+                std::array<double, Forward::kPromptStages> total{};
                 for (const auto& call : forward_->peer_stage_report()) {
                     std::string line = "peer prefill call at " + std::to_string(call.position) + " (" +
                                        std::to_string(call.columns) + " columns), primary stages:";
@@ -8231,12 +8252,53 @@ private:
                 stages += ")";
                 std::snprintf(peer + std::strlen(peer), sizeof(peer) - std::strlen(peer), "%s", stages.c_str());
             }
-            char text[2048];
+            // NINFER_DECODE_STAGES: the decode's rounds on the device clock (ops::stage_clock's slots): each stage's
+            // time per round and in all, the rounds (the marks "between rounds" counts), the tokens per round, and
+            // the misses the CPU or peer channel computed.
+            std::string clock;
+            if (decode_clock_.p != nullptr) {
+                using Forward = execution::Forward;
+                std::vector<std::uint64_t> slots(2 * static_cast<std::size_t>(Forward::kStageCount) + 1);
+                CUDA_CHECK(cudaStreamSynchronize(device_.stream)); // the request's rounds are done
+                decode_clock_.copy_to_host(slots.data(), slots.size() * sizeof(std::uint64_t));
+                const std::uint64_t rounds =
+                    slots[static_cast<std::size_t>(Forward::kStageCount) + static_cast<std::size_t>(Forward::PeerStage::Between)];
+                double total_ms = 0.0;
+                for (int k = 0; k < Forward::kStageCount; ++k) { total_ms += static_cast<double>(slots[static_cast<std::size_t>(k)]) * 1e-6; }
+                char figure[96];
+                std::snprintf(figure, sizeof(figure), "; decode clock: %llu rounds, %.2f tokens a round, %.2f ms a round (",
+                              static_cast<unsigned long long>(rounds),
+                              rounds != 0 ? static_cast<double>(generated) / static_cast<double>(rounds) : 0.0,
+                              rounds != 0 ? total_ms / static_cast<double>(rounds) : 0.0);
+                clock = figure;
+                for (int k = 0; k < Forward::kStageCount; ++k) {
+                    const double ms = static_cast<double>(slots[static_cast<std::size_t>(k)]) * 1e-6;
+                    std::snprintf(figure, sizeof(figure), "%s%s %.3f", k == 0 ? "" : ", ",
+                                  Forward::kPeerStageNames[static_cast<std::size_t>(k)],
+                                  rounds != 0 ? ms / static_cast<double>(rounds) : 0.0);
+                    clock += figure;
+                }
+                std::snprintf(figure, sizeof(figure), "; in all %.2f s); misses by the CPU or peer channel %llu",
+                              total_ms * 1e-3,
+                              static_cast<unsigned long long>(miss_service_ ? miss_service_->served_experts() - decode_served_at_
+                                                                           : 0));
+                clock += figure;
+                // The expert cache's misses of the decode (routed experts it did not hold), per round, and the bytes
+                // of their records a round reads from host memory when the GPU computes them (staging or zero-copy).
+                const auto& banks = parameters_.model.expert_banks();
+                const double misses = static_cast<double>(decode_routed - decode_hits);
+                const double record = banks.empty() ? 0.0 : static_cast<double>(banks.front().record_stride);
+                std::snprintf(figure, sizeof(figure), ", cache misses %.1f a round (%.1f MiB of records a round)",
+                              rounds != 0 ? misses / static_cast<double>(rounds) : 0.0,
+                              rounds != 0 ? misses * record / static_cast<double>(rounds) / (1 << 20) : 0.0);
+                clock += figure;
+            }
+            char text[3072];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
                           "%llu promotions; since start %.1f%%; n-gram rows %llu (%llu cached, %llu from RAM (%.0f%% of the blocks held), %llu block reads, %.2f s; "
-                          "decode %llu block reads, %.2f s); VRAM free %zu MiB%s",
+                          "decode %llu block reads, %.2f s); VRAM free %zu MiB%s%s",
                           L().prompt_tokens, generated, seconds(L().prefill_ns), seconds(L().decode_ns),
                           L().decode_ns ? (generated > 1 ? (generated - 1) / seconds(L().decode_ns) : 0.0) : 0.0,
                           expert_frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
@@ -8254,7 +8316,7 @@ private:
                               : 0.0,
                           static_cast<unsigned long long>(n.reads - m.reads), seconds(n.read_ns - m.read_ns),
                           static_cast<unsigned long long>(n.reads - L().ngram_at_decode.reads),
-                          seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20, peer);
+                          seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20, peer, clock.c_str());
             diagnostic(text);
             if (stream_ && leases_ != 0) {
                 const auto& st = stream_->stats();
@@ -8386,6 +8448,10 @@ private:
     int peer_prefill_resident_      = 0; // NINFER_PEER_PREFILL_RESIDENT
     execution::Forward::PeerInterleave peer_prefill_interleave_ = execution::Forward::PeerInterleave::Off; // _INTERLEAVE
     ops::offloaded_moe::PeerMissService* peer_wide_ = nullptr; // miss_service_, when it is the peer's
+    // NINFER_DECODE_STAGES: the decode clock's slots (Forward::set_decode_clock), zeroed when a request's first token
+    // commits (start_decode_clock), and the miss service's served experts then.
+    DeviceBuffer decode_clock_;
+    std::uint64_t decode_served_at_ = 0;
     std::vector<std::uint8_t> probe_host_; // probe_logits' copy of a round's logits
     // The error word's host side: armed before a call that may hand the service jobs, read after it
     // (check_cpu_verify, check_cpu_prefill); unbound when off.

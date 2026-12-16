@@ -34,6 +34,7 @@
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/stage_clock.h"
 #include "ninfer/ops/silu_mul.h"
 
 #include <algorithm>
@@ -842,6 +843,10 @@ cudaEvent_t Forward::TimingEvents::take() {
 }
 
 void Forward::stage_mark(PeerStage stage, bool first) {
+    if (clocked_) {
+        ops::stage_clock(decode_clock_, static_cast<int>(stage), kStageCount, device_.stream);
+        return;
+    }
     if (!staged_) { return; }
     const cudaEvent_t event = timing_events_.take();
     CUDA_CHECK(cudaEventRecord(event, device_.stream));
@@ -873,6 +878,10 @@ void Forward::harvest_stages(bool wait) {
         stage_marks_.clear();
         stage_marks_read_ = 0;
     }
+}
+
+void Forward::decode_mark(PeerStage stage) {
+    if (decode_clock_ != nullptr) { ops::stage_clock(decode_clock_, static_cast<int>(stage), kStageCount, device_.stream); }
 }
 
 std::vector<Forward::PeerCallStages> Forward::peer_stage_report() {
@@ -962,6 +971,9 @@ void Forward::run_front(const ForwardBatch& batch, std::uint32_t end, const Forw
                                 .columns  = T});
         stage_mark(PeerStage::Mix, /*first=*/true);
     }
+    // NINFER_DECODE_STAGES: a decode or verification call of one sequence starts its round on the decode clock.
+    clocked_ = decode_clock_ != nullptr && !staged_ && T <= kClockedColumns && batch.segments.empty();
+    if (clocked_) { stage_mark(PeerStage::Between); }
     if (residual_outside(residual_work_, T)) {
         residual_work_->reset();
         residual_ = residual_work_->alloc(DType::BF16, {W, T});
@@ -1050,7 +1062,8 @@ void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& l
     ops::gather_columns(final_x, batch.logit_columns, last, s);
     ops::projection_fp32(last, parameters_.output_head, logits, s);
     stage_mark(PeerStage::Head);
-    staged_ = false;
+    staged_  = false;
+    clocked_ = false;
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
@@ -1643,6 +1656,7 @@ void Forward::feed_forward_start(FeedForwardPending& pending, const BlockParamet
         pending.read.emplace(read_moe(block.mlp_hc, block.moe->router, block.moe->shared_score, residual, y, inject,
                                       route_log(layer, static_cast<std::size_t>(config_.moe->top_k) * T)));
         pending.xm = pending.read->x;
+        stage_mark(PeerStage::Routing); // the read: the feed-forward's mix, the router and the dispatch
         moe_start(pending.moe.emplace(), *block.moe, pending.read->x, layer, route_tap, cpu, &*pending.read,
                   &pending.read->inject, &residual, nullptr);
         return;
@@ -1814,8 +1828,10 @@ void Forward::moe_start(MoePending& pending, const MoeParameters& p, const Tenso
                 ops::moe_route_dispatch(logits, K, routing, dispatch, log, s);
             }
             copy_route_tap();
+            stage_mark(PeerStage::Routing);
         } else {
             ops::moe_dispatch(routing, E, dispatch, log, s);
+            stage_mark(PeerStage::Routing);
         }
     }
     ops::MoeExpertSource& source = pending.source;
@@ -1896,6 +1912,7 @@ Tensor Forward::moe_finish(MoePending& pending) {
     if (pending.cpu) {
         ops::moe_experts_cpu_wait(pending.x, pending.dispatch, pending.source, pending.max_jobs,
                                   pending.expert_ws.data, pending.outputs, s);
+        stage_mark(PeerStage::PeerWait);
     }
     // The peer's sums: this thread waits for the peer (the device has the layer's work queued meanwhile), then the
     // stream waits for their copy into the exchange and places them in the outputs.
@@ -2520,6 +2537,7 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
 void Forward::run_mtp(const MtpCall& call) {
     work_->reset();
     mtp_block(call);
+    decode_mark(PeerStage::Mtp);
 }
 
 void Forward::mtp_cells(const MtpChunk& chunk, const Tensor& residual) {

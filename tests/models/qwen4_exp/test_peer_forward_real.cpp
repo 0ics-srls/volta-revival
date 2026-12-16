@@ -3,8 +3,9 @@
 // are misses, and the peer library of the other architecture on device 1 (NINFER_TEST_PEER_LIBRARY, which the
 // component's `prove` action sets to the other build's libninfer_peer_experts.so).
 //
-//   verification  MTP 3: 32 greedy tokens with the CPU miss service (--cpu-verify-misses) and with the peer. The
-//                 ids, the MTP rounds, drafts and acceptances, and every round's logits are the same, bit for bit.
+//   verification  MTP 3: 32 greedy tokens with the CPU miss service (--cpu-verify-misses) and with the peer, then
+//                 with the peer and the decode clock (NINFER_DECODE_STAGES=1). The ids, the MTP rounds, drafts and
+//                 acceptances, and every round's logits are the same, bit for bit.
 //   decode        no drafts: 32 greedy tokens on the primary alone (the misses read over PCIe) and with the peer
 //                 under NINFER_PEER_DECODE=1, one request at a time: the same ids and the same logits, bit for bit.
 //                 Then two requests at once (rounds of two rows): each one's ids are those of the request alone.
@@ -207,7 +208,21 @@ public:
     ~PeerDecode() { (void)unsetenv("NINFER_PEER_DECODE"); }
 };
 
-// MTP verifications: the CPU miss service against the peer.
+// Environment variables for the Engines built while it lives (read when a Program is planned and built).
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (setenv(name, value.c_str(), 1) != 0) { throw std::runtime_error(std::string("setenv ") + name); }
+    }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ~ScopedEnv() { (void)unsetenv(name_); }
+
+private:
+    const char* name_;
+};
+
+// MTP verifications: the CPU miss service against the peer, and the peer again with the decode clock on.
 void verification_case(const std::string& artifact, const std::string& library) {
     std::puts("-- verification: MTP 3, the CPU miss service against the peer");
     const std::vector<std::vector<TokenId>> prompts = {synthetic(700, 1), synthetic(1'500, 2)};
@@ -220,6 +235,9 @@ void verification_case(const std::string& artifact, const std::string& library) 
     EngineOptions peer = base_options(artifact, 1, 3);
     with_peer(peer, library);
     same_sitting("CPU miss service", reference, "peer", sit(peer, prompts));
+    // NINFER_DECODE_STAGES=1 marks the rounds' stages on the device clock and changes nothing they compute.
+    const ScopedEnv clock("NINFER_DECODE_STAGES", "1");
+    same_sitting("CPU miss service", reference, "peer with the decode clock", sit(peer, prompts));
 }
 
 // Plain decode rounds: the primary alone against the peer under NINFER_PEER_DECODE=1.
@@ -250,20 +268,6 @@ void decode_case(const std::string& artifact, const std::string& library) {
     std::printf("two rows: %llu experts served by the peer\n", static_cast<unsigned long long>(served));
     expect(served > 0, "two rows: the peer served at least one expert");
 }
-
-// Environment variables for the Engines built while it lives (read when a Program is planned and built).
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const std::string& value) : name_(name) {
-        if (setenv(name, value.c_str(), 1) != 0) { throw std::runtime_error(std::string("setenv ") + name); }
-    }
-    ScopedEnv(const ScopedEnv&)            = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-    ~ScopedEnv() { (void)unsetenv(name_); }
-
-private:
-    const char* name_;
-};
 
 // The prompt's last logits of `on` against `off`: normwise relative difference (finite), and the two top-1 ids.
 struct LogitsGap {

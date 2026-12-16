@@ -590,11 +590,20 @@ public:
     // the split (the route log's copy, moe_peer_split, the peer's submit and the dispatch), the routed experts (with
     // the stream's wait for streamed records), the shared expert (its join with the side stream), the wait for the
     // peer's sums, their placement with the combine, and the head (drafter cells, final mix and logits).
+    // The decode clock (set_decode_clock) marks the same stages in decode and verification calls, and three more:
+    // the MTP drafter's call, the Program's sampling, and the time between rounds (from the last mark of a round to
+    // the first of the next: the host's, and any work of the stream left unmarked). In a decode call "routing" holds
+    // the router and the dispatch (with the fused read, its mix too) and "peer wait" the wait for the CPU's or the
+    // peer's outputs of the misses.
     enum class PeerStage : std::uint8_t {
-        Ple, Mix, Attention, Gdn, Routing, Split, Experts, Shared, PeerWait, Combine, Head, Count
+        Ple, Mix, Attention, Gdn, Routing, Split, Experts, Shared, PeerWait, Combine, Head, Mtp, Sample, Between, Count
     };
     static constexpr std::array<const char*, static_cast<std::size_t>(PeerStage::Count)> kPeerStageNames = {
-        "PLE", "mix", "attention", "GDN", "routing", "split", "experts", "shared expert", "peer wait", "combine", "head"};
+        "PLE", "mix", "attention", "GDN", "routing", "split", "experts", "shared expert", "peer wait", "combine", "head",
+        "MTP drafter", "sampling", "between rounds"};
+    // The stages a wide prompt call marks (peer_stage_report): those before Mtp.
+    static constexpr std::size_t kPromptStages = static_cast<std::size_t>(PeerStage::Mtp);
+    static constexpr int kStageCount = static_cast<int>(PeerStage::Count);
     struct PeerCallStages {
         std::uint32_t position = 0; // the call's first position
         std::int32_t columns   = 0;
@@ -602,6 +611,13 @@ public:
     };
     // The calls since the last report, once their events are done (it waits for them), then forgotten.
     [[nodiscard]] std::vector<PeerCallStages> peer_stage_report();
+    // NINFER_DECODE_STAGES: the decode clock. Decode and verification calls of one sequence (kClockedColumns columns
+    // or fewer) and the drafter's calls mark their stages with ops::stage_clock into `slots` (device U64
+    // [2 kStageCount + 1], the Program's; null: none), in the captured graphs too. Off, nothing is marked.
+    static constexpr std::int32_t kClockedColumns = 64;
+    void set_decode_clock(std::uint64_t* slots) noexcept { decode_clock_ = slots; }
+    // A mark of the Program's own stage (sampling) on the clock, when it is set.
+    void decode_mark(PeerStage stage);
     // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
     void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
@@ -958,6 +974,8 @@ private:
     // Counts the marks whose events are done (all of them, waiting, when `wait`).
     void harvest_stages(bool wait);
     bool staged_ = false; // the running call is a wide call with the peer: its stages are marked
+    std::uint64_t* decode_clock_ = nullptr; // set_decode_clock
+    bool clocked_                = false;   // the running call marks the decode clock
     TimingEvents timing_events_;
     std::vector<StageMark> stage_marks_;    // not read yet, in order
     std::size_t stage_marks_read_ = 0;      // of stage_marks_

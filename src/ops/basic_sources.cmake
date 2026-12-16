@@ -16,6 +16,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/mtp_round.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/numeric_tripwire.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/speculative_round.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/stage_clock.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/position.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/prepare_ragged_prefix.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/prepare_masked_block.cu"
