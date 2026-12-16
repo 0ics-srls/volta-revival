@@ -94,6 +94,22 @@ std::int64_t NgramVolume::now_ns() noexcept {
         .count();
 }
 
+void NgramVolume::advise(std::span<const std::uint32_t> rows) const noexcept {
+#if defined(__linux__)
+    if (map_ == nullptr) { return; }
+    std::uint64_t asked = table_.blocks;
+    for (const std::uint32_t row : rows) {
+        if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
+        const std::uint64_t block = row / table_.rows_per_block;
+        if (block == asked) { continue; }
+        asked = block;
+        (void)::madvise(const_cast<std::byte*>(held_) + block * table_.block_bytes, table_.block_bytes, MADV_WILLNEED);
+    }
+#else
+    (void)rows;
+#endif
+}
+
 void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::byte> out) const {
     if (out.size() != rows.size() * table_.row_bytes) {
         throw std::invalid_argument("n-gram rows: output size differs from the row count");
@@ -110,20 +126,9 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     const std::uint64_t lent_blocks =
         lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
     misses_.clear();
-#if defined(__linux__)
-    if (map_ != nullptr) {
-        // The blocks this call copies from the mapping, asked of the kernel before the first copy: the cold ones
-        // are then read together, not one page fault after another.
-        std::uint64_t asked = table_.blocks;
-        for (const std::uint32_t row : rows) {
-            if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
-            const std::uint64_t block = row / table_.rows_per_block;
-            if (block == asked) { continue; }
-            asked = block;
-            (void)::madvise(const_cast<std::byte*>(held_) + block * table_.block_bytes, table_.block_bytes, MADV_WILLNEED);
-        }
-    }
-#endif
+    // The blocks this call copies from the mapping, asked of the kernel before the first copy: the cold ones are then
+    // read together, not one page fault after another.
+    advise(rows);
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
         const std::size_t slot = slot_of(rows[i]);

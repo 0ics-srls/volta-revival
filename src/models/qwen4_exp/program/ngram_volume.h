@@ -53,6 +53,10 @@ public:
 
     // Copies each row's bytes to out[i * row_bytes, (i + 1) * row_bytes). Not reentrant: one caller.
     void read_rows(std::span<const std::uint32_t> rows, std::span<std::byte> out) const;
+    // A mapped volume (map_whole): asks the kernel to read the blocks of the rows not in the host cache ahead
+    // (MADV_WILLNEED, which does not wait for them), so a later read_rows of them copies from the page cache. Nothing
+    // otherwise. The same thread as read_rows.
+    void advise(std::span<const std::uint32_t> rows) const noexcept;
 
     // Whether every row is in the host cache, so read_rows would read nothing from the volume.
     [[nodiscard]] bool cached(std::span<const std::uint32_t> rows) const noexcept;

@@ -1269,6 +1269,9 @@ public:
                 }
                 volume_->map_whole();
                 diagnostic("n-gram table: mapped whole, served from the page cache (no RAM reserved)");
+                // NINFER_NGRAM_ADVISE=1: each round's verification rows are asked of the kernel as its drafts arrive.
+                advise_rows_ = detail::env_whole("NINFER_NGRAM_ADVISE", 0, 1, 0) == 1;
+                if (advise_rows_) { diagnostic("NINFER_NGRAM_ADVISE: verification rows are read ahead as drafts arrive"); }
             } else {
                 // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
                 volume_->hold_in_ram(options_.ngram_ram_bytes);
@@ -6611,11 +6614,14 @@ private:
                                        static_cast<const float*>(draft_probs_.p) + j, 4, cudaMemcpyDeviceToHost, s));
             {
                 const nvtx::ScopedRange wait(nvtx::Name::DecodeMtpWait, nvtx::Category::Decode);
+                // While step j runs: the column of the draft before it (mtp_draft(1) asked for columns 0 and 1).
+                if (j >= 2) { advise_rows(j, j); }
                 device_.synchronize();
             }
             joint = joint * joint_acceptance_table(probs[j]);
             ++made;
         }
+        if (made >= 2) { advise_rows(made, made); } // the last draft's column
         (void)first;
         drafts_.assign(spec_words_host() + plan_.spec.w_drafts, spec_words_host() + plan_.spec.w_drafts + made);
         return drafts_;
@@ -6649,10 +6655,25 @@ private:
             // The graph runs while the host reads the anchor column's n-gram rows (the drafts' rows
             // are unknown until the sync), so verification's row read finds them cached.
             if (options_.ngram_prefetch) { prefetch_anchor_rows(); }
+            advise_rows(0, 0);
             device_.synchronize();
         }
         drafts_.assign(spec_words_host() + plan_.spec.w_drafts, spec_words_host() + plan_.spec.w_drafts + steps);
+        for (std::int32_t column = 1; column <= steps; ++column) { advise_rows(column, steps); }
         return drafts_;
+    }
+
+    // NINFER_NGRAM_ADVISE=1 with a mapped n-gram table: verification column `column`'s rows (the anchor's at 0, draft
+    // j's at j + 1), once the round's first `drafts` drafts are on the host, asked of the kernel ahead
+    // (NgramVolume::advise), so the round's row read copies them from the page cache instead of faulting them in.
+    void advise_rows(std::int32_t column, std::int32_t drafts) {
+        if (!advise_rows_ || !volume_ || !hash_ || column > drafts) { return; }
+        join_ngram_prefetch(true);
+        advise_row_ids_.resize(hash_->heads());
+        const std::span<const std::int32_t> known(spec_words_host() + plan_.spec.w_drafts, static_cast<std::size_t>(drafts));
+        ngram_window_rows(*hash_, L().history, known, static_cast<std::int64_t>(L().state_tokens) + column, 1,
+                          ngram_window_, advise_row_ids_);
+        volume_->advise(advise_row_ids_);
     }
 
     // Infernix choose_draft_length: ema_draft_length (draft_policy.h) picks the K in [0, limit]
@@ -8661,6 +8682,8 @@ private:
     std::vector<std::uint32_t> row_ids_;
     std::vector<std::int32_t> ngram_window_; // ngram_window_rows' token window, kept between calls
     std::vector<std::byte> prefetch_sink_; // the anchor prefetch's rows, read only to fill the volume's cache
+    bool advise_rows_ = false;                   // NINFER_NGRAM_ADVISE=1 on a mapped table (advise_rows)
+    std::vector<std::uint32_t> advise_row_ids_; // advise_rows' scratch
     Clock::time_point expert_state_saved_{};
     std::uint64_t expert_state_routed_ = 0;
 

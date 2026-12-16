@@ -54,6 +54,8 @@
 #                         leaves RAM to a second engine on the same host, the other rows are read from the drive
 #   NINFER_NGRAM_MAPPED=1 the n-gram table is mapped and served from the page cache, with no RAM reserved for it
 #                         (the server reads it; set NINFER_NGRAM_RAM_MIB=0 with it)
+#   NINFER_NGRAM_ADVISE=1 with it, each decode round asks the kernel to read its verification rows ahead as the drafts
+#                         arrive (madvise), so the round copies them from the page cache; passed on as given
 #   NINFER_HOST_CONTEXT_MIB  pinned RAM for conversation checkpoints (default 4096); a checkpoint of a
 #                         470,000-token conversation is 5.6 GiB, so parked conversations of that size need more
 #   NINFER_CPU_WORKERS    CPU threads of the server (default 16)
