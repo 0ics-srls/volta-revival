@@ -621,6 +621,9 @@ public:
         int wide_columns = 0;
         int wide_piece   = 4096;
         int top_k        = 8;
+        // Wide calls in flight at once, 1 or 2: with 2 a caller may submit a call before joining the one before it
+        // (NINFER_PEER_PREFILL_INTERLEAVE's halves). Each call in flight has its own pinned sums.
+        int wide_depth = 1;
     };
 
     PeerMissService(std::vector<Layer> layers, Options options);
@@ -656,9 +659,10 @@ public:
     // wide_join blocks the calling thread until the peer is done, then makes `stream` wait for the sums' copies: no
     // kernel of the primary ever waits for the host or the peer, so nothing the primary's thread does while the peer
     // works (a launch, a module load) can wait on the peer. It throws when the call failed, or did not end within
-    // kPeerCallLimitNs; the service has then failed (failure() says why). One call at a time: wide_submit is followed
-    // by wide_join, or by wide_abandon when the caller gives the layer up (an exception), after which the service
-    // copies nothing more into that call's exchange and the next wide_submit waits for it to end.
+    // kPeerCallLimitNs; the service has then failed (failure() says why). Up to Options::wide_depth calls in flight:
+    // the service computes them in the order they were submitted, and each wide_join takes the oldest one not joined.
+    // wide_abandon, when the caller gives its layers up (an exception), gives up every call in flight: the service
+    // copies nothing more into their exchanges, and a later wide_submit waits for the one it would reuse to end.
     //
     // A candidate with no RAM copy (Layer::slots null: held in the primary's VRAM alone, which a resident expert
     // handed with moe_peer_split's resident_percent may be) is fetched from the primary when the peer must load it:
@@ -686,11 +690,12 @@ public:
     //   primary_idle_ns: of the primary's stream, the time between the end of the work enqueued before wide_join and
     //     the sums' arrival, from two timing events on the stream (no synchronization: each pair is read two layer
     //     calls later, or by wide_stats);
-    //   split_wait_ns: from each wide_submit until the primary's split of the layer is done (the service thread waits
-    //     for the primary's work before the layer's MoE: not the peer's time);
+    //   split_wait_ns: from when the service can start a call (its wide_submit, or the end of the call before it when
+    //     it was submitted earlier) until the primary's split of the layer is done (the service thread waits for the
+    //     primary's work before the layer's MoE: not the peer's time);
     //   busy_ns: from the split's end to the sums in host memory: the peer leg (copies out, the peer's stages, the
-    //     last piece's copy back enqueued); idle_ns: from one call's sums to the next submit, not counted across
-    //     wide_mark;
+    //     last piece's copy back enqueued); idle_ns: from one call's sums to the next call's submit when that comes
+    //     later, not counted across wide_mark;
     //   out_ns, back_ns: the primary's copies of the packed columns out and of the sums back, on its own clock (timing
     //     events around each piece's copies on the service's streams);
     //   upload_ns ... span_ns: the peer's stages on its clock (NinferPeerWideTimes).

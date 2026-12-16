@@ -21,8 +21,12 @@
 // the two layers' 512, so the layers take each other's frames and records are loaded again call after call. Every
 // call's WideStats are checked against the call: its columns, the pairs of the peer's experts and of them the resident
 // ones (the fixtures' handed_residents states the share), the bytes, no idle time after wide_mark. The 16,384-column
-// calls print their counters and times (figures, not checks). With one GPU or without NINFER_TEST_PEER_LIBRARY it has
-// nothing to test and ends as skipped (77).
+// calls print their counters and times (figures, not checks).
+//
+// Then a service holding two calls in flight (Options::wide_depth 2, NINFER_PEER_PREFILL_INTERLEAVE's): two calls on
+// the two layers submitted before either is joined, in the order execution::Forward's interleaved halves run them, give
+// each one's y alone in flight bit for bit; two given up in flight leave the queued one's exchange untouched, and the
+// next call is right. With one GPU or without NINFER_TEST_PEER_LIBRARY it has nothing to test and ends as skipped (77).
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -231,50 +235,79 @@ struct PeerRun {
     om::PeerMissService::WideStats stats; // this call's
 };
 
-// The call with the peer: the experts `resident` marks stay on the primary, the others are the peer's, and with
-// `resident_percent` that share of the resident pairs too (moe_peer_split). A resident expert has no RAM copy here
-// (its slot is null, as for an expert the primary's VRAM holds alone): when the peer needs it, the service fetches
-// it from the primary's frame.
+// A call with the peer in its two parts, as Forward::moe_start and moe_finish run it: start (the split, the submit, the
+// primary's experts) and finish (the join, the placement, the combine). The experts `resident` marks stay on the
+// primary, the others are the peer's, and with `resident_percent` that share of the resident pairs too
+// (moe_peer_split). A resident expert has no RAM copy here (its slot is null, as for an expert the primary's VRAM holds
+// alone): when the peer needs it, the service fetches it from the primary's frame.
+struct InFlight {
+    const Call& c;
+    Bank& bank;
+    int layer = 0, resident_percent = 0;
+    Primary p;
+    Split split;
+    ops::MoeRouting routing;
+    Tensor exchange;
+    std::vector<std::int32_t> frames, candidates;
+
+    InFlight(int l, Bank& b, const Call& call, const std::vector<std::uint8_t>& resident, int percent)
+        : c(call), bank(b), layer(l), resident_percent(percent), p(call), split(call.columns), routing(call.routing()),
+          exchange(split.exchange.p, DType::BF16, {kH, call.columns}), frames(kExperts, -1) {
+        c.restore_routing();
+        for (int e = 0; e < kExperts; ++e) {
+            const bool here = resident[static_cast<std::size_t>(e)] != 0;
+            if (here) { frames[static_cast<std::size_t>(e)] = e; }
+            if (!here || percent > 0) { candidates.push_back(e); }
+            bank.publish(e, !here);
+        }
+        upload(p.frames.p, frames);
+    }
+    void pack(cudaStream_t s) {
+        ops::moe_peer_split(Tensor(c.x.p, DType::BF16, {kH, c.columns}), routing,
+                            static_cast<const std::int32_t*>(p.frames.p), kExperts, split.view, exchange, s,
+                            resident_percent);
+    }
+    void start(om::PeerMissService& service, cudaStream_t s) {
+        pack(s);
+        service.wide_submit({.layer        = layer,
+                             .top_k        = kTopK,
+                             .split        = split.view,
+                             .exchange     = exchange,
+                             .candidates   = candidates,
+                             .frames       = frames,
+                             .frame_base   = static_cast<const std::uint8_t*>(bank.frames.p),
+                             .frame_stride = bank.stride},
+                            s);
+        p.experts(bank, c, routing, s);
+    }
+    void join(om::PeerMissService& service, cudaStream_t s) { service.wide_join(s); }
+    void finish(cudaStream_t s) {
+        Tensor outputs = p.outputs_tensor(c);
+        ops::moe_peer_place(split.view, exchange, kTopK, outputs, s);
+        p.combine(c, routing, s);
+    }
+    // Once the stream is done: the y, and the packed columns.
+    std::vector<std::uint16_t> y() const { return download<std::uint16_t>(p.y.p, static_cast<std::size_t>(kH) * c.columns); }
+    std::int32_t packed() const { return download<std::int32_t>(split.view.count, 1)[0]; }
+};
+
+// The call with the peer, alone in flight.
 PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Call& c,
                   const std::vector<std::uint8_t>& resident, cudaStream_t s, int resident_percent = 0) {
-    c.restore_routing();
-    Primary p(c);
-    std::vector<std::int32_t> frames(kExperts, -1), candidates;
-    for (int e = 0; e < kExperts; ++e) {
-        const bool here = resident[static_cast<std::size_t>(e)] != 0;
-        if (here) { frames[static_cast<std::size_t>(e)] = e; }
-        if (!here || resident_percent > 0) { candidates.push_back(e); }
-        bank.publish(e, !here);
-    }
-    upload(p.frames.p, frames);
-    Split split(c.columns);
-    ops::MoeRouting routing = c.routing();
-    Tensor exchange(split.exchange.p, DType::BF16, {kH, c.columns});
+    InFlight call(layer, bank, c, resident, resident_percent);
+    const std::vector<std::int32_t>& frames = call.frames;
     const std::uint64_t before = service.served_wide_columns();
     const auto stats_before    = service.wide_stats();
     service.wide_mark();
     const auto start = std::chrono::steady_clock::now();
-    ops::moe_peer_split(Tensor(c.x.p, DType::BF16, {kH, c.columns}), routing, static_cast<const std::int32_t*>(p.frames.p),
-                        kExperts, split.view, exchange, s, resident_percent);
-    service.wide_submit({.layer        = layer,
-                         .top_k        = kTopK,
-                         .split        = split.view,
-                         .exchange     = exchange,
-                         .candidates   = candidates,
-                         .frames       = frames,
-                         .frame_base   = static_cast<const std::uint8_t*>(bank.frames.p),
-                         .frame_stride = bank.stride},
-                        s);
-    p.experts(bank, c, routing, s);
-    service.wide_join(s);
+    call.start(service, s);
+    call.join(service, s);
     const auto joined = std::chrono::steady_clock::now();
-    Tensor outputs    = p.outputs_tensor(c);
-    ops::moe_peer_place(split.view, exchange, kTopK, outputs, s);
-    p.combine(c, routing, s);
+    call.finish(s);
     cuda_ok(cudaStreamSynchronize(s), "the call with the peer");
     PeerRun out;
-    out.y      = download<std::uint16_t>(p.y.p, static_cast<std::size_t>(kH) * c.columns);
-    out.packed = download<std::int32_t>(split.view.count, 1)[0];
+    out.y      = call.y();
+    out.packed = call.packed();
     out.leg_ms = std::chrono::duration<double, std::milli>(joined - start).count();
     check(service.served_wide_columns() - before == static_cast<std::uint64_t>(out.packed),
           "the peer was not handed exactly the packed columns");
@@ -448,6 +481,68 @@ int run(const char* library) {
         check(download<std::uint16_t>(split.exchange.p, packed.size()) == packed,
               "the service copied sums into an abandoned call's exchange");
         check(service.failure().empty(), "the service failed: " + service.failure());
+    }
+
+    // Two calls in flight (Options::wide_depth 2), in the order execution::Forward's interleaved halves run them: the
+    // first's start, the second's, then the first's join and finish, the second's. Each is its call alone in flight
+    // bit for bit (and that one right); then two given up in flight, after which the next call is right.
+    {
+        om::PeerMissService::Options two = options;
+        two.wide_depth = 2;
+        om::PeerMissService queue(layers, two);
+        const Call a(kPiece + 2000, rng), b(2 * kPiece + 300, rng);
+        std::vector<std::uint8_t> none(kExperts, 0), third(kExperts, 0);
+        for (int e = 0; e < kExperts; e += 3) { third[static_cast<std::size_t>(e)] = 1; }
+        const PeerRun alone_a = with_peer(queue, 0, *banks[0], a, none, s);
+        const PeerRun alone_b = with_peer(queue, 1, *banks[1], b, third, s, 50);
+        check_sample(*banks[0], a, alone_a.y, all_on_primary(*banks[0], a, s), "depth 2, the first call alone");
+        check_sample(*banks[1], b, alone_b.y, all_on_primary(*banks[1], b, s), "depth 2, the second call alone");
+        const auto before = queue.wide_stats();
+        queue.wide_mark();
+        InFlight first(0, *banks[0], a, none, 0), second(1, *banks[1], b, third, 50);
+        first.start(queue, s);
+        second.start(queue, s);
+        first.join(queue, s);
+        first.finish(s);
+        second.join(queue, s);
+        second.finish(s);
+        cuda_ok(cudaStreamSynchronize(s), "two calls in flight");
+        const auto after = queue.wide_stats();
+        check(first.y() == alone_a.y && second.y() == alone_b.y,
+              "two calls in flight: their y are not those of each alone in flight, bit for bit");
+        check(after.calls - before.calls == 2 &&
+                  after.columns - before.columns == static_cast<std::uint64_t>(alone_a.packed + alone_b.packed) &&
+                  after.idle_ns == before.idle_ns,
+              "two calls in flight: the counters disagree with the calls");
+
+        // The second is given up before the service could start it (it waits behind the first): its exchange keeps
+        // the packed columns its split wrote, which a split of the same call alone shows.
+        // Calls of their own: their splits may still run on the stream when the next call restores a and b's routing.
+        const Call a2(a.columns, rng), b2(b.columns, rng);
+        InFlight dropped(0, *banks[0], a2, none, 0), queued(1, *banks[1], b2, third, 50);
+        dropped.start(queue, s);
+        queued.start(queue, s);
+        queue.wide_abandon();
+        // The next call's submit waits for the first given up to end (the peer computes it, and counts its columns
+        // as handed); then a call alone in flight sees only its own.
+        InFlight settled(0, *banks[0], a, none, 0);
+        settled.start(queue, s);
+        settled.join(queue, s);
+        settled.finish(s);
+        cuda_ok(cudaStreamSynchronize(s), "the call after two given up");
+        check(settled.y() == alone_a.y, "after two calls given up in flight: the next call is not right");
+        const PeerRun next = with_peer(queue, 1, *banks[1], b, third, s, 50);
+        check(next.y == alone_b.y, "after two calls given up in flight: a later call is not right");
+        InFlight probe(1, *banks[1], b2, third, 50);
+        probe.pack(s);
+        cuda_ok(cudaStreamSynchronize(s), "a split alone");
+        const auto count = static_cast<std::size_t>(probe.packed()) * kH;
+        check(probe.packed() > 0 && download<std::uint16_t>(queued.split.exchange.p, count) ==
+                                        download<std::uint16_t>(probe.split.exchange.p, count),
+              "the service copied sums into the exchange of a call given up before it started");
+        check(queue.failure().empty(), "the service with two calls in flight failed: " + queue.failure());
+        std::printf("depth 2: two calls in flight, %llu and %llu packed columns, the same as alone, ok\n",
+                    static_cast<unsigned long long>(alone_a.packed), static_cast<unsigned long long>(alone_b.packed));
     }
     cuda_ok(cudaStreamDestroy(s), "cudaStreamDestroy");
     check(service.failure().empty(), "the service failed: " + service.failure());
