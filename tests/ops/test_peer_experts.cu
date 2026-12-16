@@ -11,6 +11,8 @@
 // Usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so>
 
 #include "artifact/reader.h"
+#include "core/arena.h"
+#include "core/tensor.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ninfer/ops/peer_experts_abi.h"
 #include "offloaded_moe_fixtures.h"
@@ -206,6 +208,7 @@ struct BenchReference {
 };
 void bench_variant(const Library& library, BenchReference& reference, bool profiled);
 void leg_bench(const BenchReference& reference);
+void layer_bench();
 
 // The bench's layer: random Q8_0 records (Swift Q8's format) of its experts, and x, from one seed.
 constexpr QType kBenchFormat = QType::GGML_REC_Q8_0_Q8_0;
@@ -324,7 +327,243 @@ int bench(const Library& library) {
     }
     for (const char* name : kSwitches) { (void)unsetenv(name); }
     leg_bench(reference);
+    layer_bench();
     return 0;
+}
+
+// --bench's layer calls: with NINFER_TEST_PEER_LIBRARY and a second device, the primary's narrow call as a decode
+// round's layer makes it at 469k, on device 0 through moe_experts_narrow: its plan publishes the misses to
+// PeerMissService (the peer on device 1, serve.sh's NINFER_PEER_NARROW_FIT and NINFER_PEER_FUSED_INPUT), its own
+// kernels compute the resident experts, and its wait places the peer's outputs. 400 calls drawn (seeded) from run
+// 20261216-2315's counters: resident experts a call 0: 0.1%, 1: 0.6%, 2: 1.4%, 3-4: 6.3%, 5-8: 26.3%, 9-12: 29.7%,
+// 13-16: 17.1%, more: 18.5% (as 17-24), their columns 1: 61.9%, 2: 23.9%, 3: 7.7%, 4: 3.3%, more: 3.2%; the peer's
+// experts a call and their columns as that run's last request counted them (and 4% of the calls with none); a round of
+// 3 tokens 7 times in 10, else 4; an expert's columns consecutive tokens. Each call once a pass, five passes after one
+// not counted, 200 us apart. On device 0's clock: the whole call (two events), and the channel's counters (the plan up
+// to the publish, this GPU's own work after it, its wait on the peer, the leg); then the same calls with their
+// resident experts alone and no channel: this GPU's experts against their floor, the records' bytes at 1 TB/s. Every
+// call's outputs equal those of the same call with every expert resident, bit for bit.
+void layer_bench() {
+    const char* path = std::getenv("NINFER_TEST_PEER_LIBRARY");
+    int devices      = 0;
+    if (path == nullptr || *path == '\0' || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
+        std::printf("bench: no layer calls (they need NINFER_TEST_PEER_LIBRARY and a second device)\n");
+        return;
+    }
+    cuda_ok(cudaSetDevice(0), "cudaSetDevice");
+    // Experts 0..39 are held by device 0, 40..63 are its misses (the peer's).
+    constexpr int kLayerExperts = 64, kHeld = 40, kTopK = 64, kTokens = 4, kCalls = 400, kPasses = 5, kGapUs = 200;
+    constexpr int kEntries = kTopK * kTokens;
+    std::mt19937 rng(13);
+    const std::uint64_t bytes = om::record_geometry(kBenchFormat, kShape).bytes, stride = (bytes + 255) / 256 * 256;
+    const Mapped bank(stride * kLayerExperts);
+    auto* host = static_cast<std::uint8_t*>(bank.p);
+    std::vector<const std::uint8_t*> slots(kExperts, nullptr);
+    for (int e = 0; e < kLayerExperts; ++e) {
+        const std::vector<std::uint8_t> record = random_record(kBenchFormat, rng, kShape);
+        std::memcpy(host + stride * static_cast<std::size_t>(e), record.data(), record.size());
+        slots[static_cast<std::size_t>(e)] = host + stride * static_cast<std::size_t>(e);
+    }
+    void* mapped_bank = nullptr;
+    cuda_ok(cudaHostGetDevicePointer(&mapped_bank, bank.p, 0), "cudaHostGetDevicePointer");
+    DeviceBuffer frames(stride * kLayerExperts);
+    frames.copy_from_host(host, stride * kLayerExperts);
+    // Two frame tables: the misses' marked -1, or every expert of the bench held.
+    std::vector<std::int32_t> split(kExperts, -1), held(kExperts, -1);
+    for (int e = 0; e < kLayerExperts; ++e) {
+        split[static_cast<std::size_t>(e)] = e < kHeld ? e : -1;
+        held[static_cast<std::size_t>(e)]  = e;
+    }
+    DeviceBuffer split_table(kExperts * 4), held_table(kExperts * 4);
+    split_table.copy_from_host(split.data(), kExperts * 4);
+    held_table.copy_from_host(held.data(), kExperts * 4);
+
+    // The calls: their tokens, and each expert's first token and columns.
+    struct LayerCall {
+        int tokens = 0;
+        std::vector<std::int32_t> expert, first, ncols;
+        int resident = 0; // the first `resident` experts are device 0's
+    };
+    const auto pick = [&](const std::vector<double>& weights, const std::vector<std::pair<int, int>>& ranges) {
+        const auto [lo, hi] = ranges[static_cast<std::size_t>(std::discrete_distribution<int>(weights.begin(), weights.end())(rng))];
+        return std::uniform_int_distribution<int>(lo, hi)(rng);
+    };
+    const std::vector<std::pair<int, int>> column_ranges = {{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 8}};
+    std::vector<LayerCall> calls(kCalls);
+    double resident_experts = 0.0, resident_entries = 0.0, miss_experts = 0.0;
+    for (LayerCall& c : calls) {
+        c.tokens         = std::uniform_int_distribution<int>(0, 9)(rng) < 7 ? 3 : 4;
+        const int mine   = pick({0.1, 0.6, 1.4, 6.3, 26.3, 29.7, 17.1, 18.5}, {{0, 0}, {1, 1}, {2, 2}, {3, 4}, {5, 8}, {9, 12}, {13, 16}, {17, 24}});
+        const int theirs = pick({453, 1875, 1903, 3280, 3306, 479, 37}, {{0, 0}, {1, 1}, {2, 2}, {3, 4}, {5, 8}, {9, 12}, {13, 16}});
+        std::vector<std::int32_t> ids(kLayerExperts);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::shuffle(ids.begin(), ids.begin() + kHeld, rng);
+        std::shuffle(ids.begin() + kHeld, ids.end(), rng);
+        const auto add = [&](std::int32_t e, int n) {
+            n = std::min(n, c.tokens);
+            c.expert.push_back(e);
+            c.ncols.push_back(n);
+            c.first.push_back(std::uniform_int_distribution<int>(0, c.tokens - n)(rng));
+        };
+        for (int i = 0; i < mine; ++i) {
+            add(ids[static_cast<std::size_t>(i)], pick({61.9, 23.9, 7.7, 3.3, 3.2}, column_ranges));
+            resident_entries += c.ncols.back();
+        }
+        c.resident = mine;
+        for (int i = 0; i < theirs; ++i) { add(ids[static_cast<std::size_t>(kHeld + i)], pick({29834, 10880, 1472, 192, 30}, column_ranges)); }
+        resident_experts += mine;
+        miss_experts += theirs;
+    }
+    // A call's dispatch (moe_dispatch's arrays): its experts (all, or the resident ones) in ascending id, an expert's
+    // entries in token order; entry t * kTopK + slot, each token's slots handed out in expert order.
+    const std::size_t dispatch_bytes = ops::moe_dispatch_bytes(kExperts, kEntries);
+    const auto dispatch_of = [&](const LayerCall& c, bool resident_only, std::vector<std::int32_t>& words) {
+        words.assign(dispatch_bytes / 4, 0);
+        const ops::MoeDispatch d = ops::carve_moe_dispatch(words.data(), kExperts, kEntries);
+        std::vector<int> order;
+        for (int i = 0; i < (resident_only ? c.resident : static_cast<int>(c.expert.size())); ++i) { order.push_back(i); }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return c.expert[static_cast<std::size_t>(a)] < c.expert[static_cast<std::size_t>(b)]; });
+        std::array<int, kTokens> slot{};
+        int at = 0, jobs = 0;
+        for (const int i : order) {
+            const auto k = static_cast<std::size_t>(i);
+            d.counts[c.expert[k]] = c.ncols[k];
+            d.jobs[jobs++]        = c.expert[k];
+            for (int t = c.first[k]; t < c.first[k] + c.ncols[k]; ++t) { d.entries[at++] = t * kTopK + slot[static_cast<std::size_t>(t)]++; }
+        }
+        for (int e = 0, sum = 0; e <= kExperts; ++e) {
+            d.offsets[e] = sum;
+            if (e < kExperts) { sum += d.counts[e]; }
+        }
+        *d.job_count = jobs;
+        return jobs;
+    };
+    // Each call's two dispatches (with its misses, and its resident experts alone), on device 0.
+    DeviceBuffer dispatches(dispatch_bytes * kCalls * 2);
+    std::vector<int> jobs_with(kCalls), jobs_alone(kCalls);
+    {
+        std::vector<std::int32_t> words;
+        for (int i = 0; i < kCalls; ++i) {
+            jobs_with[static_cast<std::size_t>(i)] = dispatch_of(calls[static_cast<std::size_t>(i)], false, words);
+            dispatches.copy_from_host(words.data(), dispatch_bytes, dispatch_bytes * static_cast<std::size_t>(2 * i));
+            jobs_alone[static_cast<std::size_t>(i)] = dispatch_of(calls[static_cast<std::size_t>(i)], true, words);
+            dispatches.copy_from_host(words.data(), dispatch_bytes, dispatch_bytes * static_cast<std::size_t>(2 * i + 1));
+        }
+    }
+    std::vector<std::uint16_t> host_x(static_cast<std::size_t>(kH) * kTokens);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (std::uint16_t& v : host_x) { v = bf16_bits(normal(rng)); }
+    DeviceBuffer x(host_x.size() * 2), outputs(static_cast<std::size_t>(kH) * kEntries * 2);
+    x.copy_from_host(host_x.data(), host_x.size() * 2);
+    DeviceBuffer workspace(ops::moe_experts_narrow_workspace_bytes(kShape, kLayerExperts, kEntries, kTokens, true));
+    const Mapped error(64);
+    std::memset(error.p, 0, 64);
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+    cudaEvent_t begin = nullptr, end = nullptr;
+    cuda_ok(cudaEventCreate(&begin), "cudaEventCreate");
+    cuda_ok(cudaEventCreate(&end), "cudaEventCreate");
+
+    check(setenv("NINFER_PEER_NARROW_FIT", "1", 1) == 0 && setenv("NINFER_PEER_FUSED_INPUT", "1", 1) == 0, "setenv");
+    om::PeerMissService::Options options;
+    options.device      = "1";
+    options.library     = path;
+    options.vram_bytes  = stride * (kMaxJobs + 8); // the library holds one call's jobs at least
+    options.max_jobs    = kMaxJobs;
+    options.max_columns = kBenchColumns;
+    options.experts     = kExperts;
+    options.shape       = kShape;
+    std::vector<om::CpuMissService::Layer> layers = {
+        {.records = nullptr, .record_stride = stride, .format = kBenchFormat, .slots = slots.data()}};
+    om::PeerMissService service(layers, options);
+    ops::MoeCpuChannel channel = service.channel(0);
+    channel.pcie_divisor       = 0; // every miss to the peer, as the server's decode
+
+    // One call: with the channel (its misses to the peer), with every expert held (the reference), or its resident
+    // experts alone. Its time on device 0's clock, in microseconds.
+    enum class Mode : std::uint8_t { Peer, Held, Alone };
+    const auto run = [&](int i, Mode mode) {
+        const LayerCall& c = calls[static_cast<std::size_t>(i)];
+        ops::MoeExpertSource source;
+        source.format        = kBenchFormat;
+        source.frame_base    = static_cast<const std::uint8_t*>(frames.p);
+        source.frames        = static_cast<const std::int32_t*>(mode == Mode::Peer ? split_table.p : held_table.p);
+        source.host_records  = static_cast<const std::uint8_t*>(mapped_bank);
+        source.record_stride = stride;
+        source.precast_input = true;
+        source.error         = static_cast<std::uint32_t*>(error.p);
+        if (mode == Mode::Peer) { source.cpu = channel; }
+        const int jobs = mode == Mode::Alone ? jobs_alone[static_cast<std::size_t>(i)] : jobs_with[static_cast<std::size_t>(i)];
+        const ops::MoeDispatch d = ops::carve_moe_dispatch(
+            static_cast<std::uint8_t*>(dispatches.p) + dispatch_bytes * static_cast<std::size_t>(2 * i + (mode == Mode::Alone ? 1 : 0)),
+            kExperts, kEntries);
+        const Tensor xt(x.p, DType::BF16, {kH, c.tokens});
+        Tensor out(outputs.p, DType::BF16, {kH, kTopK * c.tokens});
+        cuda_ok(cudaEventRecord(begin, stream), "cudaEventRecord");
+        if (jobs > 0) { ops::moe_experts_narrow(kShape, xt, d, source, kTopK, jobs, workspace.p, out, stream); }
+        cuda_ok(cudaEventRecord(end, stream), "cudaEventRecord");
+        cuda_ok(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+        check(service.failure().empty(), "the peer miss service failed: " + service.failure());
+        float ms = 0.0F;
+        cuda_ok(cudaEventElapsedTime(&ms, begin, end), "cudaEventElapsedTime");
+        const auto gap = std::chrono::steady_clock::now() + std::chrono::microseconds(kGapUs);
+        while (std::chrono::steady_clock::now() < gap) {}
+        return static_cast<double>(ms) * 1e3;
+    };
+    // The outputs of a call's entries (every token's slots it used).
+    const auto entries_of = [&](const LayerCall& c) {
+        std::vector<std::uint16_t> all(static_cast<std::size_t>(kH) * kTopK * static_cast<std::size_t>(c.tokens));
+        outputs.copy_to_host(all.data(), all.size() * 2);
+        std::array<int, kTokens> used{};
+        for (std::size_t k = 0; k < c.expert.size(); ++k) {
+            for (int t = c.first[k]; t < c.first[k] + c.ncols[k]; ++t) { ++used[static_cast<std::size_t>(t)]; }
+        }
+        std::vector<std::uint16_t> out;
+        for (int t = 0; t < c.tokens; ++t) {
+            for (int s = 0; s < used[static_cast<std::size_t>(t)]; ++s) {
+                const auto* at = all.data() + static_cast<std::size_t>(t * kTopK + s) * kH;
+                out.insert(out.end(), at, at + kH);
+            }
+        }
+        return out;
+    };
+    const double n = static_cast<double>(kCalls) * kPasses;
+    const auto per = [&](std::uint64_t ns, std::uint64_t count) { return count != 0 ? static_cast<double>(ns) * 1e-3 / static_cast<double>(count) : 0.0; };
+    for (int i = 0; i < kCalls; ++i) { // the pass not counted: every call against its all-held reference
+        (void)run(i, Mode::Held);
+        const std::vector<std::uint16_t> reference = entries_of(calls[static_cast<std::size_t>(i)]);
+        (void)run(i, Mode::Peer);
+        check(entries_of(calls[static_cast<std::size_t>(i)]) == reference,
+              "layer call " + std::to_string(i) + ": the outputs with the peer differ from those with every expert held");
+    }
+    service.set_timed(true);
+    const om::PeerMissService::NarrowStats before = service.narrow_stats();
+    double with_peer = 0.0;
+    for (int pass = 0; pass < kPasses; ++pass) {
+        for (int i = 0; i < kCalls; ++i) { with_peer += run(i, Mode::Peer); }
+    }
+    const om::PeerMissService::NarrowStats after = service.narrow_stats();
+    service.set_timed(false);
+    const std::uint64_t published = after.published - before.published, legs = after.legs - before.legs;
+    std::printf("bench: layer calls, %d drawn (%.2f resident experts of %.2f entries and %.2f misses a call) through the "
+                "peer on %s: %.1f us a call on device 0's clock; plan %.1f us, own work %.1f us after the publish, wait "
+                "on the peer %.1f us; leg %.1f us (%llu of %llu answered before the wait looked)\n",
+                kCalls, resident_experts / kCalls, resident_entries / kCalls, miss_experts / kCalls,
+                service.device_name().c_str(), with_peer / n, per(after.plan_ns - before.plan_ns, published),
+                per(after.own_ns - before.own_ns, published), per(after.wait_ns - before.wait_ns, published),
+                per(after.leg_ns - before.leg_ns, legs), static_cast<unsigned long long>(after.ready_legs - before.ready_legs),
+                static_cast<unsigned long long>(legs));
+    double alone = 0.0;
+    for (int pass = 0; pass < kPasses; ++pass) {
+        for (int i = 0; i < kCalls; ++i) { alone += run(i, Mode::Alone); }
+    }
+    std::printf("bench: layer calls, the resident experts alone on device 0: %.1f us a call; floor %.1f us (their records "
+                "at 1 TB/s)\n",
+                alone / n, static_cast<double>(bytes) * resident_experts / kCalls / 1e12 * 1e6);
+    cuda_ok(cudaEventDestroy(begin), "cudaEventDestroy");
+    cuda_ok(cudaEventDestroy(end), "cudaEventDestroy");
+    cuda_ok(cudaStreamDestroy(stream), "cudaStreamDestroy");
+    for (const char* name : {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_FUSED_INPUT"}) { (void)unsetenv(name); }
 }
 
 // --bench's legs: with NINFER_TEST_PEER_LIBRARY (the other architecture's library, as the server pairs them) and a
