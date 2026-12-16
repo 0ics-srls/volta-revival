@@ -38,6 +38,8 @@
 #   NINFER_PEER_PREFILL_INTERLEAVE  with it, 1 runs each wide call in two halves whose layers alternate, so the
 #                         primary computes one half while the peer computes the other's experts; 2 runs the same
 #                         halves one after the other (the same results, without the overlap); 0 (default) whole calls
+#   NINFER_SM89_WIDE_TC=1 the RTX 4090's wide prompt calls compute Swift Q8's experts with int8 tensor cores instead of
+#                         the dp4a kernels: the same results bit for bit; decode is unchanged; passed on as given
 #   NINFER_PEER_PREFILL_ROUTED=0  with it, the peer loads each piece's expert records once the piece arrives instead
 #                         of loading the call's records ahead from its whole routing (default 1); to compare the two
 #   NINFER_HOST           listen address (default 127.0.0.1); NINFER_PORT (default 8080)

@@ -319,8 +319,9 @@ set_tests_properties(ninfer_peer_qwen4_forward_test PROPERTIES SKIP_RETURN_CODE 
 # computes the wide calls' experts only with the flag (resident pairs only with a share), one layer call hands it
 # 4,096 packed columns or more, and each flagged run's prompt logits stay within 40 * 2^-8 of the run without it. Then
 # with NINFER_PEER_PREFILL_INTERLEAVE at resident shares 0 and 50: the calls in interleaved halves give the prompt's
-# logits, every decode round's logits and the ids of the same halves in sequence, bit for bit. Skipped (77) without
-# NINFER_TEST_QWEN4EXP_ARTIFACT.
+# logits, every decode round's logits and the ids of the same halves in sequence, bit for bit. Last, the int8
+# tensor-core route of wide Q8_0 calls (NINFER_SM89_WIDE_TC) off and on, with the peer's prefill in halves and without:
+# the same logits, rounds and ids, bit for bit. Skipped (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_test ninfer_peer_qwen4_forward_test --prefill)
 set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0;NINFER_PEER_PREFILL_PIECE=1536")
@@ -335,3 +336,10 @@ set_tests_properties(ninfer_peer_qwen4_prefill_bench_test PROPERTIES SKIP_RETURN
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_interleave_bench_test ninfer_peer_qwen4_forward_test --bench)
 set_tests_properties(ninfer_peer_qwen4_prefill_interleave_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_NGRAM_MAPPED=1;NINFER_PEER_PREFILL_INTERLEAVE=1")
+# The same two benches with the sm_89 card's wide Q8_0 experts on the int8 tensor-core route (NINFER_SM89_WIDE_TC=1).
+ninfer_add_test_variant(ninfer_peer_qwen4_prefill_tc_bench_test ninfer_peer_qwen4_forward_test --bench)
+set_tests_properties(ninfer_peer_qwen4_prefill_tc_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_NGRAM_MAPPED=1;NINFER_SM89_WIDE_TC=1")
+ninfer_add_test_variant(ninfer_peer_qwen4_prefill_interleave_tc_bench_test ninfer_peer_qwen4_forward_test --bench)
+set_tests_properties(ninfer_peer_qwen4_prefill_interleave_tc_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_NGRAM_MAPPED=1;NINFER_PEER_PREFILL_INTERLEAVE=1;NINFER_SM89_WIDE_TC=1")

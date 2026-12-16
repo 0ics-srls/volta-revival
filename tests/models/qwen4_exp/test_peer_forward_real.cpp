@@ -32,6 +32,9 @@
 //                 interleaved (1) and in sequence (2). The prompt's logits, every decode round's logits and the ids
 //                 are the same bit for bit either way (the overlap changes when work runs, never what it computes),
 //                 and within 40 * 2^-8 of the run without the flag.
+//   int8 route    then NINFER_SM89_WIDE_TC off and on, with the peer's prefill in interleaved halves and without it:
+//                 the sm_89 card's wide Q8_0 experts on the int8 tensor-core route give the prompt's logits, every
+//                 decode round's logits and the ids of the narrow route, bit for bit.
 
 #include "models/qwen4_exp/execution/forward.h"
 #include "models/qwen4_exp/program/program.h"
@@ -376,6 +379,40 @@ void prefill_case(const std::string& artifact, const std::string& library) {
         expect(g.finite && g.normwise <= 40.0 * 0x1p-8,
                label + ": the prompt's logits are within 40 * 2^-8 of the run without NINFER_PEER_PREFILL");
     }
+    // NINFER_SM89_WIDE_TC: the wide Q8_0 experts of an sm_89 card (the primary's, or the peer library's when the
+    // V100 is the primary) on the int8 tensor-core route give the narrow route's bits: the prompt's logits, every
+    // decode round's logits and the ids are identical with the route off and on, with the peer's prefill in
+    // interleaved halves and without it.
+    const auto same_run = [&](const std::string& label, const Run& off_run, const Run& on_run) {
+        const Sitting& a = off_run.sitting;
+        const Sitting& b = on_run.sitting;
+        std::printf("%s: route off %llu rounds, digest %016llx; on %llu rounds, digest %016llx\n", label.c_str(),
+                    static_cast<unsigned long long>(a.rounds), static_cast<unsigned long long>(a.digest),
+                    static_cast<unsigned long long>(b.rounds), static_cast<unsigned long long>(b.digest));
+        expect(!on_run.logits.empty() && on_run.logits == off_run.logits,
+               label + ": the prompt's logits with the route are those without, bit for bit");
+        expect(a.runs.size() == 1 && b.runs.size() == 1 && a.runs[0].ids == b.runs[0].ids && b.rounds > 0 &&
+                   a.rounds == b.rounds && a.digest == b.digest,
+               label + ": every decode round's logits and the ids with the route are those without, bit for bit");
+    };
+    const auto routes = [&](const std::string& label) {
+        Run off_run, on_run;
+        {
+            const ScopedEnv route("NINFER_SM89_WIDE_TC", "0");
+            off_run = run();
+        }
+        {
+            const ScopedEnv route("NINFER_SM89_WIDE_TC", "1");
+            on_run = run();
+        }
+        same_run(label, off_run, on_run);
+    };
+    {
+        const ScopedEnv interleave("NINFER_PEER_PREFILL_INTERLEAVE", "1");
+        routes("NINFER_SM89_WIDE_TC with the peer's prefill in interleaved halves");
+    }
+    const ScopedEnv peer_off("NINFER_PEER_PREFILL", "0");
+    routes("NINFER_SM89_WIDE_TC without the peer's prefill");
 }
 
 // The peer leg's bench (--bench): with NINFER_PEER_PREFILL=1, in calls of 16,384 columns, on a 12 GiB expert cache (as
