@@ -23,6 +23,8 @@
 # Optional:
 #   NINFER_PEER_DECODE    1 = plain decoding rounds also send their misses to the peer; passed on as given
 #   NINFER_PEER_PCIE_DIVISOR  passed on as given
+#   NINFER_PEER_EVICT_HELD=1  the peer's cache makes room first with the records the primary holds (decode never asks
+#                         the peer for them) instead of the least recently used; the same results; passed on as given
 #   NINFER_PEER_PREFILL=1 wide prompt calls (NINFER_WIDE_CHUNK) hand the peer the experts the primary does not hold:
 #                         the peer computes them from its own memory beside the primary's own, and the primary streams
 #                         none of them from RAM; passed on as given

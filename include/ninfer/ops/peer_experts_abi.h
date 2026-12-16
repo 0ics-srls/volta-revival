@@ -34,6 +34,8 @@
 //
 // Version 6 adds ninfer_peer_records (the records every call so far loaded); calls and configuration are version 5's.
 //
+// Version 7 adds ninfer_peer_primary: the primary's residency, which the cache consults when it must evict.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -50,7 +52,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 6U
+#define NINFER_PEER_ABI_VERSION 7U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -163,6 +165,13 @@ NINFER_PEER_API int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerW
 // Version 6: the records copied into the peer's cache since it was opened, by calls of either kind, and of them those
 // that took the frame of another record. Host counters: it calls no CUDA function and changes nothing.
 NINFER_PEER_API int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded, uint64_t* evicted);
+
+// Version 7: the primary's residency, host memory the caller keeps alive and updates as it likes: expert e of layer l
+// is held by the primary when table[l * stride + e] >= 0. A record must leave the cache to make room: the least
+// recently used of the ones the primary holds (which its narrow calls do not ask for) goes first, among the least
+// recently used frames, and never a record of the running call; else the least recently used one. Null (the default)
+// clears it. Where the records sit changes, never what a call computes. Not while a call runs on another thread.
+NINFER_PEER_API int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, int32_t stride);
 
 NINFER_PEER_API int ninfer_peer_close(NinferPeer* peer);
 NINFER_PEER_API const char* ninfer_peer_error(const NinferPeer* peer);

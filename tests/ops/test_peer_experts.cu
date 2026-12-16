@@ -6,6 +6,7 @@
 // each, every fourth); without it they are random records of three Qwen4-35B-A3B formats, so the test never skips.
 // Requests of 1, 8 and 64 jobs with 1 and 8 columns a job, then one of mixed widths in which an expert takes several
 // jobs. The peer's cache is smaller than the experts the test asks for, so records leave it and are read again.
+// Last, with the primary's residency (ninfer_peer_primary) the records the primary holds leave the cache first.
 //
 // Usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so>
 
@@ -66,6 +67,7 @@ struct Library {
     int (*open)(const NinferPeerConfig*, NinferPeer**)   = nullptr;
     int (*compute)(NinferPeer*, const NinferPeerCall*)   = nullptr;
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
+    int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
     int (*close)(NinferPeer*)                            = nullptr;
     const char* (*error)(const NinferPeer*)              = nullptr;
 
@@ -74,6 +76,7 @@ struct Library {
         open    = reinterpret_cast<decltype(open)>(symbol("ninfer_peer_open"));
         compute = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
         records = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
+        primary = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
         close   = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error   = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
     }
@@ -306,6 +309,55 @@ int main(int argc, char** argv) {
                     format_name(layers[static_cast<std::size_t>(l)].format));
     }
     check(service.served_requests() == static_cast<std::uint64_t>(requests), "the CPU service did not serve every request");
+
+    // ninfer_peer_primary: a cache of 40 frames full of experts 0..39 (of the test's 64), the primary holding 20..39.
+    // Eight more experts then displace eight of 20..39, the least recently used of them, not 0..7; experts 0..15
+    // are still there (a call of them loads nothing). Without the table the same calls displace 0..7.
+    {
+        const auto run = [&](bool hint) {
+            NinferPeerConfig small = config;
+            small.max_jobs         = 16;
+            small.vram_bytes       = frame_bytes * 40;
+            NinferPeer* p          = nullptr;
+            check(library.open(&small, &p) == 0 && p != nullptr, std::string("ninfer_peer_open: ") + library.error(nullptr));
+            std::vector<std::int32_t> table(kExperts * layers.size(), -1);
+            for (int i = 20; i < 40; ++i) { table[static_cast<std::size_t>(i * (kExperts / kLoaded))] = i; }
+            if (hint) { check(library.primary(p, table.data(), kExperts) == 0, "ninfer_peer_primary failed"); }
+            const ops::MoeCpuChannel channel = service.channel(0);
+            const auto ask = [&](int from, int to) { // experts from..to - 1 of the test's, one column each
+                std::vector<std::int32_t> expert, ncols;
+                std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
+                std::vector<const std::uint8_t*> records;
+                for (int i = from; i < to; ++i) {
+                    expert.push_back(i * (kExperts / kLoaded));
+                    ncols.push_back(1);
+                    column.push_back({static_cast<std::int32_t>(i - from)});
+                    records.push_back(layers[0].slots[static_cast<std::size_t>(expert.back())]);
+                }
+                NinferPeerCall call{};
+                call.layer  = 0;
+                call.jobs   = to - from;
+                call.expert = expert.data();
+                call.ncols  = ncols.data();
+                call.column = reinterpret_cast<const std::int32_t (*)[NINFER_PEER_JOB_COLUMNS]>(column.data());
+                call.record = records.data();
+                call.x      = channel.x;
+                call.y      = static_cast<std::uint16_t*>(y_peer.p);
+                std::uint64_t before = 0, after = 0, evicted = 0;
+                check(library.records(p, &before, &evicted) == 0, "ninfer_peer_records failed");
+                check(library.compute(p, &call) == 0, std::string("ninfer_peer_compute: ") + library.error(p));
+                check(library.records(p, &after, &evicted) == 0, "ninfer_peer_records failed");
+                return after - before;
+            };
+            for (int from = 0; from < 40; from += 16) { (void)ask(from, std::min(from + 16, 40)); }
+            check(ask(40, 48) == 8, "eight new experts are loaded");
+            const std::uint64_t reloaded = ask(0, 16);
+            check(library.close(p) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+            return reloaded;
+        };
+        check(run(true) == 0, "with the primary's table the records it does not hold stay");
+        check(run(false) == 8, "without it the least recently used records leave");
+    }
 
     // A call the library must refuse: it then keeps refusing, with the first reason.
     {

@@ -26,6 +26,7 @@ Variables:
 | `NINFER_PEER_LIBRARY` | `libninfer_peer_experts.so` built for the peer (required) |
 | `NINFER_PEER_DECODE` | `1`: plain decoding rounds also send their misses to the peer |
 | `NINFER_PEER_PCIE_DIVISOR` | passed on to the server as given |
+| `NINFER_PEER_EVICT_HELD` | `1`: when the peer's cache must make room, it evicts first (among its least recently used records) the ones the primary holds, which decode and verification never ask the peer for, instead of the least recently used; the same results, only where the records sit changes |
 | `NINFER_PEER_PREFILL` | `1`: in wide prompt calls the peer computes the experts the primary does not hold, from its own memory, beside the primary's own; the primary streams none of them from RAM. Not bit for bit the run without it (the peer's sums arrive rounded to BF16; the V100's from its FP16 tensor-core kernels) |
 | `NINFER_PEER_PREFILL_SHARE` | with `NINFER_PEER_PREFILL=1`: `0`-`100` (default `100`), the percent of each layer's non-resident experts, the least used first, left to the peer; the others are streamed into the primary as without it |
 | `NINFER_PEER_PREFILL_PIECE` | with `NINFER_PEER_PREFILL=1`: the tokens the peer computes at a time, a multiple of 64 from 64 to 16384 (default 4096); smaller pieces overlap more of the copies between the cards with its work |

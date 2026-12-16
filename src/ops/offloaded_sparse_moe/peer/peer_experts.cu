@@ -227,6 +227,12 @@ public:
     void compute_wide(const NinferPeerWideCall& call, bool counted);
     std::uint64_t loaded() const noexcept { return loaded_; }
     std::uint64_t evicted() const noexcept { return evicted_; }
+    // ninfer_peer_primary: where the primary's residency is (null: not given).
+    void set_primary(const std::int32_t* table, std::int32_t stride) {
+        require(table == nullptr || stride >= max_experts_, "the primary's table stride is below a layer's experts");
+        primary_        = table;
+        primary_stride_ = stride;
+    }
 
 private:
     // Per call, the host builds one control block and uploads it once: the layer's frame table, the two column
@@ -273,6 +279,15 @@ private:
     std::vector<std::uint8_t> seen_;
     std::uint64_t fetches_ = 0; // records fetched so far (their staging buffer alternates)
     std::uint64_t loaded_ = 0, evicted_ = 0; // records copied into the cache, and of them those that displaced one
+    // ninfer_peer_primary's table, and per frame the call that last touched it (call_ counts the calls): frame_of's
+    // victim among the first kPrimaryScan frames of lru_ whose record the primary holds, never one of the running call.
+    static constexpr int kPrimaryScan = 256;
+    const std::int32_t* primary_   = nullptr;
+    std::int32_t primary_stride_   = 0;
+    std::vector<std::uint64_t> touched_; // [frames]
+    std::uint64_t call_ = 0;
+    // The frame to give a record that misses: see primary_.
+    std::int32_t victim() const;
 };
 
 Peer::Peer(const NinferPeerConfig& c) {
@@ -330,6 +345,7 @@ Peer::Peer(const NinferPeerConfig& c) {
     const std::int32_t call_jobs = std::min({call_entries_, max_jobs_, max_experts_});
 
     owner_.assign(static_cast<std::size_t>(frames), FrameOwner{});
+    touched_.assign(static_cast<std::size_t>(frames), 0);
     at_.reserve(static_cast<std::size_t>(frames));
     for (std::int32_t f = 0; f < static_cast<std::int32_t>(frames); ++f) { at_.push_back(lru_.insert(lru_.end(), f)); }
     cursor_.assign(static_cast<std::size_t>(max_experts_), 0);
@@ -357,13 +373,30 @@ Peer::Peer(const NinferPeerConfig& c) {
     }
 }
 
+std::int32_t Peer::victim() const {
+    if (primary_ != nullptr) {
+        int scanned = 0;
+        for (auto it = lru_.begin(); it != lru_.end() && scanned < kPrimaryScan; ++it, ++scanned) {
+            const std::int32_t f     = *it;
+            const FrameOwner& owner  = owner_[static_cast<std::size_t>(f)];
+            if (owner.layer < 0 || touched_[static_cast<std::size_t>(f)] == call_) { continue; }
+            // The caller's table, written by its own thread: a relaxed read of a hint.
+            const std::int32_t held = __atomic_load_n(
+                primary_ + static_cast<std::size_t>(owner.layer) * static_cast<std::size_t>(primary_stride_) + owner.expert,
+                __ATOMIC_RELAXED);
+            if (held >= 0) { return f; }
+        }
+    }
+    return lru_.front();
+}
+
 // The frame that holds the expert's record, most recently used from now on; a record not in the cache is copied
-// from `record` into the least recently used frame, whose expert leaves the cache.
+// from `record` into the frame victim() gives, whose expert leaves the cache.
 std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::uint8_t* record, cudaStream_t on) {
     LayerState& l       = layers_[static_cast<std::size_t>(layer)];
     std::int32_t& frame = l.frames[static_cast<std::size_t>(expert)];
     if (frame < 0) {
-        frame             = lru_.front();
+        frame             = victim();
         FrameOwner& owner = owner_[static_cast<std::size_t>(frame)];
         if (owner.layer >= 0) {
             layers_[static_cast<std::size_t>(owner.layer)].frames[static_cast<std::size_t>(owner.expert)] = -1;
@@ -376,6 +409,7 @@ std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::
                      "upload of a record");
     }
     lru_.splice(lru_.end(), lru_, at_[static_cast<std::size_t>(frame)]);
+    touched_[static_cast<std::size_t>(frame)] = call_;
     return frame;
 }
 
@@ -383,6 +417,7 @@ void Peer::compute(const NinferPeerCall& call) {
     require(call.layer >= 0 && call.layer < static_cast<std::int32_t>(layers_.size()), "no such layer");
     require(call.jobs >= 0 && call.jobs <= max_jobs_, "the call has too many jobs");
     if (call.jobs == 0) { return; }
+    ++call_;
     require(call.expert != nullptr && call.ncols != nullptr && call.column != nullptr && call.record != nullptr &&
                 call.x != nullptr && call.y != nullptr,
             "the call is incomplete");
@@ -543,6 +578,7 @@ void Peer::upload_frames(const LayerState& layer, int s) {
 
 void Peer::compute_wide(const NinferPeerWideCall& call, bool counted) {
     require(wide_columns_ > 0, "the peer was opened without the wide entry");
+    ++call_;
     require(call.layer >= 0 && call.layer < static_cast<std::int32_t>(layers_.size()), "no such layer");
     require(call.columns >= 0, "a wide call's column count is negative");
     if (call.columns == 0) { return; }
@@ -774,6 +810,11 @@ int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded, uint64_t* evic
     *loaded  = peer->peer->loaded();
     *evicted = peer->peer->evicted();
     return 0;
+}
+
+int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, int32_t stride) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    return guarded(peer->error, [&] { peer->peer->set_primary(table, stride); });
 }
 
 int ninfer_peer_close(NinferPeer* peer) {

@@ -355,6 +355,10 @@ bool peer_prefill_routed() { return env_whole("NINFER_PEER_PREFILL_ROUTED", 0, 1
 // of one sequence, the drafter's calls and the sampling mark their stages on the device stream's clock; the request
 // line then reports them per round. Off (the default) nothing is marked.
 bool decode_stages_requested() { return env_whole("NINFER_DECODE_STAGES", 0, 1, 0) == 1; }
+// --peer-device: NINFER_PEER_EVICT_HELD=1 hands the peer this GPU's expert table (PeerMissService::set_primary_table):
+// when the peer's cache must make room it evicts first the records this GPU holds, never asked of it in decode. Where
+// the peer keeps its records changes, not what it computes. Off (the default): least recently used.
+bool peer_evict_held_requested() { return env_whole("NINFER_PEER_EVICT_HELD", 0, 1, 0) == 1; }
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -2005,6 +2009,12 @@ public:
                                       : std::string("off")));
             if (!peer_prefill_ && detail::peer_prefill_interleave() != 0) {
                 diagnostic("NINFER_PEER_PREFILL_INTERLEAVE: ignored, it needs NINFER_PEER_PREFILL=1");
+            }
+            // NINFER_PEER_EVICT_HELD=1: the peer's cache makes room first with the records this GPU holds, which its
+            // decode and verification rounds never ask the peer for (their misses are the experts this GPU lacks).
+            if (detail::peer_evict_held_requested() && residency_) {
+                peer->set_primary_table(residency_->host_table(), static_cast<int>(c_.moe->experts));
+                diagnostic("NINFER_PEER_EVICT_HELD: the peer's cache evicts the records this GPU holds first");
             }
             miss_service_ = std::move(peer);
             return;

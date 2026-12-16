@@ -653,6 +653,9 @@ public:
         std::uint64_t requests = 0, experts = 0, loaded = 0, evicted = 0, busy_ns = 0;
     };
     [[nodiscard]] NarrowStats narrow_stats() const noexcept;
+    // NINFER_PEER_EVICT_HELD: the primary's residency (ninfer_peer_primary; host I32, expert e of layer l held when
+    // table[l * stride + e] >= 0), which the peer's cache evicts first; null clears it. The caller keeps it alive.
+    void set_primary_table(const std::int32_t* table, int stride);
 
     // The peer as CUDA names it, and the budget its cache was opened with.
     [[nodiscard]] const std::string& device_name() const noexcept;

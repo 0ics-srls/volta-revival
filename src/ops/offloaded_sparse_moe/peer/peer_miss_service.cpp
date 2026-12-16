@@ -124,13 +124,14 @@ Device find_device(const std::string& wanted, int primary) {
     return devices[static_cast<std::size_t>(found.front())];
 }
 
-// The peer library's six functions. The handle is closed when the last user of the functions is gone.
+// The peer library's seven functions. The handle is closed when the last user of the functions is gone.
 struct Library {
     void* handle                                                      = nullptr;
     int (*open)(const NinferPeerConfig*, NinferPeer**)                = nullptr;
     int (*compute)(NinferPeer*, const NinferPeerCall*)                = nullptr;
     int (*compute_wide)(NinferPeer*, const NinferPeerWideCall*)       = nullptr;
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
+    int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
     int (*close)(NinferPeer*)                                         = nullptr;
     const char* (*error)(const NinferPeer*)                           = nullptr;
 
@@ -166,6 +167,7 @@ struct Library {
         compute      = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
         compute_wide = reinterpret_cast<decltype(compute_wide)>(symbol("ninfer_peer_compute_wide"));
         records      = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
+        primary      = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
         close        = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error        = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
 #endif
@@ -923,6 +925,16 @@ MoeCpuChannel PeerMissService::channel(int layer) const {
 
 std::uint64_t PeerMissService::served_requests() const noexcept { return impl_->served.load(std::memory_order_relaxed); }
 std::uint64_t PeerMissService::served_experts() const noexcept { return impl_->experts.load(std::memory_order_relaxed); }
+void PeerMissService::set_primary_table(const std::int32_t* table, int stride) {
+    Impl& s = *impl_;
+    const std::lock_guard<std::mutex> lock(s.library_mutex); // between the service threads' calls
+    if (s.library.primary(s.peer, table, stride) != 0) {
+        const char* why = s.library.error(s.peer);
+        throw std::runtime_error(std::string("peer miss service: the peer library refused the primary's table: ") +
+                                 (why != nullptr ? why : "unknown error"));
+    }
+}
+
 PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
     const Impl& s = *impl_;
     return {.requests = s.served.load(std::memory_order_relaxed),
