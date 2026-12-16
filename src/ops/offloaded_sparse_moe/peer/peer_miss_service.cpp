@@ -936,8 +936,9 @@ PeerMissService::PeerMissService(std::vector<Layer> layers, Options options) : i
         mapped(sizeof(std::uint16_t) * hidden * static_cast<std::size_t>(o.max_jobs) * kMaxColumns));
     s.done      = static_cast<std::uint32_t*>(mapped(64));
     s.heartbeat = s.done + 2;
-    cuda_require(cudaMalloc(&s.sequence, sizeof(std::uint32_t)), "cudaMalloc");
-    cuda_require(cudaMemset(s.sequence, 0, sizeof(std::uint32_t)), "cudaMemset");
+    // The channel's device block: the publish counter, the counters' switch (set_timed) and the counters.
+    cuda_require(cudaMalloc(&s.sequence, kChannelDeviceBytes), "cudaMalloc");
+    cuda_require(cudaMemset(s.sequence, 0, kChannelDeviceBytes), "cudaMemset");
     if (wide) {
         // Pinned for every context (the peer library's copies read and write it), not mapped: copies only.
         // The packed x, ids, weights and count, then each slot's sums.
@@ -1068,6 +1069,18 @@ PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
         out.legs         = legs[1];
         out.ready_legs   = legs[2];
     }
+    // The channel's own counters, on the primary (zero while they never counted; a failed copy leaves them zero).
+    std::array<std::uint64_t, kLocalCounterCount> local{};
+    if (cudaMemcpy(local.data(), s.sequence, sizeof(local), cudaMemcpyDefault) == cudaSuccess) {
+        out.local_calls   = local[kLocalCalls];
+        out.local_entries = local[kLocalEntries];
+        for (std::size_t b = 0; b < kLocalExpertBuckets; ++b) { out.local_experts_per_call[b] = local[kLocalExperts + b]; }
+        for (std::size_t b = 0; b < kLocalColumnBuckets; ++b) { out.local_columns_per_expert[b] = local[kLocalColumns + b]; }
+        out.plan_ns   = local[kLocalPlanNs];
+        out.own_ns    = local[kLocalOwnNs];
+        out.published = local[kLocalPublished];
+        out.wait_ns   = local[kLocalWaitNs];
+    }
     return out;
 }
 
@@ -1080,8 +1093,11 @@ void PeerMissService::set_timed(bool on) {
                                  (why != nullptr ? why : "unknown error"));
     }
     s.timed.store(on, std::memory_order_relaxed);
-    // The waits read the switch with the answered sequence; a call already waiting sees it from its next look.
+    // The waits read the switch with the answered sequence; a call already waiting sees it from its next look. The
+    // plans and the waits read its device copy for the channel's own counters (LocalCounter).
     std::atomic_ref<std::uint32_t>(s.done[kLegSwitchWord]).store(on ? 1U : 0U, std::memory_order_release);
+    const std::uint32_t local = on ? 1U : 0U;
+    cuda_require(cudaMemcpy(s.sequence + 1, &local, sizeof(local), cudaMemcpyDefault), "cudaMemcpy of the counters' switch");
 }
 
 std::uint64_t PeerMissService::process_served_experts() noexcept {

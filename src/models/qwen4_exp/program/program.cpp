@@ -8309,7 +8309,7 @@ private:
                 const std::uint64_t calls     = now.requests - then.requests;
                 const std::uint64_t loaded    = now.loaded - then.loaded;
                 const double busy             = static_cast<double>(now.busy_ns - then.busy_ns) * 1e-9;
-                char line[1536];
+                char line[3072];
                 const int used = std::snprintf(line, sizeof(line),
                               "decode misses: %llu; by the %s %llu in %llu layer calls (%.2f s in its library, %.1f us a "
                               "call; %llu records loaded for them, %llu evicting one), by this GPU from RAM %llu; "
@@ -8358,6 +8358,34 @@ private:
                                   calls != 0 ? static_cast<double>(now.entries - then.entries) / static_cast<double>(calls) : 0.0,
                                   calls != 0 ? static_cast<double>(now.columns - then.columns) / static_cast<double>(calls) : 0.0);
                     shape += item;
+                    // This GPU's side of the same layer calls: its resident experts, and per call that published the
+                    // plan up to the publish, its own work after it (experts, shared expert) and its wait on the peer.
+                    const std::uint64_t local_calls = now.local_calls - then.local_calls;
+                    const std::uint64_t publishes   = now.published - then.published;
+                    shape += "; this GPU's side, resident experts a call:";
+                    for (std::size_t b = 0; b < ops::offloaded_moe::kLocalExpertBuckets; ++b) {
+                        std::snprintf(item, sizeof(item), " %s %llu", Peer::kLocalExpertBucketNames[b],
+                                      static_cast<unsigned long long>(now.local_experts_per_call[b] -
+                                                                      then.local_experts_per_call[b]));
+                        shape += item;
+                    }
+                    shape += "; columns a resident expert:";
+                    for (std::size_t b = 0; b < ops::offloaded_moe::kLocalColumnBuckets; ++b) {
+                        std::snprintf(item, sizeof(item), " %s %llu", Peer::kColumnBucketNames[b],
+                                      static_cast<unsigned long long>(now.local_columns_per_expert[b] -
+                                                                      then.local_columns_per_expert[b]));
+                        shape += item;
+                    }
+                    char split[192];
+                    std::snprintf(split, sizeof(split),
+                                  "; %.2f resident entries a call (%llu calls); a call that published: plan %.1f us, own "
+                                  "work %.1f us after the publish, wait on the peer %.1f us",
+                                  local_calls != 0 ? static_cast<double>(now.local_entries - then.local_entries) /
+                                                         static_cast<double>(local_calls)
+                                                   : 0.0,
+                                  static_cast<unsigned long long>(local_calls), per(now.plan_ns - then.plan_ns, publishes),
+                                  per(now.own_ns - then.own_ns, publishes), per(now.wait_ns - then.wait_ns, publishes));
+                    shape += split;
                     const std::size_t at = std::strlen(line);
                     std::snprintf(line + at, sizeof(line) - at, "%s", shape.c_str());
                 }

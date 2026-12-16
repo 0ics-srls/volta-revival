@@ -186,8 +186,10 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options) : imp
     s.y         = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * hidden * o.max_jobs * kMaxColumns));
     s.done      = static_cast<std::uint32_t*>(mapped(64));
     s.heartbeat = s.done + 2;
-    cuda_require(cudaMalloc(&s.sequence, sizeof(std::uint32_t)), "cudaMalloc");
-    cuda_require(cudaMemset(s.sequence, 0, sizeof(std::uint32_t)), "cudaMemset");
+    // The channel's device block: the publish counter, and the counters' switch (never set here: the CPU's calls are not
+    // counted).
+    cuda_require(cudaMalloc(&s.sequence, kChannelDeviceBytes), "cudaMalloc");
+    cuda_require(cudaMemset(s.sequence, 0, kChannelDeviceBytes), "cudaMemset");
     s.thread = std::thread([&s] { s.serve(); });
 }
 

@@ -315,7 +315,7 @@ struct MoeCpuChannel {
     const std::uint16_t* y              = nullptr; // mapped BF16 [H, max_jobs * kMaxColumns]
     const std::uint32_t* done           = nullptr; // mapped; the host writes the answered sequence
     const std::uint32_t* heartbeat      = nullptr; // mapped; changes while the host is alive
-    std::uint32_t* sequence             = nullptr; // device counter of published requests
+    std::uint32_t* sequence             = nullptr; // device block (kChannelDeviceBytes): the publish counter first
     std::int32_t layer                  = 0;
     std::int32_t max_jobs               = 0; // 0 disables
     std::int32_t max_columns            = 0;
@@ -334,9 +334,33 @@ struct MoeCpuChannel {
 // heartbeat. With word kLegSwitchWord nonzero, the wait of each call counts its leg on the device clock, from the
 // plan's publish to the wait seeing the answer, into the three U64 at word kLegCountersWord: the sum, the calls, and
 // the calls whose answer was there at the wait's first look (PeerMissService::set_timed, NINFER_DECODE_STAGES).
+//
+// The channel's device block (MoeCpuChannel::sequence: kChannelDeviceBytes of the primary's memory, zero at first):
+// word 0 counts the published requests, word 1 is the device's copy of the leg switch. With it nonzero the plan and
+// the wait add each call's figures to the U64 counters of LocalCounter (device atomics, no round trip over PCIe): the
+// calls planned, the entries of their resident experts (the ones this GPU computes), how many resident experts each
+// call had (kLocalExpertBuckets: 0, 1, 2, 3-4, 5-8, 9-12, 13-16, more) and how many columns each one had
+// (kLocalColumnBuckets: 1, 2, 3, 4, 5-8, more); and for each call that published, the plan's time up to the publish,
+// the time from the publish to the wait's first look at done (this GPU's own work after it: its experts, the shared
+// expert), and the time from that look to the answer (0 when it was there: the wait on the peer).
 namespace offloaded_moe {
 inline constexpr std::size_t kLegSwitchWord   = 1;
 inline constexpr std::size_t kLegCountersWord = 4;
+inline constexpr std::size_t kChannelDeviceBytes = 256;
+inline constexpr std::size_t kLocalExpertBuckets = 8, kLocalColumnBuckets = 6;
+// U64 indices into the device block (index 0 holds words 0 and 1).
+enum LocalCounter : std::size_t {
+    kLocalCalls        = 1,
+    kLocalEntries      = 2,
+    kLocalExperts      = 3,                                  // kLocalExpertBuckets
+    kLocalColumns      = kLocalExperts + kLocalExpertBuckets, // kLocalColumnBuckets
+    kLocalPlanNs       = kLocalColumns + kLocalColumnBuckets,
+    kLocalOwnNs        = kLocalPlanNs + 1,
+    kLocalPublished    = kLocalOwnNs + 1,
+    kLocalWaitNs       = kLocalPublished + 1,
+    kLocalCounterCount = kLocalWaitNs + 1
+};
+static_assert(kLocalCounterCount * 8 <= kChannelDeviceBytes, "the channel's device block holds its counters");
 } // namespace offloaded_moe
 
 /// The narrow route's gate/up kernel (MoeExpertSource::gate_up_variant). Both compute the canonical
@@ -685,7 +709,18 @@ public:
         std::array<std::uint64_t, kExpertBuckets> experts_per_call{};
         std::array<std::uint64_t, kColumnBuckets> columns_per_expert{};
         std::uint64_t entries = 0, columns = 0;
+        // With set_timed, the primary's side of the same layer calls (the channel's LocalCounter): the calls planned,
+        // their resident experts' entries, resident experts a call (kLocalExpertBucketNames) and columns a resident
+        // expert (kColumnBucketNames); and over the calls that published, the plan's time up to the publish, this
+        // GPU's own work from the publish to its wait's first look, and the wait from that look to the answer.
+        std::uint64_t local_calls = 0, local_entries = 0;
+        std::array<std::uint64_t, kLocalExpertBuckets> local_experts_per_call{};
+        std::array<std::uint64_t, kLocalColumnBuckets> local_columns_per_expert{};
+        std::uint64_t plan_ns = 0, own_ns = 0, published = 0, wait_ns = 0;
     };
+    static constexpr std::array<const char*, kLocalExpertBuckets> kLocalExpertBucketNames = {
+        "0", "1", "2", "3-4", "5-8", "9-12", "13-16", "17+"};
+    static_assert(kLocalColumnBuckets == kColumnBuckets, "a resident expert's columns take the peer's buckets");
     [[nodiscard]] NarrowStats narrow_stats() const noexcept;
     // NINFER_DECODE_STAGES: times the narrow calls from now on (on) or stops (off): the library's split, and the
     // waits' leg counters in the channels' done block (kLegSwitchWord).

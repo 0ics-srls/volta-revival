@@ -1632,6 +1632,7 @@ struct CpuCall {
     std::int32_t job[moe::kMaxCpuJobs];    // each slot's job
     std::int32_t column[moe::kMaxCpuJobs]; // each slot's first column within its job (a multiple of 8)
     std::uint64_t published_ns;            // the device clock at the publish (the leg counters' start)
+    std::uint64_t planned_ns;              // the device clock at the plan's start (LocalCounter's plan time)
 };
 
 __device__ __forceinline__ std::uint64_t global_ns() {
@@ -1639,6 +1640,21 @@ __device__ __forceinline__ std::uint64_t global_ns() {
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     return now;
 }
+
+// The channel's device block (kChannelDeviceBytes): its counters, and whether they count (word 1, the leg switch's
+// device copy).
+__device__ __forceinline__ unsigned long long* local_counters(const MoeCpuChannel& channel) {
+    return reinterpret_cast<unsigned long long*>(channel.sequence);
+}
+__device__ __forceinline__ bool local_counting(const MoeCpuChannel& channel) {
+    return reinterpret_cast<const volatile std::uint32_t*>(channel.sequence)[1] != 0;
+}
+// The bucket of a call's resident experts (0, 1, 2, 3-4, 5-8, 9-12, 13-16, more) and of a resident expert's columns
+// (1, 2, 3, 4, 5-8, more): the order of offloaded_moe::LocalCounter's.
+__device__ __forceinline__ int local_expert_bucket(int n) {
+    return n <= 2 ? n : n <= 4 ? 3 : n <= 8 ? 4 : n <= 12 ? 5 : n <= 16 ? 6 : 7;
+}
+__device__ __forceinline__ int local_column_bucket(int n) { return n <= 4 ? n - 1 : n <= 8 ? 4 : 5; }
 
 static_assert(moe::kMaxCpuJobColumns == moe::kMaxColumns, "select_cpu_jobs mirrors the CPU job width");
 static_assert(moe::kMaxCpuSplitJobColumns == moe::kMaxCpuSplitColumns, "select_cpu_jobs mirrors the split width");
@@ -1672,7 +1688,10 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ int slot_first[moe::kMaxCpuJobs];
     __shared__ int slot_ncols[moe::kMaxCpuJobs];
     __shared__ int misses, chosen, publish_count;
+    // The channel's LocalCounter figures: this call's resident experts by their columns' bucket, and their entries.
+    __shared__ int resident_columns[moe::kLocalColumnBuckets], resident_entries;
     const auto& channel = source.cpu;
+    if (threadIdx.x == 0) { call->planned_ns = global_ns(); }
     const int jobs      = min(*dispatch.job_count, max_jobs);
     const int max_width = channel.max_job_columns;
     const int cap       = channel.max_jobs;
@@ -1688,19 +1707,41 @@ __global__ void __launch_bounds__(kThreads)
         carry[w]        = 0;
     }
     if (threadIdx.x < kMaskWords) { used[threadIdx.x] = 0; }
-    if (threadIdx.x == 0) { misses = 0; }
+    if (threadIdx.x < static_cast<int>(moe::kLocalColumnBuckets)) { resident_columns[threadIdx.x] = 0; }
+    if (threadIdx.x == 0) {
+        misses           = 0;
+        resident_entries = 0;
+    }
     __syncthreads();
+    const bool counting = local_counting(channel);
     int own = 0;
     for (int j = threadIdx.x; j < jobs; j += blockDim.x) {
         const int expert = dispatch.jobs[j];
+        const int count  = dispatch.offsets[expert + 1] - dispatch.offsets[expert];
+        if (counting && source.frames[expert] >= 0) {
+            atomicAdd(&resident_columns[local_column_bucket(count)], 1);
+            atomicAdd(&resident_entries, count);
+        }
         if (!cpu_eligible(expert)) { continue; }
         ++own;
-        const int count = dispatch.offsets[expert + 1] - dispatch.offsets[expert];
         if (count <= max_width) { atomicAdd(&width_misses[count], 1); }
     }
     own = masked_reduce_add(0xFFFFFFFFU, own);
     if (lane == 0) { atomicAdd(&misses, own); }
     __syncthreads();
+    if (counting && threadIdx.x == 0) {
+        unsigned long long* counters = local_counters(channel);
+        int resident                 = 0;
+        for (std::size_t b = 0; b < moe::kLocalColumnBuckets; ++b) {
+            resident += resident_columns[b];
+            if (resident_columns[b] != 0) {
+                atomicAdd(counters + moe::kLocalColumns + b, static_cast<unsigned long long>(resident_columns[b]));
+            }
+        }
+        atomicAdd(counters + moe::kLocalCalls, 1ULL);
+        atomicAdd(counters + moe::kLocalEntries, static_cast<unsigned long long>(resident_entries));
+        atomicAdd(counters + moe::kLocalExperts + local_expert_bucket(resident), 1ULL);
+    }
     // No misses (most decode calls once the cache is warm): return without touching mapped host memory.
     if (misses == 0) {
         if (threadIdx.x == 0) {
@@ -1847,6 +1888,7 @@ __global__ void __launch_bounds__(kThreads)
         const auto* beat          = reinterpret_cast<const volatile std::uint32_t*>(source.cpu.heartbeat);
         std::uint32_t seen        = beat != nullptr ? *beat : 0;
         std::uint64_t since       = global_ns();
+        const std::uint64_t first_look = since;
         const std::uint64_t limit = beat != nullptr ? moe::kHeartbeatTimeoutNs : 2000000000ULL;
         silent                    = false;
         bool waited               = false;
@@ -1878,9 +1920,18 @@ __global__ void __launch_bounds__(kThreads)
             // The host only reads the counters; the channel names the block read-only for the answer's sake.
             auto* legs = reinterpret_cast<volatile std::uint64_t*>(const_cast<std::uint32_t*>(source.cpu.done) +
                                                                    moe::kLegCountersWord);
-            legs[0]    = legs[0] + (global_ns() - call->published_ns);
+            const std::uint64_t answered = global_ns();
+            legs[0]    = legs[0] + (answered - call->published_ns);
             legs[1]    = legs[1] + 1;
             legs[2]    = legs[2] + (waited ? 0 : 1);
+            // LocalCounter: the plan up to the publish, this GPU's own work from it to the first look, and the wait.
+            if (local_counting(source.cpu)) {
+                unsigned long long* counters = local_counters(source.cpu);
+                atomicAdd(counters + moe::kLocalPlanNs, static_cast<unsigned long long>(call->published_ns - call->planned_ns));
+                atomicAdd(counters + moe::kLocalOwnNs, static_cast<unsigned long long>(first_look - call->published_ns));
+                atomicAdd(counters + moe::kLocalPublished, 1ULL);
+                atomicAdd(counters + moe::kLocalWaitNs, static_cast<unsigned long long>(waited ? answered - first_look : 0));
+            }
         }
     }
     __syncthreads();
