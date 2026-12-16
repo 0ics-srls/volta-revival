@@ -68,6 +68,7 @@ struct Library {
     int (*compute)(NinferPeer*, const NinferPeerCall*)   = nullptr;
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
+    int (*narrow_timing)(NinferPeer*, int, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*close)(NinferPeer*)                            = nullptr;
     const char* (*error)(const NinferPeer*)              = nullptr;
 
@@ -77,6 +78,7 @@ struct Library {
         compute = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
         records = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         primary = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
+        narrow_timing = reinterpret_cast<decltype(narrow_timing)>(symbol("ninfer_peer_narrow_timing"));
         close   = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error   = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
     }
@@ -350,7 +352,13 @@ int main(int argc, char** argv) {
                 return after - before;
             };
             for (int from = 0; from < 40; from += 16) { (void)ask(from, std::min(from + 16, 40)); }
+            // Timed from here on: the next call adds host and device time, the others none once it stops.
+            std::uint64_t host = 0, device = 0, host_after = 0, device_after = 0;
+            check(library.narrow_timing(p, 1, &host, &device) == 0 && host == 0 && device == 0,
+                  "ninfer_peer_narrow_timing starts at zero");
             check(ask(40, 48) == 8, "eight new experts are loaded");
+            check(library.narrow_timing(p, 0, &host_after, &device_after) == 0 && host_after > 0 && device_after > 0,
+                  "a timed call adds host and device time");
             const std::uint64_t reloaded = ask(0, 16);
             check(library.close(p) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
             return reloaded;

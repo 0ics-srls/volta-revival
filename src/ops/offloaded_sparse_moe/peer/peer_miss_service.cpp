@@ -124,7 +124,7 @@ Device find_device(const std::string& wanted, int primary) {
     return devices[static_cast<std::size_t>(found.front())];
 }
 
-// The peer library's seven functions. The handle is closed when the last user of the functions is gone.
+// The peer library's eight functions. The handle is closed when the last user of the functions is gone.
 struct Library {
     void* handle                                                      = nullptr;
     int (*open)(const NinferPeerConfig*, NinferPeer**)                = nullptr;
@@ -132,6 +132,7 @@ struct Library {
     int (*compute_wide)(NinferPeer*, const NinferPeerWideCall*)       = nullptr;
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
+    int (*narrow_timing)(NinferPeer*, int, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*close)(NinferPeer*)                                         = nullptr;
     const char* (*error)(const NinferPeer*)                           = nullptr;
 
@@ -168,6 +169,7 @@ struct Library {
         compute_wide = reinterpret_cast<decltype(compute_wide)>(symbol("ninfer_peer_compute_wide"));
         records      = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         primary      = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
+        narrow_timing = reinterpret_cast<decltype(narrow_timing)>(symbol("ninfer_peer_narrow_timing"));
         close        = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error        = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
 #endif
@@ -221,6 +223,8 @@ struct PeerMissService::Impl {
     std::atomic<std::int64_t> call_started{0};
     std::atomic<std::uint64_t> served{0}, experts{0};
     std::atomic<std::uint64_t> narrow_distinct{0}, narrow_loaded{0}, narrow_evicted{0}, narrow_busy_ns{0}; // NarrowStats
+    std::atomic<std::uint64_t> narrow_host_ns{0}, narrow_device_ns{0}; // set_timed: the library's sums
+    std::atomic<bool> timed{false};
     mutable std::mutex failure_mutex;
     std::string failure;
     std::mutex library_mutex; // one library call at a time: the miss thread's or the wide thread's
@@ -416,6 +420,13 @@ struct PeerMissService::Impl {
                     call_started.store(0, std::memory_order_release);
                     busy = now_ns() - began;
                     if (library.records(peer, &loaded, &evicted) != 0) { loaded = loaded_before, evicted = evicted_before; }
+                    if (timed.load(std::memory_order_relaxed)) {
+                        std::uint64_t host = 0, device = 0;
+                        if (library.narrow_timing(peer, 1, &host, &device) == 0) {
+                            narrow_host_ns.store(host, std::memory_order_relaxed);
+                            narrow_device_ns.store(device, std::memory_order_relaxed);
+                        }
+                    }
                 }
                 if (result != 0) {
                     const char* why = library.error(peer);
@@ -937,12 +948,36 @@ void PeerMissService::set_primary_table(const std::int32_t* table, int stride) {
 
 PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
     const Impl& s = *impl_;
-    return {.requests = s.served.load(std::memory_order_relaxed),
-            .experts  = s.narrow_distinct.load(std::memory_order_relaxed),
-            .loaded   = s.narrow_loaded.load(std::memory_order_relaxed),
-            .evicted  = s.narrow_evicted.load(std::memory_order_relaxed),
-            .busy_ns  = s.narrow_busy_ns.load(std::memory_order_relaxed)};
+    NarrowStats out{.requests  = s.served.load(std::memory_order_relaxed),
+                    .experts   = s.narrow_distinct.load(std::memory_order_relaxed),
+                    .loaded    = s.narrow_loaded.load(std::memory_order_relaxed),
+                    .evicted   = s.narrow_evicted.load(std::memory_order_relaxed),
+                    .busy_ns   = s.narrow_busy_ns.load(std::memory_order_relaxed),
+                    .host_ns   = s.narrow_host_ns.load(std::memory_order_relaxed),
+                    .device_ns = s.narrow_device_ns.load(std::memory_order_relaxed)};
+    if (s.timed.load(std::memory_order_relaxed)) {
+        // The device's sums in mapped memory: plain reads of words the device writes between calls.
+        const auto* legs = reinterpret_cast<const volatile std::uint64_t*>(s.done + kLegCountersWord);
+        out.leg_ns       = legs[0];
+        out.legs         = legs[1];
+        out.ready_legs   = legs[2];
+    }
+    return out;
 }
+
+void PeerMissService::set_timed(bool on) {
+    Impl& s = *impl_;
+    const std::lock_guard<std::mutex> lock(s.library_mutex);
+    if (s.library.narrow_timing(s.peer, on ? 1 : 0, nullptr, nullptr) != 0) {
+        const char* why = s.library.error(s.peer);
+        throw std::runtime_error(std::string("peer miss service: the peer library refused the narrow timing: ") +
+                                 (why != nullptr ? why : "unknown error"));
+    }
+    s.timed.store(on, std::memory_order_relaxed);
+    // The waits read the switch with the answered sequence; a call already waiting sees it from its next look.
+    std::atomic_ref<std::uint32_t>(s.done[kLegSwitchWord]).store(on ? 1U : 0U, std::memory_order_release);
+}
+
 std::uint64_t PeerMissService::process_served_experts() noexcept {
     return g_process_experts.load(std::memory_order_relaxed);
 }

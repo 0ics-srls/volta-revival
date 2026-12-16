@@ -56,8 +56,8 @@
 #                         leaves RAM to a second engine on the same host, the other rows are read from the drive
 #   NINFER_NGRAM_MAPPED=1 the n-gram table is mapped and served from the page cache, with no RAM reserved for it
 #                         (the server reads it; set NINFER_NGRAM_RAM_MIB=0 with it)
-#   NINFER_NGRAM_ADVISE=1 with it, each decode round asks the kernel to read its verification rows ahead as the drafts
-#                         arrive (madvise), so the round copies them from the page cache; passed on as given
+#   NINFER_NGRAM_ADVISE   1 (default) with it, each decode round asks the kernel to read its verification rows ahead as
+#                         the drafts arrive (madvise), so the round copies them from the page cache; 0 turns it off
 #   NINFER_HOST_CONTEXT_MIB  pinned RAM for conversation checkpoints (default 4096); a checkpoint of a
 #                         470,000-token conversation is 5.6 GiB, so parked conversations of that size need more
 #   NINFER_CPU_WORKERS    CPU threads of the server (default 16)
@@ -124,6 +124,9 @@ export NINFER_WIDE_CHUNK=16384                   # a prompt is processed in call
 # misses, and fewer promotions leave the link to them. Measured 2026-12-16, 24 varied prompts, writing at 30k / 469k
 # tokens: 8 -> 207 / 177 t/s, 32 -> 229 / 200 and 227 / 192, 64 -> 233 / 203, 128 -> 233 / 199.
 export NINFER_DECODE_PROMOTION_INTERVAL="${NINFER_DECODE_PROMOTION_INTERVAL:-64}"
+# With a mapped n-gram table, each round's verification rows are read ahead as its drafts arrive (PLE on a fresh
+# answer at 469k: 0.43 -> 0.075 ms a round). NINFER_NGRAM_ADVISE=0 turns it off.
+export NINFER_NGRAM_ADVISE="${NINFER_NGRAM_ADVISE:-1}"
 export NINFER_QSA_SKIP_DENSE_HIST=1
 if [ "$arrangement" = A ]; then
   # The sm_70 routes of deploy/v100-qwen4/serve.sh: the primary is the V100.

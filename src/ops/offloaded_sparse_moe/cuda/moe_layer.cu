@@ -1637,6 +1637,7 @@ struct CpuCall {
     std::int32_t jobs;    // request slots
     std::int32_t job[moe::kMaxCpuJobs];    // each slot's job
     std::int32_t column[moe::kMaxCpuJobs]; // each slot's first column within its job (a multiple of 8)
+    std::uint64_t published_ns;            // the device clock at the publish (the leg counters' start)
 };
 
 __device__ __forceinline__ std::uint64_t global_ns() {
@@ -1828,7 +1829,8 @@ __global__ void __launch_bounds__(kThreads)
         if (sequence == 0) { sequence = atomicAdd(channel.sequence, 1U) + 1U; }
         *reinterpret_cast<volatile std::uint32_t*>(&channel.request->sequence) = sequence;
         __threadfence_system();
-        call->pending = static_cast<std::int32_t>(sequence);
+        call->pending      = static_cast<std::int32_t>(sequence);
+        call->published_ns = global_ns(); // device memory: the wait counts the leg from here when asked to
     }
 }
 
@@ -1853,7 +1855,13 @@ __global__ void __launch_bounds__(kThreads)
         std::uint64_t since       = global_ns();
         const std::uint64_t limit = beat != nullptr ? moe::kHeartbeatTimeoutNs : 2000000000ULL;
         silent                    = false;
-        while (*done != sequence) {
+        bool waited               = false;
+        // Words 0 and 1 of the done block in one read: the answered sequence and the leg switch (kLegSwitchWord).
+        static_assert(moe::kLegSwitchWord == 1, "the switch is the done word's neighbour");
+        const auto* pair = reinterpret_cast<const volatile std::uint64_t*>(done);
+        std::uint64_t seen_pair = *pair;
+        while (static_cast<std::uint32_t>(seen_pair) != sequence) {
+            waited                  = true;
             const std::uint64_t now = global_ns();
             if (beat != nullptr && *beat != seen) {
                 seen  = *beat;
@@ -1866,8 +1874,20 @@ __global__ void __launch_bounds__(kThreads)
                 break;
             }
             __nanosleep(200);
+            seen_pair = *pair;
         }
         __threadfence_system();
+        // With the switch on, one CTA counts the call's leg (the calls of a stream run one after another: no other
+        // writer). A call whose answer was there at the first look ended no later than this GPU's own work (the third
+        // counter): its leg here is that work's, an upper bound of the peer's.
+        if (!silent && blockIdx.x == 0 && (seen_pair >> 32U) != 0) {
+            // The host only reads the counters; the channel names the block read-only for the answer's sake.
+            auto* legs = reinterpret_cast<volatile std::uint64_t*>(const_cast<std::uint32_t*>(source.cpu.done) +
+                                                                   moe::kLegCountersWord);
+            legs[0]    = legs[0] + (global_ns() - call->published_ns);
+            legs[1]    = legs[1] + 1;
+            legs[2]    = legs[2] + (waited ? 0 : 1);
+        }
     }
     __syncthreads();
     if (silent) { return; }

@@ -36,6 +36,8 @@
 //
 // Version 7 adds ninfer_peer_primary: the primary's residency, which the cache consults when it must evict.
 //
+// Version 8 adds ninfer_peer_narrow_timing: the narrow calls' host and device time.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -52,7 +54,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 7U
+#define NINFER_PEER_ABI_VERSION 8U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -172,6 +174,12 @@ NINFER_PEER_API int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded
 // recently used frames, and never a record of the running call; else the least recently used one. Null (the default)
 // clears it. Where the records sit changes, never what a call computes. Not while a call runs on another thread.
 NINFER_PEER_API int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, int32_t stride);
+
+// Version 8: with `enable` nonzero, each narrow call from now on is timed (two timing events on the peer's stream):
+// host_ns sums the time from the call's entry to its last enqueue (residency, the control block, the launches), and
+// device_ns the peer's stream from its first copy to its last kernel. Zero stops the timing; either way the sums so
+// far are written where the pointers are not null. Not while a call runs on another thread.
+NINFER_PEER_API int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, uint64_t* device_ns);
 
 NINFER_PEER_API int ninfer_peer_close(NinferPeer* peer);
 NINFER_PEER_API const char* ninfer_peer_error(const NinferPeer* peer);

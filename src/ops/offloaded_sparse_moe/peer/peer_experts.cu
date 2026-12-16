@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -233,6 +234,13 @@ public:
         primary_        = table;
         primary_stride_ = stride;
     }
+    // ninfer_peer_narrow_timing.
+    void narrow_timing(bool enable, std::uint64_t* host_ns, std::uint64_t* device_ns) {
+        if (enable && !narrow_events_) { narrow_events_ = std::make_unique<std::array<TimedEvent, 2>>(); }
+        narrow_timed_ = enable;
+        if (host_ns != nullptr) { *host_ns = narrow_host_ns_; }
+        if (device_ns != nullptr) { *device_ns = narrow_device_ns_; }
+    }
 
 private:
     // Per call, the host builds one control block and uploads it once: the layer's frame table, the two column
@@ -288,6 +296,10 @@ private:
     std::uint64_t call_ = 0;
     // The frame to give a record that misses: see primary_.
     std::int32_t victim() const;
+    // ninfer_peer_narrow_timing: on, the two events around a narrow call's stream work, and the sums.
+    bool narrow_timed_ = false;
+    std::unique_ptr<std::array<TimedEvent, 2>> narrow_events_;
+    std::uint64_t narrow_host_ns_ = 0, narrow_device_ns_ = 0;
 };
 
 Peer::Peer(const NinferPeerConfig& c) {
@@ -418,6 +430,8 @@ void Peer::compute(const NinferPeerCall& call) {
     require(call.jobs >= 0 && call.jobs <= max_jobs_, "the call has too many jobs");
     if (call.jobs == 0) { return; }
     ++call_;
+    const auto entered = std::chrono::steady_clock::now();
+    if (narrow_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[0].e, stream_.s), "cudaEventRecord"); }
     require(call.expert != nullptr && call.ncols != nullptr && call.column != nullptr && call.record != nullptr &&
                 call.x != nullptr && call.y != nullptr,
             "the call is incomplete");
@@ -520,7 +534,17 @@ void Peer::compute(const NinferPeerCall& call) {
                                                                  static_cast<uint4*>(y_mapped),
                                                                  device_words(control_.target_column), words);
     cuda_require(cudaGetLastError(), "scatter of y");
+    if (narrow_timed_) {
+        cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord");
+        narrow_host_ns_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - entered).count());
+    }
     cuda_require(cudaStreamSynchronize(stream_.s), "cudaStreamSynchronize");
+    if (narrow_timed_) {
+        float ms = 0.0F;
+        cuda_require(cudaEventElapsedTime(&ms, (*narrow_events_)[0].e, (*narrow_events_)[1].e), "cudaEventElapsedTime");
+        narrow_device_ns_ += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
+    }
 }
 
 // The experts that ids[first, first + count) route to, held by the cache before their kernels run: the held ones
@@ -815,6 +839,14 @@ int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded, uint64_t* evic
 int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, int32_t stride) {
     if (peer == nullptr || peer->failed) { return 1; }
     return guarded(peer->error, [&] { peer->peer->set_primary(table, stride); });
+}
+
+int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, uint64_t* device_ns) {
+    if (peer == nullptr || peer->failed) { return 1; }
+    return guarded(peer->error, [&] {
+        const DeviceScope scope(peer->device); // the events are the peer's
+        peer->peer->narrow_timing(enable != 0, host_ns, device_ns);
+    });
 }
 
 int ninfer_peer_close(NinferPeer* peer) {

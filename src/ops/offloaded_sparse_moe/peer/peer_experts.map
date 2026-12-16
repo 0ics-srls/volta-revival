@@ -5,6 +5,7 @@
     ninfer_peer_compute_wide;
     ninfer_peer_records;
     ninfer_peer_primary;
+    ninfer_peer_narrow_timing;
     ninfer_peer_close;
     ninfer_peer_error;
   local:

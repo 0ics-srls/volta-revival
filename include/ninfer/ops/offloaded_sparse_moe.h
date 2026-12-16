@@ -329,6 +329,15 @@ struct MoeCpuChannel {
     std::int16_t share_den = 0;
 };
 
+// The `done` block of a channel (64 bytes of mapped memory, zero at first): word 0 the answered sequence, word 2 the
+// heartbeat. With word kLegSwitchWord nonzero, the wait of each call counts its leg on the device clock, from the
+// plan's publish to the wait seeing the answer, into the three U64 at word kLegCountersWord: the sum, the calls, and
+// the calls whose answer was there at the wait's first look (PeerMissService::set_timed, NINFER_DECODE_STAGES).
+namespace offloaded_moe {
+inline constexpr std::size_t kLegSwitchWord   = 1;
+inline constexpr std::size_t kLegCountersWord = 4;
+} // namespace offloaded_moe
+
 /// The narrow route's gate/up kernel (MoeExpertSource::gate_up_variant). Both compute the canonical
 /// rowdot of every gate and up row, so the outputs are the same bits.
 ///   Staged:    a CTA per (16 intermediates, job) copies its weight slice to shared memory with
@@ -648,11 +657,18 @@ public:
     // What the narrow calls (verification and decode rounds) did since the service started (a caller takes
     // differences): the layer calls answered, the experts they named (a job split over several request slots is one
     // expert; served_experts counts the slots), the records the peer had to load for them, of those the ones that
-    // displaced another, and the time the service thread spent inside the library.
+    // displaced another, and the time the service thread spent inside the library. With set_timed: of that time,
+    // host_ns up to the library's last enqueue and device_ns the peer's stream (ninfer_peer_narrow_timing); and the
+    // calls' legs on the primary's clock (kLegCountersWord): their sum, count, and the calls whose answer was in place
+    // when the primary's wait looked first.
     struct NarrowStats {
         std::uint64_t requests = 0, experts = 0, loaded = 0, evicted = 0, busy_ns = 0;
+        std::uint64_t host_ns = 0, device_ns = 0, leg_ns = 0, legs = 0, ready_legs = 0;
     };
     [[nodiscard]] NarrowStats narrow_stats() const noexcept;
+    // NINFER_DECODE_STAGES: times the narrow calls from now on (on) or stops (off): the library's split, and the
+    // waits' leg counters in the channels' done block (kLegSwitchWord).
+    void set_timed(bool on);
     // NINFER_PEER_EVICT_HELD: the primary's residency (ninfer_peer_primary; host I32, expert e of layer l held when
     // table[l * stride + e] >= 0), which the peer's cache evicts first; null clears it. The caller keeps it alive.
     void set_primary_table(const std::int32_t* table, int stride);

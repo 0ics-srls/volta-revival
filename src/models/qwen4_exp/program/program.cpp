@@ -2019,6 +2019,8 @@ public:
                 peer->set_primary_table(residency_->host_table(), static_cast<int>(c_.moe->experts));
                 diagnostic("NINFER_PEER_EVICT_HELD: the peer's cache evicts the records this GPU holds first");
             }
+            // NINFER_DECODE_STAGES: the narrow calls' legs and the library's split of them (the decode misses line).
+            if (detail::decode_stages_requested()) { peer->set_timed(true); }
             miss_service_ = std::move(peer);
             return;
         }
@@ -8307,8 +8309,8 @@ private:
                 const std::uint64_t calls     = now.requests - then.requests;
                 const std::uint64_t loaded    = now.loaded - then.loaded;
                 const double busy             = static_cast<double>(now.busy_ns - then.busy_ns) * 1e-9;
-                char line[640];
-                std::snprintf(line, sizeof(line),
+                char line[1024];
+                const int used = std::snprintf(line, sizeof(line),
                               "decode misses: %llu; by the %s %llu in %llu layer calls (%.2f s in its library, %.1f us a "
                               "call; %llu records loaded for them, %llu evicting one), by this GPU from RAM %llu; "
                               "promotions %llu (%llu victims written back to RAM first), %llu used since, %llu evicted unused",
@@ -8322,6 +8324,22 @@ private:
                               static_cast<unsigned long long>(s.write_backs - d.write_backs),
                               static_cast<unsigned long long>(s.promoted_used - d.promoted_used),
                               static_cast<unsigned long long>(s.promoted_unused - d.promoted_unused));
+                // NINFER_DECODE_STAGES with the peer: each call's leg on this GPU's clock (from the publish to the
+                // wait seeing the answer; a call answered before the wait looked counts this GPU's own work), and the
+                // library's part of it: its host time up to the last enqueue and the V100's stream.
+                const std::uint64_t legs = now.legs - then.legs;
+                if (legs != 0 && used > 0 && static_cast<std::size_t>(used) < sizeof(line)) {
+                    const auto per = [&](std::uint64_t ns, std::uint64_t n) {
+                        return n != 0 ? static_cast<double>(ns) * 1e-3 / static_cast<double>(n) : 0.0;
+                    };
+                    std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
+                                  "; peer legs %.1f us a call on this GPU's clock (%llu of %llu answered before its wait "
+                                  "looked), in the peer library %.1f us a call: host %.1f, V100 %.1f",
+                                  per(now.leg_ns - then.leg_ns, legs),
+                                  static_cast<unsigned long long>(now.ready_legs - then.ready_legs),
+                                  static_cast<unsigned long long>(legs), per(now.busy_ns - then.busy_ns, calls),
+                                  per(now.host_ns - then.host_ns, calls), per(now.device_ns - then.device_ns, calls));
+                }
                 diagnostic(line);
             }
             // NINFER_DECODE_STAGES: the decode's rounds on the device clock (ops::stage_clock's slots): each stage's
