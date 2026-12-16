@@ -608,7 +608,7 @@ struct PeerMissService::Impl {
             call.ready      = &Impl::wide_ready_columns;
             call.written    = &Impl::wide_written_columns;
             call.fetch      = &Impl::wide_fetch_record;
-            call.routed     = &Impl::wide_routed;
+            call.routed     = options.wide_routed ? &Impl::wide_routed : nullptr;
             NinferPeerWideTimes times{};
             call.times      = &times;
             int result      = 0;

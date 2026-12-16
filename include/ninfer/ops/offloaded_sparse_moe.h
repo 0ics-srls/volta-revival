@@ -624,6 +624,10 @@ public:
         // Wide calls in flight at once, 1 or 2: with 2 a caller may submit a call before joining the one before it
         // (NINFER_PEER_PREFILL_INTERLEAVE's halves). Each call in flight has its own pinned sums.
         int wide_depth = 1;
+        // Whether a wide call hands the peer its whole routing first, so the peer loads the call's records on a
+        // stream of their own ahead of the pieces (ABI version 5); false: each piece's records once the piece is
+        // ready, on the peer's compute stream (NINFER_PEER_PREFILL_ROUTED=0, to compare).
+        bool wide_routed = true;
     };
 
     PeerMissService(std::vector<Layer> layers, Options options);

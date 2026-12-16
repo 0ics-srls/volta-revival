@@ -347,6 +347,10 @@ int peer_prefill_piece() {
 // other's experts; 2 runs the same halves one after the other in each layer (the same bits without the overlap); 0,
 // the default, runs the calls whole.
 int peer_prefill_interleave() { return env_whole("NINFER_PEER_PREFILL_INTERLEAVE", 0, 2, 0); }
+// NINFER_PEER_PREFILL_ROUTED=0 (with NINFER_PEER_PREFILL=1): the peer loads each piece's records once the piece is
+// ready, on its compute stream, instead of loading the call's records ahead from its whole routing (the default, 1);
+// to compare the two.
+bool peer_prefill_routed() { return env_whole("NINFER_PEER_PREFILL_ROUTED", 0, 1, 1) == 1; }
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -1972,6 +1976,7 @@ public:
             o.wide_piece   = std::max(p.wide_piece, 1);
             o.top_k        = static_cast<int>(c_.moe->top_k);
             o.wide_depth   = p.wide_depth();
+            o.wide_routed  = detail::peer_prefill_routed();
             auto peer      = std::make_unique<ops::offloaded_moe::PeerMissService>(std::move(layers), o);
             peer_decode_   = p.peer_decode;
             peer_prefill_  = p.wide_columns > 0;

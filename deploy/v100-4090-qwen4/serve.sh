@@ -38,6 +38,8 @@
 #   NINFER_PEER_PREFILL_INTERLEAVE  with it, 1 runs each wide call in two halves whose layers alternate, so the
 #                         primary computes one half while the peer computes the other's experts; 2 runs the same
 #                         halves one after the other (the same results, without the overlap); 0 (default) whole calls
+#   NINFER_PEER_PREFILL_ROUTED=0  with it, the peer loads each piece's expert records once the piece arrives instead
+#                         of loading the call's records ahead from its whole routing (default 1); to compare the two
 #   NINFER_HOST           listen address (default 127.0.0.1); NINFER_PORT (default 8080)
 #   NINFER_API_KEY        bearer key; required when NINFER_HOST is not a loopback address
 #   NINFER_ALLOWED_HOST   an extra host name clients may use in the Host header

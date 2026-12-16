@@ -327,10 +327,11 @@ set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 
 # The peer leg's bench (--bench): a 17,000-token prompt, then a 33,000-token one, with NINFER_PEER_PREFILL=1 in
 # serve.sh's calls of 16,384 columns, on a 12 GiB expert cache, at resident shares 0, 50 and 100; its figures are the
 # request lines' peer prefill clauses in the log. The second runs the same in interleaved halves
-# (NINFER_PEER_PREFILL_INTERLEAVE=1). Skipped (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
+# (NINFER_PEER_PREFILL_INTERLEAVE=1). The n-gram table is mapped (NINFER_NGRAM_MAPPED=1, the page cache serves its
+# rows), as the two-card server reads it. Skipped (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_bench_test ninfer_peer_qwen4_forward_test --bench)
 set_tests_properties(ninfer_peer_qwen4_prefill_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
-  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0")
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_NGRAM_MAPPED=1")
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_interleave_bench_test ninfer_peer_qwen4_forward_test --bench)
 set_tests_properties(ninfer_peer_qwen4_prefill_interleave_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
-  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_PEER_PREFILL_INTERLEAVE=1")
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0;NINFER_NGRAM_MAPPED=1;NINFER_PEER_PREFILL_INTERLEAVE=1")
