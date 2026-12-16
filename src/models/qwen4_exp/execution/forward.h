@@ -530,6 +530,7 @@ public:
     // still exists.
     void use_workspace(WorkspaceArena& work, WorkspaceArena* residual_work = nullptr) noexcept {
         interleave_reset();
+        staged_        = false; // a wide call that failed between its parts marks nothing more
         work_          = &work;
         residual_work_ = residual_work;
     }
@@ -582,6 +583,25 @@ public:
                                                          DeviceExecutionView execution, bool residual_outside) const;
     // The calls every Forward of this process has run in interleaved halves (tests).
     [[nodiscard]] static std::uint64_t process_interleaved_calls() noexcept;
+    // This GPU's stages in the wide calls whose layers hand the peer experts (set_peer_prefill), on the device
+    // stream's clock: timing events between the parts of each layer split the stream's time from the call's start
+    // to its head among them, idle time included (in halves, each half's parts where they run on the stream). PLE,
+    // the hyper-connection mixes (and the embedding), the attention and GDN mixers, the routing (router and top-k),
+    // the split (the route log's copy, moe_peer_split, the peer's submit and the dispatch), the routed experts (with
+    // the stream's wait for streamed records), the shared expert (its join with the side stream), the wait for the
+    // peer's sums, their placement with the combine, and the head (drafter cells, final mix and logits).
+    enum class PeerStage : std::uint8_t {
+        Ple, Mix, Attention, Gdn, Routing, Split, Experts, Shared, PeerWait, Combine, Head, Count
+    };
+    static constexpr std::array<const char*, static_cast<std::size_t>(PeerStage::Count)> kPeerStageNames = {
+        "PLE", "mix", "attention", "GDN", "routing", "split", "experts", "shared expert", "peer wait", "combine", "head"};
+    struct PeerCallStages {
+        std::uint32_t position = 0; // the call's first position
+        std::int32_t columns   = 0;
+        std::array<double, static_cast<std::size_t>(PeerStage::Count)> ms{};
+    };
+    // The calls since the last report, once their events are done (it waits for them), then forgotten.
+    [[nodiscard]] std::vector<PeerCallStages> peer_stage_report();
     // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
     void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
@@ -912,6 +932,37 @@ private:
     std::optional<WorkspaceArena::Scope> interleave_scope_; // the halves' share of the call's arena
     WorkspaceArena* interleave_work_ = nullptr; // the call's arena while it runs in halves (null: it does not)
     const InterleaveHalf* half_      = nullptr; // the half whose layer part runs (moe_start: its route log, the ring)
+    // peer_stage_report's marks: a timing event recorded on the device stream after a stage, which the time since
+    // the previous mark of the same call is counted to (a call's first mark starts it).
+    struct StageMark {
+        cudaEvent_t event = nullptr;
+        PeerStage stage   = PeerStage::Mix;
+        bool first        = false;
+        std::size_t call  = 0;
+    };
+    // The timing events of the marks: created as needed, reused once read, destroyed with the Forward.
+    class TimingEvents {
+    public:
+        TimingEvents() = default;
+        ~TimingEvents();
+        TimingEvents(const TimingEvents&)            = delete;
+        TimingEvents& operator=(const TimingEvents&) = delete;
+        [[nodiscard]] cudaEvent_t take();
+        void give(cudaEvent_t event) { free_.push_back(event); }
+
+    private:
+        std::vector<cudaEvent_t> free_, all_;
+    };
+    // A mark after `stage` when the running call is staged (staged_); `first` starts the call.
+    void stage_mark(PeerStage stage, bool first = false);
+    // Counts the marks whose events are done (all of them, waiting, when `wait`).
+    void harvest_stages(bool wait);
+    bool staged_ = false; // the running call is a wide call with the peer: its stages are marked
+    TimingEvents timing_events_;
+    std::vector<StageMark> stage_marks_;    // not read yet, in order
+    std::size_t stage_marks_read_ = 0;      // of stage_marks_
+    cudaEvent_t stage_previous_   = nullptr; // the last mark read (the next one's start)
+    std::vector<PeerCallStages> stage_calls_;
     std::optional<ForwardMtp> mtp_;
     std::unique_ptr<SideStream> side_; // set with ForwardOptions::shared_expert_stream
     // ForwardOptions::hot_embedding_rows and its planes (0: parameters_.token_embedding).

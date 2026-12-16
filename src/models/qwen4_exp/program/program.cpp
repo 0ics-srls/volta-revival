@@ -85,6 +85,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <atomic>
 #include <chrono>
@@ -8172,7 +8173,7 @@ private:
             std::size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) { free_vram = 0; }
             // NINFER_PEER_PREFILL: the prompt's wide layer calls on the peer (PeerMissService::WideStats).
-            char peer[640] = "";
+            char peer[1024] = "";
             if (peer_prefill_) {
                 const auto w = peer_wide_->wide_stats();
                 const auto& b = L().peer_at_admission;
@@ -8180,7 +8181,8 @@ private:
                 static constexpr const char* kHalves[] = {"", " in interleaved halves", " in halves in sequence"};
                 std::snprintf(peer, sizeof(peer),
                               "; peer prefill %llu layer calls%s, %llu columns, %llu pairs (%llu resident), %llu records "
-                              "fetched, %.0f MiB out and %.0f MiB back, peer leg %.2f s (primary out %.2f s, back %.2f s; "
+                              "loaded into the peer (%llu evicting one), %llu fetched, %.0f MiB out and %.0f MiB back, "
+                              "peer leg %.2f s (primary out %.2f s, back %.2f s; "
                               "peer upload %.2f s, load %.2f s, dispatch %.2f s, experts %.2f s, combine %.2f s, download "
                               "%.2f s, span %.2f s), split wait %.2f s, peer idle %.2f s, join wait %.2f s (primary idle "
                               "%.2f s)",
@@ -8189,6 +8191,8 @@ private:
                               static_cast<unsigned long long>(w.columns - b.columns),
                               static_cast<unsigned long long>(w.pairs - b.pairs),
                               static_cast<unsigned long long>(w.resident_pairs - b.resident_pairs),
+                              static_cast<unsigned long long>(w.loaded - b.loaded),
+                              static_cast<unsigned long long>(w.evicted - b.evicted),
                               static_cast<unsigned long long>(w.fetched - b.fetched),
                               static_cast<double>(w.bytes_out - b.bytes_out) / (1 << 20),
                               static_cast<double>(w.bytes_back - b.bytes_back) / (1 << 20), s(w.busy_ns, b.busy_ns),
@@ -8197,8 +8201,32 @@ private:
                               s(w.combine_ns, b.combine_ns), s(w.download_ns, b.download_ns), s(w.span_ns, b.span_ns),
                               s(w.split_wait_ns, b.split_wait_ns), s(w.idle_ns, b.idle_ns),
                               s(w.join_wait_ns, b.join_wait_ns), s(w.primary_idle_ns, b.primary_idle_ns));
+                // The primary's stages in those calls (Forward::peer_stage_report): a line per call, and their sums.
+                using Forward = execution::Forward;
+                std::array<double, Forward::kPeerStageNames.size()> total{};
+                for (const auto& call : forward_->peer_stage_report()) {
+                    std::string line = "peer prefill call at " + std::to_string(call.position) + " (" +
+                                       std::to_string(call.columns) + " columns), primary stages:";
+                    char figure[48];
+                    for (std::size_t k = 0; k < total.size(); ++k) {
+                        total[k] += call.ms[k];
+                        std::snprintf(figure, sizeof(figure), "%s %s %.1f ms", k == 0 ? "" : ",", Forward::kPeerStageNames[k],
+                                      call.ms[k]);
+                        line += figure;
+                    }
+                    diagnostic(line);
+                }
+                std::string stages = "; primary stages (";
+                char figure[48];
+                for (std::size_t k = 0; k < total.size(); ++k) {
+                    std::snprintf(figure, sizeof(figure), "%s%s %.2f s", k == 0 ? "" : ", ", Forward::kPeerStageNames[k],
+                                  total[k] * 1e-3);
+                    stages += figure;
+                }
+                stages += ")";
+                std::snprintf(peer + std::strlen(peer), sizeof(peer) - std::strlen(peer), "%s", stages.c_str());
             }
-            char text[1536];
+            char text[2048];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
