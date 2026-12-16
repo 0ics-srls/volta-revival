@@ -98,6 +98,13 @@ ninfer_add_test(ninfer_qwen4_exp_ram_slots_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ram_slots.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
 
+# GPU, no model: ExpertResidency::lend with partial RAM residency, small records and a layer without a RAM slot to
+# give. The lend takes a run whose experts all have a slot; a refused one changes nothing; every expert keeps a
+# valid copy throughout.
+ninfer_add_test(ninfer_qwen4_exp_residency_lend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_residency_lend.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_memory_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_memory_plan.cpp"
   LIBRARIES ninfer_model_loading ninfer_core)
@@ -325,6 +332,12 @@ set_tests_properties(ninfer_peer_qwen4_forward_test PROPERTIES SKIP_RETURN_CODE 
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_test ninfer_peer_qwen4_forward_test --prefill)
 set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0;NINFER_PEER_PREFILL_PIECE=1536")
+# A wide prompt call whose frame lend is refused (--refused-lend) takes the static route, without and with the peer's
+# prefill, and costs no expert its record: afterwards the Engine answers as one that refused nothing, bit for bit
+# without the peer's prefill (within the prefill bound with it).
+ninfer_add_test_variant(ninfer_peer_qwen4_refused_lend_test ninfer_peer_qwen4_forward_test --refused-lend)
+set_tests_properties(ninfer_peer_qwen4_refused_lend_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0")
 # The peer leg's bench (--bench): a 17,000-token prompt, then a 33,000-token one, with NINFER_PEER_PREFILL=1 in
 # serve.sh's calls of 16,384 columns, on a 12 GiB expert cache, at resident shares 0, 50 and 100; its figures are the
 # request lines' peer prefill clauses in the log. The second runs the same in interleaved halves

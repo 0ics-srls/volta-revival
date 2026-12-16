@@ -595,15 +595,31 @@ std::optional<std::uint32_t> CacheController::frame_key(std::uint32_t frame) con
     return frame_key_[frame];
 }
 
-std::optional<std::uint32_t> CacheController::choose_run(std::uint32_t count, std::span<const std::uint8_t> busy) const {
+std::optional<std::uint32_t> CacheController::choose_run(std::uint32_t count, std::span<const std::uint8_t> busy,
+                                                         const LayerRoom* room) const {
     const std::uint32_t n = frames_.backed();
     if (count == 0 || count > n) { return std::nullopt; }
+    // With `room`: the window's experts in each layer, and how many layers hold more than their room.
+    std::vector<std::int64_t> in_layer(room != nullptr ? room->most.size() : 0, 0);
+    std::size_t over = 0;
+    const auto enter = [&](std::uint32_t key) {
+        if (room == nullptr) { return; }
+        const std::uint32_t l = key / room->experts;
+        if (in_layer[l]++ == std::max<std::int64_t>(room->most[l], 0)) { ++over; }
+    };
+    const auto leave = [&](std::uint32_t key) {
+        if (room == nullptr) { return; }
+        const std::uint32_t l = key / room->experts;
+        if (--in_layer[l] == std::max<std::int64_t>(room->most[l], 0)) { --over; }
+    };
     // Sliding window over the backed frames: the summed score of held experts (free frames 0),
     // with lent and retiring frames and, in the first pass, busy frames breaking the window.
     std::optional<std::uint32_t> best;
     for (const bool avoid_busy : {true, false}) {
         double best_score = 0.0, sum = 0.0;
         std::uint32_t run = 0; // eligible frames ending at f
+        std::fill(in_layer.begin(), in_layer.end(), 0);
+        over = 0;
         for (std::uint32_t f = 0; f < n; ++f) {
             const bool held     = frame_key_[f] != kNoKey;
             const bool eligible = !frames_.is_loaned(f) && (frames_.is_free(f) || held) &&
@@ -611,15 +627,19 @@ std::optional<std::uint32_t> CacheController::choose_run(std::uint32_t count, st
             if (!eligible) {
                 run = 0;
                 sum = 0.0;
+                std::fill(in_layer.begin(), in_layer.end(), 0);
+                over = 0;
                 continue;
             }
             sum += held ? policy_.score(frame_key_[f]) : 0.0;
+            if (held) { enter(frame_key_[f]); }
             if (++run > count) {
                 const std::uint32_t out = f - count;
                 sum -= frame_key_[out] != kNoKey ? policy_.score(frame_key_[out]) : 0.0;
+                if (frame_key_[out] != kNoKey) { leave(frame_key_[out]); }
                 run = count;
             }
-            if (run == count && (!best || sum < best_score)) {
+            if (run == count && over == 0 && (!best || sum < best_score)) {
                 best_score = sum;
                 best       = f + 1 - count;
             }

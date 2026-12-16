@@ -48,6 +48,7 @@ constexpr std::chrono::milliseconds kSpillRetryWait{100};
 constexpr std::size_t kPlaceBatch = kPartialPlaceRecords;
 
 std::atomic<std::uint64_t> g_process_write_backs{0};
+std::atomic<std::uint32_t> g_refused_lends{0}; // ExpertResidency::refuse_lends
 std::atomic<std::uint64_t> g_process_refilled_promotions{0};
 
 } // namespace
@@ -589,36 +590,36 @@ std::uint32_t ExpertResidency::warm_start(const SavedState& state, std::uint32_t
     return loaded;
 }
 
+std::vector<std::int64_t> ExpertResidency::lend_room(std::int64_t margin) const {
+    // An expert the run holds only in VRAM takes a write-back slot of its own layer: a free one, or one reclaimed
+    // from a resident that also has a RAM copy. One with a RAM copy takes none, but its copy is then no longer
+    // there to reclaim. Either way a layer gives at most its free slots and its residents' RAM copies.
+    std::vector<std::int64_t> room(layers_, -margin);
+    for (std::uint32_t l = 0; l < layers_; ++l) {
+        room[l] += static_cast<std::int64_t>(homes_->slots(l).free_slots());
+        for (std::uint32_t e = 0; e < experts_; ++e) {
+            const std::uint32_t k = l * experts_ + e;
+            // Resident for the policy: a promotion still landing counts, as its frame does in choose_run.
+            if (homes_->in_ram(k) && controller_->policy().resident(k)) { ++room[l]; }
+        }
+    }
+    return room;
+}
+
+std::uint32_t ExpertResidency::refuse_lends(std::uint32_t count) noexcept {
+    return g_refused_lends.exchange(count, std::memory_order_relaxed);
+}
+
 std::uint32_t ExpertResidency::lendable() const noexcept {
     if (!controller_ || (homes_ && !partial_lend_)) { return 0; }
     const std::uint32_t lent = controller_->loaned_frames(), floor = frames_ / 4;
     std::uint32_t cap = frames_ > lent + floor ? frames_ - lent - floor : 0;
     if (homes_ && cap > 0) {
-        // Every expert the run holds only in VRAM needs a write-back slot in its own layer (a free slot,
-        // or one reclaimed from a resident that also has a RAM copy). Check the run lend() would pick,
-        // layer by layer, and take the largest count whose run fits.
-        std::vector<std::int64_t> room(layers_, -kLendSlotMargin);
-        for (std::uint32_t l = 0; l < layers_; ++l) {
-            room[l] += static_cast<std::int64_t>(homes_->slots(l).free_slots());
-            for (std::uint32_t e = 0; e < experts_; ++e) {
-                const std::uint32_t k = l * experts_ + e;
-                if (homes_->frame(k) >= 0 && homes_->in_ram(k)) { ++room[l]; }
-            }
-        }
-        std::vector<std::int64_t> need(layers_);
-        const auto fits = [&](std::uint32_t count) {
-            const auto first = controller_->choose_run(count, {});
-            if (!first) { return false; }
-            std::fill(need.begin(), need.end(), 0);
-            for (std::uint32_t f = *first; f < *first + count; ++f) {
-                // A VRAM-only expert takes a slot; one with a RAM copy leaves its copy unreclaimable.
-                const auto key = controller_->frame_key(f);
-                if (!key || homes_->frame(*key) < 0) { continue; }
-                const std::uint32_t layer = *key / experts_;
-                if (++need[layer] > room[layer]) { return false; }
-            }
-            return true;
-        };
+        // The largest count for which some run fits its layers' slots, as lend() will look for it (a part of a run
+        // that fits fits too, so any smaller count has a run as well).
+        const std::vector<std::int64_t> most = lend_room(kLendSlotMargin);
+        const CacheController::LayerRoom room{experts_, most};
+        const auto fits = [&](std::uint32_t count) { return controller_->choose_run(count, {}, &room).has_value(); };
         if (!fits(cap)) {
             std::uint32_t lo = 0, hi = cap; // fits(lo), !fits(hi)
             while (hi - lo > 1) {
@@ -663,8 +664,40 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint32_t count, cudaStrea
         CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
         publish_landed();
     }
-    const auto first = controller_->choose_run(count, {});
-    if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
+    std::optional<std::uint32_t> first;
+    if (homes_) {
+        // The cheapest run whose experts fit their layers' slots, and every slot it needs reserved before anything
+        // is evicted: a refusal leaves each expert where it was. (Evicting first and then finding a layer without a
+        // slot lost experts: those already written back kept neither frame nor slot, and the frames of the others
+        // were filled again while the table still named them.)
+        const std::vector<std::int64_t> most = lend_room(0);
+        const CacheController::LayerRoom room{experts_, most};
+        first         = controller_->choose_run(count, {}, &room);
+        bool reserved = first.has_value();
+        if (reserved) {
+            const partial::Residency::Score score = [this](std::uint32_t key) { return controller_->policy().score(key); };
+            // Those with a RAM copy first: no slot is reclaimed from an expert that leaves too.
+            for (const bool in_ram : {true, false}) {
+                for (std::uint32_t f = *first; reserved && f < *first + count; ++f) {
+                    const auto key = controller_->frame_key(f);
+                    if (key && homes_->in_ram(*key) == in_ram) { reserved = homes_->reserve_eviction(*key, &score); }
+                }
+            }
+        }
+        if (g_refused_lends.load(std::memory_order_relaxed) != 0) {
+            g_refused_lends.fetch_sub(1, std::memory_order_relaxed);
+            reserved = false;
+        }
+        if (!reserved) {
+            homes_->clear_reservations();
+            refresh_slot_tables(); // reclaimed copies: their experts stay in their frames
+            if (slots_dirty_) { upload_slot_table(compute); }
+            throw std::runtime_error("expert residency: no RAM slot available for frame-lend write-back");
+        }
+    } else {
+        first = controller_->choose_run(count, {});
+        if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
+    }
     commands_.clear();
     // Several leases may be out at once (an image's handoff beside the wide calls' lease): the
     // displaced experts of all of them come back as the last one returns.
@@ -689,8 +722,8 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint32_t count, cudaStrea
                 if (homes_->frame(key) >= 0) {
                     const std::int32_t old_frame = homes_->frame(key);
                     if (!homes_->in_ram(key)) {
-                        if (!homes_->reserve_eviction(key, &score)) {
-                            throw std::runtime_error("expert residency: no RAM slot available for frame-lend write-back");
+                        if (!homes_->reserve_eviction(key, &score)) { // reserved above: only a victim beyond the run
+                            throw std::logic_error("expert residency: a lend evicted an expert beyond its run");
                         }
                         const auto offset = homes_->evict(key);
                         if (!offset) {

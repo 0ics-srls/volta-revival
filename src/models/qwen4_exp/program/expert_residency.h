@@ -162,8 +162,13 @@ public:
     // VRAM-only experts, for a log line when a lend fits nothing.
     [[nodiscard]] std::string lend_room_summary() const;
     // Between rounds (nothing in flight on `compute`): waits for the promotion copies, evicts the
-    // experts of the cheapest run of `count` frames and uploads the table on `compute`.
+    // experts of the cheapest run of `count` frames and uploads the table on `compute`. Partial RAM
+    // residency: the cheapest run whose experts have a slot in their layers; std::runtime_error, with
+    // every expert where it was, when none has.
     FrameLease lend(std::uint32_t count, cudaStream_t compute);
+    // Partial RAM residency, tests: the process's next `count` lends are refused as if no slot were left,
+    // once their slots are reserved. 0 ends it. Returns how many of the earlier count were still to come.
+    static std::uint32_t refuse_lends(std::uint32_t count) noexcept;
     // Returns a lease once `compute` has finished every access to it, then refills the free frames
     // on the copy stream behind `compute`: first with the experts the lease displaced (the set
     // before the prompt), then with the highest-score experts that are not resident. Returns the
@@ -228,6 +233,8 @@ private:
     // expert starts its write-back), publishes landed write-backs (their frames return to the
     // controller, whose queued loads go to landed_commands_), and refreshes the slot tables.
     void apply_partial_evictions();
+    // The experts each layer can give to a lend (CacheController::LayerRoom), less `margin`.
+    [[nodiscard]] std::vector<std::int64_t> lend_room(std::int64_t margin) const;
     void publish_write_backs();
     void refresh_slot_tables();
     void upload_slot_table(cudaStream_t compute);

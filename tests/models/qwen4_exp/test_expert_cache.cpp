@@ -446,6 +446,41 @@ void test_lending() {
     check(avoided.has_value() && avoided == brute(3, busy, true), "choose_run avoids busy frames while it can");
     check(cache.choose_run(kFrames, std::vector<std::uint8_t>(kFrames, 1)) == std::optional<std::uint32_t>(0),
           "choose_run takes busy frames when no run avoids them");
+    // With a room per layer (two keys a layer here): the cheapest run that keeps within every layer's room, against
+    // brute force for every count, and none past the largest count that fits.
+    const auto brute_room = [&](std::uint32_t count, const std::vector<std::int64_t>& most) {
+        std::optional<std::uint32_t> best;
+        double best_score = 0.0;
+        for (std::uint32_t at = 0; at + count <= kFrames; ++at) {
+            std::vector<std::int64_t> held_in(most.size(), 0);
+            double sum = 0.0;
+            bool ok    = true;
+            for (std::uint32_t f = at; f < at + count; ++f) {
+                const std::uint32_t key = *cache.frame_key(f);
+                sum += cache.policy().score(key);
+                ok &= ++held_in[key / 2] <= most[key / 2];
+            }
+            if (ok && (!best || sum < best_score)) {
+                best       = at;
+                best_score = sum;
+            }
+        }
+        return best;
+    };
+    for (std::uint32_t full = 0; full < kFrames / 2; ++full) {
+        std::vector<std::int64_t> most(kKeys / 2, 2);
+        most[full] = -1; // below 0: nothing of that layer
+        most[(full + 1) % (kFrames / 2)] = 1;
+        const CacheController::LayerRoom room{2, most};
+        bool same = true, fits = true;
+        for (std::uint32_t count = 1; count <= kFrames; ++count) {
+            const auto run = cache.choose_run(count, none, &room);
+            same &= run == brute_room(count, most);
+            same &= fits || !run.has_value(); // a larger run never fits where a smaller one does not
+            fits = run.has_value();
+        }
+        check(same && !fits, "choose_run keeps within each layer's room");
+    }
 
     // K = the key in the first frame of the run; lend the run.
     const std::uint32_t first = *cache.choose_run(3, none);

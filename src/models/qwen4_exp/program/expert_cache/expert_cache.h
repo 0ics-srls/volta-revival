@@ -267,8 +267,14 @@ public:
     // (the Vision window) and comes back later. choose_run picks the run of `count` frames whose
     // held experts have the minimum summed LFRU score (free frames score 0); lent frames are
     // ineligible, and runs over `busy` frames (targets of loads still in flight) are avoided while a
-    // run without them exists. Nothing when no run fits.
-    [[nodiscard]] std::optional<std::uint32_t> choose_run(std::uint32_t count, std::span<const std::uint8_t> busy) const;
+    // run without them exists. Nothing when no run fits. With `room`, a run holds at most room->most[l] experts
+    // of each layer l (key / experts): a part of a run that fits fits too, so the largest count is found by bisection.
+    struct LayerRoom {
+        std::uint32_t experts = 0;          // keys per layer
+        std::span<const std::int64_t> most; // [layers]; below 0 counts as 0
+    };
+    [[nodiscard]] std::optional<std::uint32_t> choose_run(std::uint32_t count, std::span<const std::uint8_t> busy,
+                                                          const LayerRoom* room = nullptr) const;
     // At a quiescent boundary (no retiring frame): evicts every expert held in the run (ABSENT
     // writes), lends the run and shrinks the policy's capacity by `count` (further victims are
     // evicted elsewhere). Returns the number of evicted experts; `evicted`, when given, receives

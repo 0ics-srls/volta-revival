@@ -38,6 +38,7 @@
 //                 decode round's logits and the ids of the narrow route, bit for bit.
 
 #include "models/qwen4_exp/execution/forward.h"
+#include "models/qwen4_exp/program/expert_residency.h"
 #include "models/qwen4_exp/program/program.h"
 #include "ninfer/engine.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -61,6 +62,7 @@
 
 using namespace ninfer;
 namespace om = ninfer::ops::offloaded_moe;
+using ninfer::models::qwen4_exp::ExpertResidency;
 using ninfer::models::qwen4_exp::Program;
 using ninfer::models::qwen4_exp::execution::Forward;
 
@@ -419,6 +421,70 @@ void prefill_case(const std::string& artifact, const std::string& library) {
     routes("NINFER_SM89_WIDE_TC without the peer's prefill");
 }
 
+// A wide prompt call whose frame lend is refused (ExpertResidency::refuse_lends: no RAM slot for a write-back) takes
+// the static route, with NINFER_PEER_PREFILL off and on (interleaved halves and NINFER_SM89_WIDE_TC, as the server runs
+// it). The prompt's logits stay within 40 * 2^-8 of the lent call's, and the refusal costs no expert its record: the
+// same prompt, lent afterwards on the same Engine, gives the logits and ids of an Engine that refused nothing, bit for
+// bit without the flag (with it, within the same bound: the peer's share follows the primary's residency).
+void refused_lend_case(const std::string& artifact, const std::string& library) {
+    std::puts("-- refused lend: a 1,100-token prompt on the static route, then lent, with NINFER_PEER_PREFILL 0 and 1");
+    const std::vector<TokenId> prompt = synthetic(1'100, 6);
+    EngineOptions options             = base_options(artifact, 1, 0);
+    with_peer(options, library);
+    struct Answer {
+        std::vector<TokenId> ids;
+        std::vector<std::uint16_t> logits;
+        std::uint64_t digest = 0;
+    };
+    const auto ask = [&](Engine& engine) {
+        Program::probe_round_logits(true);
+        Answer out;
+        out.ids    = generate(engine, prompt).ids;
+        out.digest = Program::process_logit_digest();
+        out.logits = Program::process_prompt_logits();
+        Program::probe_round_logits(false);
+        return out;
+    };
+    for (const char* on : {"0", "1"}) {
+        const ScopedEnv flag("NINFER_PEER_PREFILL", on);
+        const ScopedEnv halves("NINFER_PEER_PREFILL_INTERLEAVE", on);
+        const ScopedEnv route("NINFER_SM89_WIDE_TC", on);
+        const std::string label = std::string("refused lend, NINFER_PEER_PREFILL=") + on;
+        Answer reference;
+        {
+            Engine engine(options);
+            reference = ask(engine);
+        }
+        Engine engine(options);
+        constexpr std::uint32_t kRefusals = 100;
+        (void)ExpertResidency::refuse_lends(kRefusals);
+        const Answer refused = ask(engine);
+        expect(ExpertResidency::refuse_lends(0) < kRefusals, label + ": the prompt asked for a lend and was refused");
+        const Answer lent = ask(engine);
+        expect(!reference.logits.empty() && refused.logits.size() == reference.logits.size(),
+               label + ": the prompts' logits were read");
+        if (reference.logits.empty() || refused.logits.size() != reference.logits.size()) { continue; }
+        const LogitsGap g = logits_gap(refused.logits, reference.logits);
+        std::printf("%s: prompt logits against the lent call: normwise %.3e (bound %.3e); top-1 %zu and %zu\n",
+                    label.c_str(), g.normwise, 40.0 * 0x1p-8, g.top_on, g.top_off);
+        expect(g.finite && g.normwise <= 40.0 * 0x1p-8, label + ": the static route's logits are the lent call's");
+        if (std::string(on) == "0") {
+            // Without the peer's prefill the routes are placement invariant: any expert whose record the refusal lost
+            // (or left in a frame the table no longer names) changes these bits.
+            expect(lent.ids == reference.ids && lent.logits == reference.logits && lent.digest == reference.digest,
+                   label + ": afterwards the same prompt, lent, gives an untouched Engine's logits and ids, bit for bit");
+            continue;
+        }
+        // With it, which experts the peer computes (its sums rounded to BF16) follows what the primary holds, which the
+        // refused prompt and its decode changed: the bound of the lent call's logits instead.
+        const LogitsGap after = logits_gap(lent.logits, reference.logits);
+        std::printf("%s: afterwards, lent, against an untouched Engine: normwise %.3e (bound %.3e); top-1 %zu and %zu\n",
+                    label.c_str(), after.normwise, 40.0 * 0x1p-8, after.top_on, after.top_off);
+        expect(lent.logits.size() == reference.logits.size() && after.finite && after.normwise <= 40.0 * 0x1p-8,
+               label + ": afterwards the same prompt, lent, gives an untouched Engine's logits within the bound");
+    }
+}
+
 // The peer leg's bench (--bench): with NINFER_PEER_PREFILL=1, in calls of 16,384 columns, on a 12 GiB expert cache (as
 // the 4090 holds about 37% of the experts at a 469k context), a 17,000-token prompt that loads the peer's cache (one
 // full call), then the measured 33,000-token prompt (two full calls and a short one), one generated token each (decode
@@ -522,7 +588,8 @@ int main(int argc, char** argv) {
         const bool model     = artifact != nullptr && artifact[0] != '\0';
         const bool peer      = library != nullptr && library[0] != '\0';
         const bool bench     = argc >= 2 && std::string(argv[1]) == "--bench";
-        const bool prefill   = bench || (argc >= 2 && std::string(argv[1]) == "--prefill");
+        const bool refused   = argc >= 2 && std::string(argv[1]) == "--refused-lend";
+        const bool prefill   = bench || refused || (argc >= 2 && std::string(argv[1]) == "--prefill");
         if (prefill && !model) {
             std::puts("SKIP: the prefill case needs NINFER_TEST_QWEN4EXP_ARTIFACT (a Qwen4-35B-A3B artifact) and "
                       "NINFER_TEST_PEER_LIBRARY; it was not run");
@@ -548,6 +615,8 @@ int main(int argc, char** argv) {
         }
         if (bench) {
             bench_case(artifact, library);
+        } else if (refused) {
+            refused_lend_case(artifact, library);
         } else if (prefill) {
             prefill_case(artifact, library);
         } else {
