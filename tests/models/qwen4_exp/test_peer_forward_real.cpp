@@ -4,7 +4,8 @@
 // component's `prove` action sets to the other build's libninfer_peer_experts.so).
 //
 //   verification  MTP 3: 32 greedy tokens with the CPU miss service (--cpu-verify-misses) and with the peer, then
-//                 with the peer and the decode clock (NINFER_DECODE_STAGES=1), then with the peer library's narrow
+//                 with the peer and the decode clock (NINFER_DECODE_STAGES=1, with the peer library's stage split
+//                 NINFER_PEER_NARROW_PROFILE=1 from then on), then with the peer library's narrow
 //                 switches as well (NINFER_PEER_NARROW_FIT with NINFER_PEER_GATHER_ONCE, then with
 //                 NINFER_PEER_FUSED_INPUT, then with NINFER_PEER_ARMED too). The ids, the MTP rounds,
 //                 drafts and acceptances, and every round's logits are the same, bit for bit.
@@ -239,8 +240,10 @@ void verification_case(const std::string& artifact, const std::string& library) 
     EngineOptions peer = base_options(artifact, 1, 3);
     with_peer(peer, library);
     same_sitting("CPU miss service", reference, "peer", sit(peer, prompts));
-    // NINFER_DECODE_STAGES=1 marks the rounds' stages on the device clock and changes nothing they compute.
+    // NINFER_DECODE_STAGES=1 marks the rounds' stages on the device clock and changes nothing they compute; nor does the
+    // peer library's stage split (NINFER_PEER_NARROW_PROFILE, which the decode report prints with them).
     const ScopedEnv clock("NINFER_DECODE_STAGES", "1");
+    const ScopedEnv profile("NINFER_PEER_NARROW_PROFILE", "1");
     same_sitting("CPU miss service", reference, "peer with the decode clock", sit(peer, prompts));
     // The peer library's narrow switches (read when it opens): the column template fitted to the call's widest expert,
     // and each column of x across the link once. Where and how the peer moves the bytes changes, not what it computes.

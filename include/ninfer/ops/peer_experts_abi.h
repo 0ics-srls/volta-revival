@@ -42,6 +42,8 @@
 // ninfer_peer_disarm): the peer's kernels wait for the caller's next request on the device and answer it themselves,
 // with no host work between the request and the answer.
 //
+// Version 10 adds ninfer_peer_narrow_profile: the narrow calls' stream split into its stages (NINFER_PEER_NARROW_PROFILE).
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -58,7 +60,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 9U
+#define NINFER_PEER_ABI_VERSION 10U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -184,6 +186,14 @@ NINFER_PEER_API int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, 
 // device_ns the peer's stream from its first copy to its last kernel. Zero stops the timing; either way the sums so
 // far are written where the pointers are not null. Not while a call runs on another thread.
 NINFER_PEER_API int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, uint64_t* device_ns);
+
+// Version 10: with NINFER_PEER_NARROW_PROFILE=1 in the environment when the peer opened, each narrow call's stream is
+// split by timing events into four stages, summed since the open (nanoseconds, on the peer's clock): ns[0] before (from
+// the call's entry to its first launch: the stream idle while the host builds the call), ns[1] input (x read across
+// the link from the caller's mapped memory, and the control), ns[2] experts (the expert kernels, on the peer's own
+// memory), ns[3] scatter (y written across the link). *calls counts the calls profiled; without the variable it stays
+// 0. Host counters: it calls no CUDA function. An armed answer's stages start at its take (ns[0] adds nothing).
+NINFER_PEER_API int ninfer_peer_narrow_profile(const NinferPeer* peer, uint64_t* calls, uint64_t* ns);
 
 // Version 9: the caller's narrow channel, as the primary uses it (offloaded_moe::MissRequest and its buffers). Every
 // address is host memory mapped for every device (cudaHostAllocMapped | cudaHostAllocPortable); `column` is

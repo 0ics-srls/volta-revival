@@ -129,7 +129,7 @@ Device find_device(const std::string& wanted, int primary) {
     return devices[static_cast<std::size_t>(found.front())];
 }
 
-// The peer library's twelve functions. The handle is closed when the last user of the functions is gone.
+// The peer library's thirteen functions. The handle is closed when the last user of the functions is gone.
 struct Library {
     void* handle                                                      = nullptr;
     int (*open)(const NinferPeerConfig*, NinferPeer**)                = nullptr;
@@ -138,6 +138,7 @@ struct Library {
     int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*primary)(NinferPeer*, const std::int32_t*, std::int32_t)    = nullptr;
     int (*narrow_timing)(NinferPeer*, int, std::uint64_t*, std::uint64_t*) = nullptr;
+    int (*narrow_profile)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*channel)(NinferPeer*, const NinferPeerChannel*)              = nullptr;
     int (*arm)(NinferPeer*, std::uint32_t, const volatile std::uint64_t**) = nullptr;
     int (*armed_end)(NinferPeer*, NinferPeerArmed*)                    = nullptr;
@@ -179,6 +180,7 @@ struct Library {
         records      = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         primary      = reinterpret_cast<decltype(primary)>(symbol("ninfer_peer_primary"));
         narrow_timing = reinterpret_cast<decltype(narrow_timing)>(symbol("ninfer_peer_narrow_timing"));
+        narrow_profile = reinterpret_cast<decltype(narrow_profile)>(symbol("ninfer_peer_narrow_profile"));
         channel      = reinterpret_cast<decltype(channel)>(symbol("ninfer_peer_channel"));
         arm          = reinterpret_cast<decltype(arm)>(symbol("ninfer_peer_arm"));
         armed_end    = reinterpret_cast<decltype(armed_end)>(symbol("ninfer_peer_armed_end"));
@@ -240,6 +242,9 @@ struct PeerMissService::Impl {
     std::atomic<std::uint64_t> served{0}, experts{0};
     std::atomic<std::uint64_t> narrow_distinct{0}, narrow_loaded{0}, narrow_evicted{0}, narrow_busy_ns{0}; // NarrowStats
     std::atomic<std::uint64_t> narrow_host_ns{0}, narrow_device_ns{0}; // set_timed: the library's sums
+    // set_timed with NINFER_PEER_NARROW_PROFILE: the library's stage split (ninfer_peer_narrow_profile).
+    std::atomic<std::uint64_t> profile_calls{0};
+    std::array<std::atomic<std::uint64_t>, 4> profile_ns{};
     std::atomic<bool> timed{false};
     // set_timed: the narrow calls' shapes (NarrowStats::Shape), counted on the service thread.
     std::array<std::atomic<std::uint64_t>, PeerMissService::kExpertBuckets> experts_per_call{};
@@ -411,13 +416,19 @@ struct PeerMissService::Impl {
         }
     }
 
-    // The library's narrow times with set_timed (under library_mutex).
+    // The library's narrow times with set_timed (under library_mutex), and its stage split (NINFER_PEER_NARROW_PROFILE).
     void read_narrow_times() {
         if (!timed.load(std::memory_order_relaxed)) { return; }
         std::uint64_t host = 0, device = 0;
         if (library.narrow_timing(peer, 1, &host, &device) == 0) {
             narrow_host_ns.store(host, std::memory_order_relaxed);
             narrow_device_ns.store(device, std::memory_order_relaxed);
+        }
+        std::uint64_t calls = 0;
+        std::array<std::uint64_t, 4> ns{};
+        if (library.narrow_profile(peer, &calls, ns.data()) == 0) {
+            profile_calls.store(calls, std::memory_order_relaxed);
+            for (std::size_t k = 0; k < ns.size(); ++k) { profile_ns[k].store(ns[k], std::memory_order_relaxed); }
         }
     }
 
@@ -1062,6 +1073,8 @@ PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
     }
     out.entries = s.shape_entries.load(std::memory_order_relaxed);
     out.columns = s.shape_columns.load(std::memory_order_relaxed);
+    out.profile_calls = s.profile_calls.load(std::memory_order_relaxed);
+    for (std::size_t k = 0; k < out.profile_ns.size(); ++k) { out.profile_ns[k] = s.profile_ns[k].load(std::memory_order_relaxed); }
     if (s.timed.load(std::memory_order_relaxed)) {
         // The device's sums in mapped memory: plain reads of words the device writes between calls.
         const auto* legs = reinterpret_cast<const volatile std::uint64_t*>(s.done + kLegCountersWord);

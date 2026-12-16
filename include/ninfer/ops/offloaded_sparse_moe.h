@@ -717,6 +717,10 @@ public:
         std::array<std::uint64_t, kLocalExpertBuckets> local_experts_per_call{};
         std::array<std::uint64_t, kLocalColumnBuckets> local_columns_per_expert{};
         std::uint64_t plan_ns = 0, own_ns = 0, published = 0, wait_ns = 0;
+        // With set_timed and NINFER_PEER_NARROW_PROFILE=1: the calls the library profiled and its stream's stages
+        // (ninfer_peer_narrow_profile: before, input across the link, experts, scatter across the link), summed.
+        std::uint64_t profile_calls = 0;
+        std::array<std::uint64_t, 4> profile_ns{};
     };
     static constexpr std::array<const char*, kLocalExpertBuckets> kLocalExpertBucketNames = {
         "0", "1", "2", "3-4", "5-8", "9-12", "13-16", "17+"};

@@ -8386,6 +8386,20 @@ private:
                                   static_cast<unsigned long long>(local_calls), per(now.plan_ns - then.plan_ns, publishes),
                                   per(now.own_ns - then.own_ns, publishes), per(now.wait_ns - then.wait_ns, publishes));
                     shape += split;
+                    // NINFER_PEER_NARROW_PROFILE: the peer's stream split, x and y across the link apart from its
+                    // experts (ninfer_peer_narrow_profile), and the time before its first launch.
+                    const std::uint64_t profiled = now.profile_calls - then.profile_calls;
+                    if (profiled != 0) {
+                        std::snprintf(split, sizeof(split),
+                                      "; peer stream a call (%llu profiled): before %.1f us, input %.1f us, experts %.1f "
+                                      "us, scatter %.1f us",
+                                      static_cast<unsigned long long>(profiled),
+                                      per(now.profile_ns[0] - then.profile_ns[0], profiled),
+                                      per(now.profile_ns[1] - then.profile_ns[1], profiled),
+                                      per(now.profile_ns[2] - then.profile_ns[2], profiled),
+                                      per(now.profile_ns[3] - then.profile_ns[3], profiled));
+                        shape += split;
+                    }
                     const std::size_t at = std::strlen(line);
                     std::snprintf(line + at, sizeof(line) - at, "%s", shape.c_str());
                 }

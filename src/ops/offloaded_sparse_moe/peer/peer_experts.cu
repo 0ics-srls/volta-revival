@@ -606,11 +606,14 @@ private:
     // (fused_input_kernel); the gather, the precast and the control block's copy are left out.
     bool gather_once_ = false, fused_input_ = false;
     DeviceBlock x_once_, a8_;
-    // NINFER_PEER_NARROW_PROFILE=1 (benches): the narrow calls' stream split by two more events, the control block and
-    // the gather, the expert kernels, and the scatter, printed when the peer closes.
+    // NINFER_PEER_NARROW_PROFILE=1: the narrow calls' stream split by five events (ninfer_peer_narrow_profile's stages):
+    // before (from the call's entry to its first launch: the stream idle while the host makes the call's control),
+    // input (the control block and the gather, or the fused input: x read across the link), experts (the expert
+    // kernels: this card's memory alone), and scatter (y written across the link); summed in nanoseconds, and printed
+    // when the peer closes.
     struct NarrowProfile {
-        std::array<TimedEvent, 4> events;
-        double in_ms = 0.0, experts_ms = 0.0, out_ms = 0.0;
+        std::array<TimedEvent, 5> events;
+        std::array<std::uint64_t, 4> ns{};
         std::uint64_t calls = 0;
     };
     std::unique_ptr<NarrowProfile> profile_;
@@ -633,9 +636,17 @@ public:
     ~Peer() {
         if (!profile_ || profile_->calls == 0) { return; }
         const double n = static_cast<double>(profile_->calls);
-        std::fprintf(stderr, "peer narrow profile: %llu calls, a call: control and gather %.1f us, experts %.1f us, scatter %.1f us\n",
-                     static_cast<unsigned long long>(profile_->calls), profile_->in_ms * 1e3 / n,
-                     profile_->experts_ms * 1e3 / n, profile_->out_ms * 1e3 / n);
+        std::fprintf(stderr,
+                     "peer narrow profile: %llu calls, a call: before %.1f us, control and gather %.1f us, experts %.1f us, "
+                     "scatter %.1f us\n",
+                     static_cast<unsigned long long>(profile_->calls), static_cast<double>(profile_->ns[0]) * 1e-3 / n,
+                     static_cast<double>(profile_->ns[1]) * 1e-3 / n, static_cast<double>(profile_->ns[2]) * 1e-3 / n,
+                     static_cast<double>(profile_->ns[3]) * 1e-3 / n);
+    }
+    // ninfer_peer_narrow_profile: the calls profiled and their stages' sums (none without NINFER_PEER_NARROW_PROFILE).
+    void narrow_profile(std::uint64_t* calls, std::uint64_t* ns) const {
+        *calls = profile_ ? profile_->calls : 0;
+        for (std::size_t k = 0; k < 4; ++k) { ns[k] = profile_ ? profile_->ns[k] : 0; }
     }
 };
 
@@ -798,6 +809,7 @@ void Peer::compute(const NinferPeerCall& call) {
     ++call_;
     const auto entered = std::chrono::steady_clock::now();
     if (narrow_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[0].e, stream_.s), "cudaEventRecord"); }
+    profile_mark(0);
     require(call.expert != nullptr && call.ncols != nullptr && call.column != nullptr && call.record != nullptr &&
                 call.x != nullptr && call.y != nullptr,
             "the call is incomplete");
@@ -861,7 +873,7 @@ void Peer::compute(const NinferPeerCall& call) {
         first += narrow.entries;
         calls.push_back(narrow);
     }
-    profile_mark(0);
+    profile_mark(1);
     // x and y are mapped for every device: the peer's kernels read and write them in place.
     void* x_mapped = nullptr;
     void* y_mapped = nullptr;
@@ -904,7 +916,7 @@ void Peer::compute(const NinferPeerCall& call) {
                                                                      static_cast<uint4*>(x_.p), nullptr, words);
         cuda_require(cudaGetLastError(), "gather of x");
     }
-    profile_mark(1);
+    profile_mark(2);
 
     ops::MoeExpertSource records;
     records.format        = layer.geometry.format;
@@ -935,14 +947,14 @@ void Peer::compute(const NinferPeerCall& call) {
         ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s,
                                 /*wait_for_cpu=*/true, cast, narrow_fit_ ? narrow.widest : 0);
     }
-    profile_mark(2);
+    profile_mark(3);
 
     // The target plane: with fused_input_ read where the host wrote it (it was not copied).
     copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(
         static_cast<const uint4*>(outputs_.p), nullptr, static_cast<uint4*>(y_mapped),
         fused_input_ ? control_mapped + control_.target_column / 4 : device_words(control_.target_column), words);
     cuda_require(cudaGetLastError(), "scatter of y");
-    profile_mark(3);
+    profile_mark(4);
     if (narrow_timed_) {
         cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord");
         narrow_host_ns_ += static_cast<std::uint64_t>(
@@ -959,16 +971,11 @@ void Peer::add_narrow_times(bool timed) {
         narrow_device_ns_ += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
     }
     if (profile_) {
-        const auto part = [&](int a, int b) {
+        for (std::size_t k = 0; k < profile_->ns.size(); ++k) {
             float ms = 0.0F;
-            cuda_require(cudaEventElapsedTime(&ms, profile_->events[static_cast<std::size_t>(a)].e,
-                                              profile_->events[static_cast<std::size_t>(b)].e),
-                         "cudaEventElapsedTime");
-            return static_cast<double>(ms);
-        };
-        profile_->in_ms += part(0, 1);
-        profile_->experts_ms += part(1, 2);
-        profile_->out_ms += part(2, 3);
+            cuda_require(cudaEventElapsedTime(&ms, profile_->events[k].e, profile_->events[k + 1].e), "cudaEventElapsedTime");
+            profile_->ns[k] += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
+        }
         ++profile_->calls;
     }
 }
@@ -1061,7 +1068,9 @@ const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
     cuda_require(cudaGetLastError(), "armed take");
     armed_timed_ = narrow_timed_;
     if (armed_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[0].e, stream_.s), "cudaEventRecord"); }
+    // The profile's stages from the request's take on: nothing before (no host work), then the three of the stream.
     profile_mark(0);
+    profile_mark(1);
     // The call's input (fused_input_kernel, its counts from the plan), its experts, and the answer.
     const std::size_t a8_scales_at = static_cast<std::size_t>(max_jobs_) * kJobColumns * static_cast<std::size_t>(shape_.hidden);
     auto* codes  = static_cast<std::int8_t*>(a8_.p);
@@ -1070,7 +1079,7 @@ const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
         channel_.x, words + control_.source_column / 4, 0, 0, shape_.hidden, codes, scales, nullptr, nullptr,
         ControlRanges{{0, 0}, {0, 0}}, 0, &plan->entries);
     cuda_require(cudaGetLastError(), "armed input");
-    profile_mark(1);
+    profile_mark(2);
     const LayerState& layer = layers_.front();
     ops::MoeExpertSource records;
     records.format        = layer.geometry.format;
@@ -1085,12 +1094,12 @@ const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
     Tensor out(outputs_.p, DType::BF16, {shape_.hidden, armed_entries_});
     ops::moe_experts_narrow(shape_, x, dispatch, records, 1, armed_jobs_, workspace_.p, out, stream_.s,
                             /*wait_for_cpu=*/true, ops::MoeA8Input{codes, scales}, kJobColumns);
-    profile_mark(2);
+    profile_mark(3);
     armed_answer_kernel<<<armed_entries_, kCopyThreads, 0, stream_.s>>>(
         static_cast<const uint4*>(outputs_.p), words + control_.target_column / 4, channel_.y, shape_.hidden / 8, plan,
         channel_.done, state);
     cuda_require(cudaGetLastError(), "armed answer");
-    profile_mark(3);
+    profile_mark(4);
     if (armed_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord"); }
     armed_ = true;
     return reinterpret_cast<const volatile std::uint64_t*>(block + kArmedState);
@@ -1430,6 +1439,12 @@ int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, u
         const DeviceScope scope(peer->device); // the events are the peer's
         peer->peer->narrow_timing(enable != 0, host_ns, device_ns);
     });
+}
+
+int ninfer_peer_narrow_profile(const NinferPeer* peer, uint64_t* calls, uint64_t* ns) {
+    if (peer == nullptr || peer->failed || calls == nullptr || ns == nullptr) { return 1; }
+    peer->peer->narrow_profile(calls, ns);
+    return 0;
 }
 
 int ninfer_peer_channel(NinferPeer* peer, const NinferPeerChannel* channel) {
