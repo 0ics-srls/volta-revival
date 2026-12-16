@@ -41,6 +41,11 @@ bool enabled(bool cpu_assisted = false);
 // Whether they serve a record of these gate/up and down formats: Q8_0, Q4_K, Q5_K or Q6_K gate/up with a Q8_0, Q5_K
 // or Q6_K down. Q6_K gate/up always takes the warp kernels.
 bool serves(QType gate_up, QType down) noexcept;
+// Q8_0 + Q8_0 records on the role-split kernels (expert_hmma_sm70_q8_rs.cuh) instead of the Q8_0 block kernels, for
+// the single-pass calls the role-split Q6_K kernels take (FP16 h between gate/up and down): with
+// NINFER_SM70_MOE_Q8_RS=1, or for this copy of the Op once enable_q8_role_split(true) is called (the peer library's
+// wide entry). Not the block kernels' bits: another FP16 tensor-core route. Without effect outside sm_70 builds.
+void enable_q8_role_split(bool on) noexcept;
 
 // Byte offsets and row sizes of a record (moe::RecordGeometry).
 struct RecordLayout {

@@ -4,6 +4,7 @@
 #include "core/device.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,12 @@
 #endif
 
 namespace ninfer::ops::offloaded_moe::hmma {
+
+namespace {
+std::atomic<bool> g_q8_role_split{false}; // enable_q8_role_split
+} // namespace
+
+void enable_q8_role_split(bool on) noexcept { g_q8_role_split.store(on, std::memory_order_relaxed); }
 
 bool enabled(bool cpu_assisted) {
 #if defined(NINFER_SM70)
@@ -86,6 +93,15 @@ static bool q6_mma256_enabled() {
         return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return enabled;
+}
+
+// The role-split Q8_0 kernels (expert_hmma_sm70_q8_rs.cuh): NINFER_SM70_MOE_Q8_RS=1, or enable_q8_role_split.
+static bool q8_rs_enabled() {
+    static const bool env = [] {
+        const char* value = std::getenv("NINFER_SM70_MOE_Q8_RS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return env || g_q8_role_split.load(std::memory_order_relaxed);
 }
 
 // The role-split 128 x 128 Q6_K kernels (expert_hmma_sm70_q6_rs.cuh): on unless NINFER_SM70_MOE_Q6_RS=0.
@@ -1647,6 +1663,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 }
 
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70_q6_rs.cuh"
+#include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70_q8_rs.cuh"
 
 template <bool PrecastX, bool Fp16HRows>
 __global__ void __launch_bounds__(kThreads, 2)
@@ -2569,11 +2586,37 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
     // far from average: at 30K two thirds of the entries sit in jobs of more than 512 columns; 5 or 6 measured best
     // at 8,192 columns, where 3 cost 2.5% more and 1 cost 10% more).
     const int rs_grid = std::clamp((columns * top_k / kExperts + kRsCols - 1) / kRsCols + 3, 1, kRsMaxGrid);
+    // Q8_0 + Q8_0 on the role-split kernels (q8_rs_enabled): gate/up and down both, with FP16 h between them and x
+    // cast to FP16 once into `outputs` (free until down runs), on the single-pass calls the role-split Q6_K kernels
+    // take.
+    const bool q8_rs = q8_rs_enabled() && gate_up == QType::GGML_Q8_0 && down == QType::GGML_Q8_0 && !narrow_gate_up &&
+                       !narrow_down && single_pass && flags == nullptr && top_k >= 2;
     // No job holds more columns than the call: past that the block kernels have nothing to do.
     if (skip_gate_up < columns) {
         switch (gate_up) {
         case QType::GGML_Q8_0:
-            if (q8_wide_enabled()) {
+            if (q8_rs) {
+                if (record.gate_up_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q8_0> * (kHidden / 256)) ||
+                    record.up_offset % 16 != 0) {
+                    throw std::invalid_argument("expert hmma: the record's gate/up rows are not Q8_0's");
+                }
+                const std::size_t vecs = static_cast<std::size_t>(columns) * (kHidden / 8);
+                auto* x_f16            = reinterpret_cast<__half*>(outputs);
+                cast_bf16_to_f16_kernel<<<static_cast<unsigned>((vecs + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                    x, x_f16, vecs);
+                configure_cuda_device_once([] {
+                    cudaError_t e = cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_rs_kernel<true>),
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, kQ8RsSmem);
+                    if (e == cudaSuccess) {
+                        e = cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_rs_kernel<true>),
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                    }
+                    return e;
+                });
+                q8_rs_kernel<true><<<dim3(kIntermediate / (kRsRows / 2), rs_grid, jobs), kRsThreads, kQ8RsSmem, stream>>>(
+                    x_f16, dispatch, source, record, job_records, flags, base, top_k, h_rows, nullptr, skip_gate_up);
+            } else if (q8_wide_enabled()) {
                 if (record.gate_up_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q8_0> * (kHidden / 256)) ||
                     record.up_offset % 16 != 0) {
                     throw std::invalid_argument("expert hmma: the record's gate/up rows are not Q8_0's");
@@ -2721,7 +2764,24 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const 
     if (skip_down < columns) {
         switch (down) {
         case QType::GGML_Q8_0:
-            if (q8_wide_enabled()) {
+            if (q8_rs) {
+                if (record.down_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q8_0> * (kIntermediate / 256)) ||
+                    record.down_offset % 16 != 0) {
+                    throw std::invalid_argument("expert hmma: the record's down rows are not Q8_0's");
+                }
+                configure_cuda_device_once([] {
+                    cudaError_t e = cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_rs_kernel<false>),
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, kQ8RsSmem);
+                    if (e == cudaSuccess) {
+                        e = cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_rs_kernel<false>),
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                    }
+                    return e;
+                });
+                q8_rs_kernel<false><<<dim3(kHidden / kRsRows, rs_grid, jobs), kRsThreads, kQ8RsSmem, stream>>>(
+                    nullptr, dispatch, source, record, job_records, flags, base, top_k, h_rows, outputs, skip_down);
+            } else if (q8_wide_enabled()) {
                 if (record.down_row_bytes != static_cast<std::uint32_t>(kSuperBytes<QType::GGML_Q8_0> * (kIntermediate / 256)) ||
                     record.down_offset % 16 != 0) {
                     throw std::invalid_argument("expert hmma: the record's down rows are not Q8_0's");
