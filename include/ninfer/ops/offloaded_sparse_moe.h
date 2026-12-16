@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -665,9 +666,25 @@ public:
     // host_ns up to the library's last enqueue and device_ns the peer's stream (ninfer_peer_narrow_timing); and the
     // calls' legs on the primary's clock (kLegCountersWord): their sum, count, and the calls whose answer was in place
     // when the primary's wait looked first.
+    // And with set_timed, the calls' shapes: how many calls named 1, 2, 3-4, 5-8, 9-12, 13-16, 17-32 and more experts
+    // (expert_bucket), how many of their experts had 1, 2, 3, 4, 5-8 and more columns (column_bucket), and their entries
+    // and x columns summed.
+    static constexpr std::size_t kExpertBuckets = 8, kColumnBuckets = 6;
+    static constexpr std::array<const char*, kExpertBuckets> kExpertBucketNames = {"1", "2", "3-4", "5-8", "9-12",
+                                                                                     "13-16", "17-32", "33+"};
+    static constexpr std::array<const char*, kColumnBuckets> kColumnBucketNames = {"1", "2", "3", "4", "5-8", "9+"};
+    [[nodiscard]] static constexpr std::size_t expert_bucket(std::uint64_t n) noexcept {
+        return n <= 2 ? (n == 0 ? 0 : n - 1) : n <= 4 ? 2 : n <= 8 ? 3 : n <= 12 ? 4 : n <= 16 ? 5 : n <= 32 ? 6 : 7;
+    }
+    [[nodiscard]] static constexpr std::size_t column_bucket(std::int32_t n) noexcept {
+        return n <= 4 ? static_cast<std::size_t>(n < 1 ? 0 : n - 1) : n <= 8 ? 4 : 5;
+    }
     struct NarrowStats {
         std::uint64_t requests = 0, experts = 0, loaded = 0, evicted = 0, busy_ns = 0;
         std::uint64_t host_ns = 0, device_ns = 0, leg_ns = 0, legs = 0, ready_legs = 0;
+        std::array<std::uint64_t, kExpertBuckets> experts_per_call{};
+        std::array<std::uint64_t, kColumnBuckets> columns_per_expert{};
+        std::uint64_t entries = 0, columns = 0;
     };
     [[nodiscard]] NarrowStats narrow_stats() const noexcept;
     // NINFER_DECODE_STAGES: times the narrow calls from now on (on) or stops (off): the library's split, and the

@@ -199,16 +199,18 @@ void serve_on_cpu(const om::CpuMissService& service, const ops::MoeCpuChannel& c
     }
 }
 
-void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool only_8x4);
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool profiled);
 
 // --bench: the narrow call's time on device 0 against its floor. One layer of random Q8_0 records (Swift Q8's format),
-// every record loaded first; then calls of E experts x C columns each, as a decode or verification round hands the peer
-// (8 experts of 3 to 5 columns at 469k), 200 a shape after 20 not counted. Per call: the library's host time up to its
+// every record loaded first; then calls of E experts x C columns each, every expert reading the same C columns, and
+// calls whose experts share out a round of 3 tokens, 1 or 2 each (a decode round at 469k hands the peer about 6
+// experts of 1 or 2 of its 3 tokens), 200 a shape after 20 not counted. Per call: the library's host time up to its
 // last enqueue and the peer's stream (ninfer_peer_narrow_timing), and the floor, the records' bytes at 900 GB/s. A fit
 // over the expert counts at each width splits the stream's time into a fixed part and a part per expert. The library's
 // narrow switches (NINFER_PEER_NARROW_FIT, NINFER_PEER_NARROW_REGISTERS, NINFER_PEER_GATHER_ONCE, read when a peer
 // opens) run the same calls, and every call's outputs must equal those of the run without them, bit for bit; after
-// each set, the 8 x 4 call once more with the library's stage split (NINFER_PEER_NARROW_PROFILE).
+// each set, the server's typical call (6 experts of 1 of 3 tokens) once more with the library's stage split
+// (NINFER_PEER_NARROW_PROFILE).
 int bench(const Library& library) {
     // The switches, read when a peer opens; each line adds to the one before (the steps of the narrow call's cut).
     constexpr std::array<const char*, 4> kSwitches = {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_NARROW_REGISTERS",
@@ -226,7 +228,7 @@ int bench(const Library& library) {
         }
         std::printf("bench: %s\n", named.empty() ? "no switch" : named.c_str());
         bench_variant(library, reference, false);
-        // The 8 x 4 call once more with the library's stage split, printed when it closes.
+        // The server's typical call once more with the library's stage split, printed when it closes.
         check(setenv(kSwitches[3], "1", 1) == 0, "setenv");
         std::fflush(stdout);
         bench_variant(library, reference, true);
@@ -237,8 +239,8 @@ int bench(const Library& library) {
 }
 
 // --bench's variant: the calls below with the switches in the environment. A call's outputs go to `reference` the first
-// time and are compared with it afterwards. `only_8x4`: that call alone, not compared.
-void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool only_8x4) {
+// time and are compared with it afterwards. `profiled`: the server's typical call alone, not compared.
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference, bool profiled) {
     std::mt19937 rng(7);
     constexpr QType kFormat = QType::GGML_REC_Q8_0_Q8_0;
     const std::uint64_t bytes  = om::record_geometry(kFormat, kShape).bytes;
@@ -269,8 +271,11 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
     for (std::size_t i = 0; i < static_cast<std::size_t>(kBenchColumns) * kH; ++i) {
         static_cast<std::uint16_t*>(x.p)[i] = bf16_bits(normal(rng));
     }
-    // E experts of C columns each, the columns of a round of C tokens (every expert reads all of them).
-    const auto call_of = [&](int experts, int columns, std::vector<std::int32_t>& expert, std::vector<std::int32_t>& ncols,
+    // E experts of C columns each. tokens 0: the columns of a round of C tokens, every expert reading all of them;
+    // else a round of `tokens` tokens whose columns the experts share out, expert e's k-th the token (e C + k) mod
+    // tokens (a decode round at 469k: about 6 experts a call, of 1 or 2 of the round's 3 tokens).
+    const auto call_of = [&](int experts, int columns, int tokens, std::vector<std::int32_t>& expert,
+                             std::vector<std::int32_t>& ncols,
                              std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>>& column,
                              std::vector<const std::uint8_t*>& record) {
         expert.clear(), ncols.clear(), column.clear(), record.clear();
@@ -278,7 +283,7 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
             expert.push_back(e);
             ncols.push_back(columns);
             std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS> c{};
-            for (int k = 0; k < columns; ++k) { c[static_cast<std::size_t>(k)] = k; }
+            for (int k = 0; k < columns; ++k) { c[static_cast<std::size_t>(k)] = tokens == 0 ? k : (e * columns + k) % tokens; }
             column.push_back(c);
             record.push_back(slots[static_cast<std::size_t>(e)]);
         }
@@ -297,7 +302,7 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
     std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
     std::vector<const std::uint8_t*> record;
     {
-        const NinferPeerCall all = call_of(kBenchExperts, 1, expert, ncols, column, record);
+        const NinferPeerCall all = call_of(kBenchExperts, 1, 0, expert, ncols, column, record);
         check(library.compute(peer, &all) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
     }
     std::uint64_t host = 0, device = 0;
@@ -305,16 +310,25 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
     std::printf("bench: %s records of %llu bytes; floor = the records' bytes at 900 GB/s\n", format_name(kFormat),
                 static_cast<unsigned long long>(bytes));
     std::size_t shape = 0; // the call's place in `reference`
-    for (const int columns : {1, 4, 8}) {
+    // Each group: columns an expert and the round's tokens (0: shared), at the expert counts given.
+    struct Group {
+        int columns, tokens;
+        std::vector<int> experts;
+    };
+    const std::vector<Group> groups =
+        profiled ? std::vector<Group>{{1, 3, {6}}}
+                 : std::vector<Group>{{1, 0, {1, 2, 4, 8, 16}}, {4, 0, {1, 2, 4, 8, 16}}, {8, 0, {1, 2, 4, 8, 16}},
+                                      {1, 3, {2, 4, 6, 8, 12}}, {2, 3, {2, 4, 6, 8, 12}}};
+    for (const Group& group : groups) {
+        const int columns = group.columns;
         std::vector<std::pair<double, double>> points; // (experts, device us)
-        for (const int experts : {1, 2, 4, 8, 16}) {
-            if (only_8x4 && (experts != 8 || columns != 4)) { continue; }
-            const NinferPeerCall call = call_of(experts, columns, expert, ncols, column, record);
+        for (const int experts : group.experts) {
+            const NinferPeerCall call = call_of(experts, columns, group.tokens, expert, ncols, column, record);
             constexpr int kWarm = 20, kTimed = 200;
             for (int i = 0; i < kWarm; ++i) { check(library.compute(peer, &call) == 0, "ninfer_peer_compute failed"); }
             const auto* out = static_cast<const std::uint16_t*>(y.p);
             const std::vector<std::uint16_t> got(out, out + static_cast<std::size_t>(experts) * om::kMaxColumns * kH);
-            if (!only_8x4) {
+            if (!profiled) {
                 if (shape == reference.size()) { reference.push_back(got); }
                 check(reference[shape++] == got, std::to_string(experts) + " experts x " + std::to_string(columns) +
                                                      " columns: the outputs differ from the run without the switches");
@@ -331,9 +345,10 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
             const double dev   = static_cast<double>(device1 - device0) * 1e-3 / kTimed;
             const double hst   = static_cast<double>(host1 - host0) * 1e-3 / kTimed;
             const double floor = static_cast<double>(bytes) * experts / 900e9 * 1e6;
-            std::printf("bench: %2d experts x %d columns: V100 stream %7.1f us, host %5.1f us, call %7.1f us; floor %6.1f us "
-                        "(%.0f GB/s on the stream)\n",
-                        experts, columns, dev, hst, wall, floor, static_cast<double>(bytes) * experts / (dev * 1e3));
+            const std::string of = group.tokens == 0 ? "" : " of " + std::to_string(group.tokens) + " tokens";
+            std::printf("bench: %2d experts x %d columns%s: V100 stream %7.1f us, host %5.1f us, call %7.1f us; floor %6.1f "
+                        "us (%.0f GB/s on the stream)\n",
+                        experts, columns, of.c_str(), dev, hst, wall, floor, static_cast<double>(bytes) * experts / (dev * 1e3));
             points.emplace_back(experts, dev);
         }
         if (points.size() < 2) { continue; } // no line through one point
@@ -342,8 +357,9 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
         const auto n      = static_cast<double>(points.size());
         const double per  = (n * sxy - sx * sy) / (n * sxx - sx * sx);
         const double base = (sy - per * sx) / n;
-        std::printf("bench: %d columns: stream = %.1f us + %.2f us an expert (the floor's %.2f us an expert)\n", columns, base,
-                    per, static_cast<double>(bytes) / 900e9 * 1e6);
+        std::printf("bench: %d columns%s: stream = %.1f us + %.2f us an expert (the floor's %.2f us an expert)\n", columns,
+                    group.tokens == 0 ? "" : (" of " + std::to_string(group.tokens) + " tokens").c_str(), base, per,
+                    static_cast<double>(bytes) / 900e9 * 1e6);
     }
     check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
 }

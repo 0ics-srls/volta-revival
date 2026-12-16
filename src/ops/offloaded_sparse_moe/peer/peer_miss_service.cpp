@@ -225,6 +225,28 @@ struct PeerMissService::Impl {
     std::atomic<std::uint64_t> narrow_distinct{0}, narrow_loaded{0}, narrow_evicted{0}, narrow_busy_ns{0}; // NarrowStats
     std::atomic<std::uint64_t> narrow_host_ns{0}, narrow_device_ns{0}; // set_timed: the library's sums
     std::atomic<bool> timed{false};
+    // set_timed: the narrow calls' shapes (NarrowStats::Shape), counted on the service thread.
+    std::array<std::atomic<std::uint64_t>, PeerMissService::kExpertBuckets> experts_per_call{};
+    std::array<std::atomic<std::uint64_t>, PeerMissService::kColumnBuckets> columns_per_expert{};
+    std::atomic<std::uint64_t> shape_entries{0}, shape_columns{0};
+
+    // A request's shape: its experts, each expert's columns (its consecutive slots together), its entries and the x
+    // columns it reads (the request's columns are compacted: 0 .. the largest + 1).
+    void count_shape(const MissRequest& r, int count, std::uint64_t distinct) {
+        experts_per_call[PeerMissService::expert_bucket(distinct)].fetch_add(1, std::memory_order_relaxed);
+        std::uint64_t entries = 0;
+        std::int32_t widest   = 0, columns = 0;
+        for (int j = 0; j < count; ++j) {
+            entries += static_cast<std::uint64_t>(r.ncols[j]);
+            widest = j > 0 && r.expert[j] == r.expert[j - 1] ? widest + r.ncols[j] : r.ncols[j];
+            if (j + 1 == count || r.expert[j + 1] != r.expert[j]) {
+                columns_per_expert[PeerMissService::column_bucket(widest)].fetch_add(1, std::memory_order_relaxed);
+            }
+            for (int c = 0; c < r.ncols[j]; ++c) { columns = std::max(columns, r.column[j][c] + 1); }
+        }
+        shape_entries.fetch_add(entries, std::memory_order_relaxed);
+        shape_columns.fetch_add(static_cast<std::uint64_t>(columns), std::memory_order_relaxed);
+    }
     mutable std::mutex failure_mutex;
     std::string failure;
     std::mutex library_mutex; // one library call at a time: the miss thread's or the wide thread's
@@ -438,6 +460,7 @@ struct PeerMissService::Impl {
                 std::uint64_t distinct = 0;
                 for (int j = 0; j < count; ++j) { distinct += j == 0 || call.expert[j] != call.expert[j - 1] ? 1U : 0U; }
                 narrow_distinct.fetch_add(distinct, std::memory_order_relaxed);
+                if (timed.load(std::memory_order_relaxed)) { count_shape(r, count, distinct); }
                 narrow_loaded.fetch_add(loaded - loaded_before, std::memory_order_relaxed);
                 narrow_evicted.fetch_add(evicted - evicted_before, std::memory_order_relaxed);
                 narrow_busy_ns.fetch_add(static_cast<std::uint64_t>(busy), std::memory_order_relaxed);
@@ -955,6 +978,12 @@ PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
                     .busy_ns   = s.narrow_busy_ns.load(std::memory_order_relaxed),
                     .host_ns   = s.narrow_host_ns.load(std::memory_order_relaxed),
                     .device_ns = s.narrow_device_ns.load(std::memory_order_relaxed)};
+    for (std::size_t b = 0; b < kExpertBuckets; ++b) { out.experts_per_call[b] = s.experts_per_call[b].load(std::memory_order_relaxed); }
+    for (std::size_t b = 0; b < kColumnBuckets; ++b) {
+        out.columns_per_expert[b] = s.columns_per_expert[b].load(std::memory_order_relaxed);
+    }
+    out.entries = s.shape_entries.load(std::memory_order_relaxed);
+    out.columns = s.shape_columns.load(std::memory_order_relaxed);
     if (s.timed.load(std::memory_order_relaxed)) {
         // The device's sums in mapped memory: plain reads of words the device writes between calls.
         const auto* legs = reinterpret_cast<const volatile std::uint64_t*>(s.done + kLegCountersWord);

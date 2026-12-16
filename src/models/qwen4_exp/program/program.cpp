@@ -8309,7 +8309,7 @@ private:
                 const std::uint64_t calls     = now.requests - then.requests;
                 const std::uint64_t loaded    = now.loaded - then.loaded;
                 const double busy             = static_cast<double>(now.busy_ns - then.busy_ns) * 1e-9;
-                char line[1024];
+                char line[1536];
                 const int used = std::snprintf(line, sizeof(line),
                               "decode misses: %llu; by the %s %llu in %llu layer calls (%.2f s in its library, %.1f us a "
                               "call; %llu records loaded for them, %llu evicting one), by this GPU from RAM %llu; "
@@ -8339,6 +8339,27 @@ private:
                                   static_cast<unsigned long long>(now.ready_legs - then.ready_legs),
                                   static_cast<unsigned long long>(legs), per(now.busy_ns - then.busy_ns, calls),
                                   per(now.host_ns - then.host_ns, calls), per(now.device_ns - then.device_ns, calls));
+                    // The calls' shapes: experts a call, columns an expert, entries and x columns a call.
+                    using Peer = ops::offloaded_moe::PeerMissService;
+                    std::string shape = "; peer call shapes, experts a call:";
+                    char item[48];
+                    for (std::size_t b = 0; b < Peer::kExpertBuckets; ++b) {
+                        std::snprintf(item, sizeof(item), " %s %llu", Peer::kExpertBucketNames[b],
+                                      static_cast<unsigned long long>(now.experts_per_call[b] - then.experts_per_call[b]));
+                        shape += item;
+                    }
+                    shape += "; columns an expert:";
+                    for (std::size_t b = 0; b < Peer::kColumnBuckets; ++b) {
+                        std::snprintf(item, sizeof(item), " %s %llu", Peer::kColumnBucketNames[b],
+                                      static_cast<unsigned long long>(now.columns_per_expert[b] - then.columns_per_expert[b]));
+                        shape += item;
+                    }
+                    std::snprintf(item, sizeof(item), "; %.2f entries and %.2f x columns a call",
+                                  calls != 0 ? static_cast<double>(now.entries - then.entries) / static_cast<double>(calls) : 0.0,
+                                  calls != 0 ? static_cast<double>(now.columns - then.columns) / static_cast<double>(calls) : 0.0);
+                    shape += item;
+                    const std::size_t at = std::strlen(line);
+                    std::snprintf(line + at, sizeof(line) - at, "%s", shape.c_str());
                 }
                 diagnostic(line);
             }
