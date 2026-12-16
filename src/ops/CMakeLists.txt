@@ -113,6 +113,8 @@ if(NOT WIN32 AND NOT NINFER_HOST_ONLY)
     VISIBILITY_INLINES_HIDDEN ON
     LINK_DEPENDS "${ninfer_peer_experts_map}")
   target_link_libraries(ninfer_peer_experts PRIVATE ninfer_ops)
+  # ggml's lookup tables, behind the A8 cast its fused input shares with the narrow route (precast_group.cuh).
+  target_include_directories(ninfer_peer_experts PRIVATE "${PROJECT_SOURCE_DIR}/third_party/ggml")
   target_link_options(ninfer_peer_experts PRIVATE
     "LINKER:--exclude-libs,ALL"
     "LINKER:--version-script=${ninfer_peer_experts_map}"

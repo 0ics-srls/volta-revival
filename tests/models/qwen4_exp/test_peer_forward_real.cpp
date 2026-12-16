@@ -5,7 +5,8 @@
 //
 //   verification  MTP 3: 32 greedy tokens with the CPU miss service (--cpu-verify-misses) and with the peer, then
 //                 with the peer and the decode clock (NINFER_DECODE_STAGES=1), then with the peer library's narrow
-//                 switches as well (NINFER_PEER_NARROW_FIT, NINFER_PEER_GATHER_ONCE). The ids, the MTP rounds,
+//                 switches as well (NINFER_PEER_NARROW_FIT with NINFER_PEER_GATHER_ONCE, then with
+//                 NINFER_PEER_FUSED_INPUT). The ids, the MTP rounds,
 //                 drafts and acceptances, and every round's logits are the same, bit for bit.
 //   decode        no drafts: 32 greedy tokens on the primary alone (the misses read over PCIe) and with the peer
 //                 under NINFER_PEER_DECODE=1, one request at a time: the same ids and the same logits, bit for bit.
@@ -244,8 +245,14 @@ void verification_case(const std::string& artifact, const std::string& library) 
     // The peer library's narrow switches (read when it opens): the column template fitted to the call's widest expert,
     // and each column of x across the link once. Where and how the peer moves the bytes changes, not what it computes.
     const ScopedEnv fit("NINFER_PEER_NARROW_FIT", "1");
-    const ScopedEnv once("NINFER_PEER_GATHER_ONCE", "1");
-    same_sitting("CPU miss service", reference, "peer with NINFER_PEER_NARROW_FIT and NINFER_PEER_GATHER_ONCE",
+    {
+        const ScopedEnv once("NINFER_PEER_GATHER_ONCE", "1");
+        same_sitting("CPU miss service", reference, "peer with NINFER_PEER_NARROW_FIT and NINFER_PEER_GATHER_ONCE",
+                     sit(peer, prompts));
+    }
+    // The narrow call's input in one launch (each column cast once to the entries' A8 planes, the control words copied).
+    const ScopedEnv fused("NINFER_PEER_FUSED_INPUT", "1");
+    same_sitting("CPU miss service", reference, "peer with NINFER_PEER_NARROW_FIT and NINFER_PEER_FUSED_INPUT",
                  sit(peer, prompts));
 }
 

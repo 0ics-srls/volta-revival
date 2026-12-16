@@ -21,6 +21,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
+#include "ops/offloaded_sparse_moe/cuda/precast_group.cuh"
 #include "ops/offloaded_sparse_moe/peer/peer_wide.h"
 
 #include <cuda_runtime.h>
@@ -190,6 +191,49 @@ __global__ void copy_columns_kernel(const uint4* __restrict__ src, const std::in
 
 constexpr int kCopyThreads = 256;
 
+// NINFER_PEER_FUSED_INPUT: a narrow call's input in one launch. CTA c < columns casts x column c (mapped host memory,
+// read once; four lanes a group, precast_group: the narrow route's own precast, so the same codes) and writes its A8
+// codes and scales to every entry n whose column source[n] is c, in the planes the narrow kernels take
+// (ops::MoeA8Input: codes [entries][hidden], scales [entries][groups]). The CTAs after them copy the control words the
+// kernels read, the ranges [from[r], from[r] + words[r]) of the host block to the same places of the device block.
+// kCopyThreads lanes cast one column (hidden / 32 groups of four lanes each); source: `entries` words of mapped memory.
+struct ControlRanges {
+    int from[2], words[2];
+};
+__global__ void __launch_bounds__(kCopyThreads)
+    fused_input_kernel(const uint4* __restrict__ x, const std::int32_t* __restrict__ source, int entries, int columns,
+                       int hidden, std::int8_t* __restrict__ codes, float* __restrict__ scales,
+                       const std::int32_t* __restrict__ control_host, std::int32_t* __restrict__ control_device,
+                       ControlRanges ranges, int control_ctas) {
+    if (static_cast<int>(blockIdx.x) >= columns) {
+        const int k = static_cast<int>(blockIdx.x) - columns;
+        for (int r = 0; r < 2; ++r) {
+            for (int w = k * kCopyThreads + static_cast<int>(threadIdx.x); w < ranges.words[r]; w += control_ctas * kCopyThreads) {
+                control_device[ranges.from[r] + w] = control_host[ranges.from[r] + w];
+            }
+        }
+        return;
+    }
+    extern __shared__ std::int32_t column_of[]; // [entries]: the call's source columns, read once
+    for (int n = static_cast<int>(threadIdx.x); n < entries; n += kCopyThreads) { column_of[n] = source[n]; }
+    __syncthreads();
+    constexpr int kLanes = ops::offloaded_moe::device::kPrecastLanes;
+    const int c = static_cast<int>(blockIdx.x), groups = hidden / 32;
+    const int group = static_cast<int>(threadIdx.x) / kLanes, part = static_cast<int>(threadIdx.x) % kLanes;
+    const uint4 raw = x[static_cast<std::size_t>(c) * (hidden / 8) + static_cast<std::size_t>(group) * kLanes + part];
+    int words[2];
+    const float scale = ops::offloaded_moe::device::precast_group(raw, words);
+    for (int n = 0; n < entries; ++n) {
+        if (column_of[n] != c) { continue; }
+        *reinterpret_cast<int2*>(codes + (static_cast<std::size_t>(n) * groups + group) * 32 + 8 * part) =
+            make_int2(words[0], words[1]);
+        if (part == 0) { scales[static_cast<std::size_t>(n) * groups + group] = scale; }
+    }
+}
+
+// The CTAs fused_input_kernel copies the control words with.
+constexpr int kControlCtas = 2;
+
 // A wide piece's sums: y[:, t] = bf16(the FP32 fma chain, in slot order, of weights[i, t] * outputs[:, t K + i] over the
 // slots with ids[i, t] >= 0), then + 0 (ops::moe_combine's chain with a zero shared term and zero outputs for the other
 // slots, bit for bit: those add +0, which only turns a -0 sum into +0). The other slots' outputs are not read: the
@@ -306,8 +350,11 @@ private:
     // gate/up kernel (GateUpVariant::Registers) instead of the staged one.
     bool narrow_fit_ = false, narrow_registers_ = false;
     // NINFER_PEER_GATHER_ONCE=1 (read at open): a narrow call's x columns cross the link once, into x_once_.
-    bool gather_once_ = false;
-    DeviceBlock x_once_;
+    // NINFER_PEER_FUSED_INPUT=1: one launch casts each x column read once to the entries' A8 planes in a8_ (codes
+    // [max_jobs * 8][hidden], then scales [max_jobs * 8][hidden / 32]) and copies the control words the kernels read
+    // (fused_input_kernel); the gather, the precast and the control block's copy are left out.
+    bool gather_once_ = false, fused_input_ = false;
+    DeviceBlock x_once_, a8_;
     // NINFER_PEER_NARROW_PROFILE=1 (benches): the narrow calls' stream split by two more events, the control block and
     // the gather, the expert kernels, and the scatter, printed when the peer closes.
     struct NarrowProfile {
@@ -392,6 +439,9 @@ Peer::Peer(const NinferPeerConfig& c) {
     narrow_fit_       = on("NINFER_PEER_NARROW_FIT");
     narrow_registers_ = on("NINFER_PEER_NARROW_REGISTERS");
     gather_once_      = on("NINFER_PEER_GATHER_ONCE");
+    fused_input_      = on("NINFER_PEER_FUSED_INPUT");
+    require(!fused_input_ || shape_.hidden / 32 * ops::offloaded_moe::device::kPrecastLanes == kCopyThreads,
+            "NINFER_PEER_FUSED_INPUT casts a column with one block: the hidden size must be 2048");
     if (on("NINFER_PEER_NARROW_PROFILE")) { profile_ = std::make_unique<NarrowProfile>(); }
     at_.reserve(static_cast<std::size_t>(frames));
     for (std::int32_t f = 0; f < static_cast<std::int32_t>(frames); ++f) { at_.push_back(lru_.insert(lru_.end(), f)); }
@@ -410,6 +460,10 @@ Peer::Peer(const NinferPeerConfig& c) {
     if (gather_once_) {
         x_once_ = DeviceBlock(static_cast<std::size_t>(max_columns_) * static_cast<std::size_t>(shape_.hidden) * 2,
                               "cudaMalloc of x's columns");
+    }
+    if (fused_input_) {
+        a8_ = DeviceBlock(static_cast<std::size_t>(max_entries) * static_cast<std::size_t>(shape_.hidden) * 2,
+                          "cudaMalloc of the A8 planes"); // codes (1 byte a value) and scales (4 bytes a 32)
     }
     outputs_        = DeviceBlock(plane, "cudaMalloc of the outputs");
     workspace_      = DeviceBlock(ops::moe_experts_narrow_workspace_bytes(shape_, call_jobs, call_entries_, call_entries_, true),
@@ -535,30 +589,48 @@ void Peer::compute(const NinferPeerCall& call) {
         calls.push_back(narrow);
     }
     profile_mark(0);
-    cuda_require(cudaMemcpyAsync(control_device_.p, control_host_.p, control_.dispatches + calls.size() * dispatch_bytes_,
-                                 cudaMemcpyHostToDevice, stream_.s),
-                 "upload of the control block");
-
     // x and y are mapped for every device: the peer's kernels read and write them in place.
     void* x_mapped = nullptr;
     void* y_mapped = nullptr;
     cuda_require(cudaHostGetDevicePointer(&x_mapped, const_cast<std::uint16_t*>(call.x), 0), "cudaHostGetDevicePointer of x");
     cuda_require(cudaHostGetDevicePointer(&y_mapped, call.y, 0), "cudaHostGetDevicePointer of y");
-
     const std::int32_t words = shape_.hidden / 8;
-    // Entry n's column of x, source[n]. NINFER_PEER_GATHER_ONCE=1: the columns the call reads cross the link once
-    // into x_once_, and the entries take them from there (several experts read the same column); else each entry reads
-    // its column across the link. The same bytes either way.
-    const uint4* gather_from = static_cast<const uint4*>(x_mapped);
-    if (gather_once_) {
-        copy_columns_kernel<<<distinct, kCopyThreads, 0, stream_.s>>>(gather_from, nullptr,
-                                                                      static_cast<uint4*>(x_once_.p), nullptr, words);
-        cuda_require(cudaGetLastError(), "copy of x's columns");
-        gather_from = static_cast<const uint4*>(x_once_.p);
+    const std::size_t a8_scales_at = static_cast<std::size_t>(max_jobs_) * kJobColumns * static_cast<std::size_t>(shape_.hidden);
+    const std::int32_t* control_mapped = nullptr; // with fused_input_: the control block as the device reads it
+    if (fused_input_) {
+        void* mapped = nullptr;
+        cuda_require(cudaHostGetDevicePointer(&mapped, control_host_.p, 0), "cudaHostGetDevicePointer of the control block");
+        control_mapped = static_cast<const std::int32_t*>(mapped);
+        // The frame table and the dispatches: the rest of the block (the column planes) is read where it is.
+        const ControlRanges ranges{{static_cast<int>(control_.frames / 4), static_cast<int>(control_.dispatches / 4)},
+                                   {static_cast<int>(layer.frames.size()),
+                                    static_cast<int>(calls.size() * dispatch_bytes_ / 4)}};
+        fused_input_kernel<<<distinct + kControlCtas, kCopyThreads, static_cast<std::size_t>(entries) * 4, stream_.s>>>(
+            static_cast<const uint4*>(x_mapped), control_mapped + control_.source_column / 4, entries, distinct,
+            shape_.hidden, static_cast<std::int8_t*>(a8_.p),
+            reinterpret_cast<float*>(static_cast<std::uint8_t*>(a8_.p) + a8_scales_at), control_mapped,
+            static_cast<std::int32_t*>(control_device_.p), ranges, kControlCtas);
+        cuda_require(cudaGetLastError(), "fused input");
+    } else {
+        cuda_require(cudaMemcpyAsync(control_device_.p, control_host_.p, control_.dispatches + calls.size() * dispatch_bytes_,
+                                     cudaMemcpyHostToDevice, stream_.s),
+                     "upload of the control block");
     }
-    copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(gather_from, device_words(control_.source_column),
-                                                                 static_cast<uint4*>(x_.p), nullptr, words);
-    cuda_require(cudaGetLastError(), "gather of x");
+    // Entry n's column of x, source[n] (with fused_input_ its A8 cast is all the kernels read). NINFER_PEER_GATHER_ONCE=1:
+    // the columns the call reads cross the link once into x_once_, and the entries take them from there (several
+    // experts read the same column); else each entry reads its column across the link. The same bytes either way.
+    if (!fused_input_) {
+        const uint4* gather_from = static_cast<const uint4*>(x_mapped);
+        if (gather_once_) {
+            copy_columns_kernel<<<distinct, kCopyThreads, 0, stream_.s>>>(gather_from, nullptr,
+                                                                          static_cast<uint4*>(x_once_.p), nullptr, words);
+            cuda_require(cudaGetLastError(), "copy of x's columns");
+            gather_from = static_cast<const uint4*>(x_once_.p);
+        }
+        copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(gather_from, device_words(control_.source_column),
+                                                                     static_cast<uint4*>(x_.p), nullptr, words);
+        cuda_require(cudaGetLastError(), "gather of x");
+    }
     profile_mark(1);
 
     ops::MoeExpertSource records;
@@ -580,14 +652,22 @@ void Peer::compute(const NinferPeerCall& call) {
         const ops::MoeDispatch dispatch =
             ops::carve_moe_dispatch(const_cast<std::int32_t*>(device_words(control_.dispatches + i * dispatch_bytes_)),
                                     max_experts_, call_entries_);
+        // fused_input_: the call's entries' A8 planes, from its first entry on.
+        const ops::MoeA8Input cast =
+            fused_input_
+                ? ops::MoeA8Input{static_cast<const std::int8_t*>(a8_.p) + static_cast<std::size_t>(narrow.first) * shape_.hidden,
+                                  reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(a8_.p) + a8_scales_at) +
+                                      static_cast<std::size_t>(narrow.first) * (shape_.hidden / 32)}
+                : ops::MoeA8Input{};
         ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s,
-                                /*wait_for_cpu=*/true, ops::MoeA8Input{}, narrow_fit_ ? narrow.widest : 0);
+                                /*wait_for_cpu=*/true, cast, narrow_fit_ ? narrow.widest : 0);
     }
     profile_mark(2);
 
-    copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(static_cast<const uint4*>(outputs_.p), nullptr,
-                                                                 static_cast<uint4*>(y_mapped),
-                                                                 device_words(control_.target_column), words);
+    // The target plane: with fused_input_ read where the host wrote it (it was not copied).
+    copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(
+        static_cast<const uint4*>(outputs_.p), nullptr, static_cast<uint4*>(y_mapped),
+        fused_input_ ? control_mapped + control_.target_column / 4 : device_words(control_.target_column), words);
     cuda_require(cudaGetLastError(), "scatter of y");
     profile_mark(3);
     if (narrow_timed_) {

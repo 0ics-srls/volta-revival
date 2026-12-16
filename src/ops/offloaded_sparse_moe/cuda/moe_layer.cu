@@ -28,6 +28,7 @@
 #include "ops/offloaded_sparse_moe/cpu_selection.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_decode.cuh"
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
+#include "ops/offloaded_sparse_moe/cuda/precast_group.cuh"
 #include "ops/offloaded_sparse_moe/cuda/route_column.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_q8.h"
@@ -192,7 +193,7 @@ __device__ __forceinline__ const std::uint8_t* job_record(const MoeExpertSource&
 // apply otherwise (quantize_columns_bf16), so the codes are the same bits.
 // Four lanes per group (quantize_q8_1_part, the same bits): the one-thread form unrolls all 32
 // values (~700 instructions, run once per call with cold instruction caches on Volta).
-constexpr int kPrecastLanes = 4;
+using moe::device::kPrecastLanes;
 
 __device__ __forceinline__ void precast_block(const bf16* __restrict__ x, int groups, std::int8_t* __restrict__ q,
                                               float* __restrict__ d, int block) {
@@ -201,15 +202,8 @@ __device__ __forceinline__ void precast_block(const bf16* __restrict__ x, int gr
     const bool real = i < groups; // every lane of a warp joins the group's shuffles
     const uint4 raw = real ? *reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(i) * canon::kA8Values + 8 * part)
                            : make_uint4(0, 0, 0, 0);
-    const std::uint32_t bits[4] = {raw.x, raw.y, raw.z, raw.w};
-    float value[8];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        value[2 * j]     = __uint_as_float(bits[j] << 16);
-        value[2 * j + 1] = __uint_as_float(bits[j] & 0xFFFF0000U);
-    }
     int words[2];
-    const float scale = ggml::quantize_q8_1_part<kPrecastLanes>(value, words);
+    const float scale = moe::device::precast_group(raw, words);
     if (!real) { return; }
     *reinterpret_cast<int2*>(q + static_cast<std::size_t>(i) * canon::kA8Values + 8 * part) = make_int2(words[0], words[1]);
     if (part == 0) { d[i] = scale; }
