@@ -65,6 +65,7 @@ struct Library {
     void* handle = nullptr;
     int (*open)(const NinferPeerConfig*, NinferPeer**)   = nullptr;
     int (*compute)(NinferPeer*, const NinferPeerCall*)   = nullptr;
+    int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
     int (*close)(NinferPeer*)                            = nullptr;
     const char* (*error)(const NinferPeer*)              = nullptr;
 
@@ -72,6 +73,7 @@ struct Library {
         check(handle != nullptr, std::string("dlopen ") + path + ": " + (handle == nullptr ? dlerror() : ""));
         open    = reinterpret_cast<decltype(open)>(symbol("ninfer_peer_open"));
         compute = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
+        records = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         close   = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error   = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
     }
@@ -280,6 +282,14 @@ int main(int argc, char** argv) {
             call.x      = channel.x;
             call.y      = static_cast<std::uint16_t*>(y_peer.p);
             check(library.compute(peer, &call) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
+            // Its experts are now held: the same call again loads nothing. The records past the cache's frames each
+            // displaced one.
+            std::uint64_t loaded = 0, evicted = 0, loaded_again = 0, evicted_again = 0;
+            check(library.records(peer, &loaded, &evicted) == 0, "ninfer_peer_records failed");
+            check(library.compute(peer, &call) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
+            check(library.records(peer, &loaded_again, &evicted_again) == 0, "ninfer_peer_records failed");
+            check(loaded > 0 && loaded_again == loaded && evicted_again == evicted, "a repeated call loaded records");
+            check(evicted == (loaded > kCacheFrames ? loaded - kCacheFrames : 0), "evictions do not follow from the loads");
 
             const std::string where = layers[static_cast<std::size_t>(l)].name + ", " + r.name;
             for (std::size_t j = 0; j < r.expert.size(); ++j) {

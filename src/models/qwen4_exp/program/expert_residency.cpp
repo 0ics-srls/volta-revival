@@ -105,6 +105,7 @@ ExpertResidency::ExpertResidency(const TextConfig& config, std::vector<const std
     route_device_ = DeviceBuffer(route_stride_ * layers_ * sizeof(std::int32_t));
     route_host_   = PinnedHostBuffer(route_stride_ * layers_ * sizeof(std::int32_t));
     seen_.assign(experts_, 0);
+    unused_promotion_.assign(keys, 0);
     group_.reserve(experts_);
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&table_ready_, cudaEventDisableTiming));
@@ -497,7 +498,13 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
         for (const auto key : group_) {
             seen_[key - layer * experts_] = 0;
             ++stats_.routed;
-            if (table[key] >= 0) { ++stats_.hits; }
+            if (table[key] >= 0) {
+                ++stats_.hits;
+                if (unused_promotion_[key]) {
+                    unused_promotion_[key] = 0;
+                    ++stats_.promoted_used;
+                }
+            }
         }
         if (homes_) {
             // An expert held only in VRAM may leave only when its layer has a slot for its write-back.
@@ -516,6 +523,7 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
     if (homes_) {
         apply_partial_evictions();
         settle_partial(compute);
+        mark_promotions(commands_);
         issue_loads(compute);
         return;
     }
@@ -525,6 +533,7 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
     for (const auto& command : commands_) {
         if (command.kind == CacheController::Command::Kind::kWriteEntry) {
             const ResidencyEntry entry = ResidencyEntry::decode(command.word);
+            if (entry.state == ResidencyState::kAbsent) { count_unused_eviction(command.key); }
             if (entry.state != ResidencyState::kReady && table[command.key] >= 0) {
                 table[command.key] = -1;
                 table_dirty_       = true;
@@ -532,7 +541,14 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
         }
     }
     if (table_dirty_) { upload_table(compute); }
+    mark_promotions(commands_);
     issue_loads(compute);
+}
+
+void ExpertResidency::mark_promotions(const std::vector<CacheController::Command>& commands) {
+    for (const auto& command : commands) {
+        if (command.kind == CacheController::Command::Kind::kCopy) { unused_promotion_[command.key] = 1; }
+    }
 }
 
 void ExpertResidency::use_counts(std::vector<std::uint32_t>& out) const {
@@ -943,6 +959,7 @@ void ExpertResidency::apply_partial_evictions() {
             ResidencyEntry::decode(command.word).state != ResidencyState::kAbsent) {
             continue;
         }
+        count_unused_eviction(command.key);
         if (homes_->frame(command.key) < 0 || homes_->writing_back(command.key)) { continue; } // never published, or leaving
         evicted.push_back(command.key);
         absent.push_back(&command);
@@ -1021,6 +1038,7 @@ void ExpertResidency::settle_partial(cudaStream_t compute) {
     if (slots_dirty_) { upload_slot_table(compute); }
     if (table_dirty_) { upload_table(compute); }
     if (!landed_commands_.empty()) {
+        mark_promotions(landed_commands_);
         issue_loads(compute, landed_commands_);
         landed_commands_.clear();
     }

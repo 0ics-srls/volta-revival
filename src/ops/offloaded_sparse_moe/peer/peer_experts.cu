@@ -225,6 +225,8 @@ public:
     void compute(const NinferPeerCall& call);
     // `counted`: the caller's times hold the version 5 counts (loaded, evicted).
     void compute_wide(const NinferPeerWideCall& call, bool counted);
+    std::uint64_t loaded() const noexcept { return loaded_; }
+    std::uint64_t evicted() const noexcept { return evicted_; }
 
 private:
     // Per call, the host builds one control block and uploads it once: the layer's frame table, the two column
@@ -765,6 +767,13 @@ int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerWideCall* call) {
     });
     if (result != 0) { peer->failed = true; }
     return result;
+}
+
+int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded, uint64_t* evicted) {
+    if (peer == nullptr || peer->failed || loaded == nullptr || evicted == nullptr) { return 1; }
+    *loaded  = peer->peer->loaded();
+    *evicted = peer->peer->evicted();
+    return 0;
 }
 
 int ninfer_peer_close(NinferPeer* peer) {

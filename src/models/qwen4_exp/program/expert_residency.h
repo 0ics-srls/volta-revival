@@ -53,6 +53,9 @@ public:
         std::uint64_t promotions = 0; // expert copies issued
         std::uint64_t seeded     = 0; // experts loaded by the warm start
         std::uint64_t write_backs = 0; // partial RAM residency: VRAM-only experts copied to RAM
+        // Of the rounds' promotions: those a later round found resident (counted once, at the first use), and those a
+        // round's eviction removed before any use.
+        std::uint64_t promoted_used = 0, promoted_unused = 0;
     };
 
     // Partial RAM residency (--partial-ram-residency, program/ram_slots.h): the banks are not in
@@ -285,6 +288,15 @@ private:
     DeviceBuffer slots_device_;
     std::vector<const std::uint8_t*> slots_cpu_; // host addresses [keys]
     std::vector<std::uint8_t> written_back_;     // per key: its slot was filled by a write-back
+    // Per key: promoted by a round and not used since (Stats::promoted_used, promoted_unused).
+    std::vector<std::uint8_t> unused_promotion_;
+    void mark_promotions(const std::vector<expert_cache::CacheController::Command>& commands);
+    void count_unused_eviction(std::uint32_t key) {
+        if (unused_promotion_[key]) {
+            unused_promotion_[key] = 0;
+            ++stats_.promoted_unused;
+        }
+    }
     bool slots_dirty_ = false;
     struct WriteBack {
         cudaEvent_t done = nullptr;

@@ -645,6 +645,14 @@ public:
     // cannot reach the service itself).
     [[nodiscard]] static std::uint64_t process_served_experts() noexcept;
     [[nodiscard]] std::string failure() const override;
+    // What the narrow calls (verification and decode rounds) did since the service started (a caller takes
+    // differences): the layer calls answered, the experts they named (a job split over several request slots is one
+    // expert; served_experts counts the slots), the records the peer had to load for them, of those the ones that
+    // displaced another, and the time the service thread spent inside the library.
+    struct NarrowStats {
+        std::uint64_t requests = 0, experts = 0, loaded = 0, evicted = 0, busy_ns = 0;
+    };
+    [[nodiscard]] NarrowStats narrow_stats() const noexcept;
 
     // The peer as CUDA names it, and the budget its cache was opened with.
     [[nodiscard]] const std::string& device_name() const noexcept;

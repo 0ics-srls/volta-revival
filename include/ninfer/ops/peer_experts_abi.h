@@ -32,6 +32,8 @@
 // the earlier pieces' experts run. Its NinferPeerWideTimes also count the records loaded and the ones they displaced.
 // A version 4 caller's call ends before `routed`, and its times before `loaded`.
 //
+// Version 6 adds ninfer_peer_records (the records every call so far loaded); calls and configuration are version 5's.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -48,7 +50,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 5U
+#define NINFER_PEER_ABI_VERSION 6U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -158,6 +160,10 @@ NINFER_PEER_API int ninfer_peer_compute(NinferPeer* peer, const NinferPeerCall* 
 // without the wide entry (wide_columns 0, or a version 1 configuration).
 NINFER_PEER_API int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerWideCall* call);
 // Frees the peer; a null peer is accepted.
+// Version 6: the records copied into the peer's cache since it was opened, by calls of either kind, and of them those
+// that took the frame of another record. Host counters: it calls no CUDA function and changes nothing.
+NINFER_PEER_API int ninfer_peer_records(const NinferPeer* peer, uint64_t* loaded, uint64_t* evicted);
+
 NINFER_PEER_API int ninfer_peer_close(NinferPeer* peer);
 NINFER_PEER_API const char* ninfer_peer_error(const NinferPeer* peer);
 

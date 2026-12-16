@@ -124,14 +124,15 @@ Device find_device(const std::string& wanted, int primary) {
     return devices[static_cast<std::size_t>(found.front())];
 }
 
-// The peer library's five functions. The handle is closed when the last user of the functions is gone.
+// The peer library's six functions. The handle is closed when the last user of the functions is gone.
 struct Library {
-    void* handle                                                = nullptr;
-    int (*open)(const NinferPeerConfig*, NinferPeer**)          = nullptr;
-    int (*compute)(NinferPeer*, const NinferPeerCall*)          = nullptr;
-    int (*compute_wide)(NinferPeer*, const NinferPeerWideCall*) = nullptr;
-    int (*close)(NinferPeer*)                                   = nullptr;
-    const char* (*error)(const NinferPeer*)                     = nullptr;
+    void* handle                                                      = nullptr;
+    int (*open)(const NinferPeerConfig*, NinferPeer**)                = nullptr;
+    int (*compute)(NinferPeer*, const NinferPeerCall*)                = nullptr;
+    int (*compute_wide)(NinferPeer*, const NinferPeerWideCall*)       = nullptr;
+    int (*records)(const NinferPeer*, std::uint64_t*, std::uint64_t*) = nullptr;
+    int (*close)(NinferPeer*)                                         = nullptr;
+    const char* (*error)(const NinferPeer*)                           = nullptr;
 
     Library()                          = default;
     Library(const Library&)            = delete;
@@ -164,6 +165,7 @@ struct Library {
         open         = reinterpret_cast<decltype(open)>(symbol("ninfer_peer_open"));
         compute      = reinterpret_cast<decltype(compute)>(symbol("ninfer_peer_compute"));
         compute_wide = reinterpret_cast<decltype(compute_wide)>(symbol("ninfer_peer_compute_wide"));
+        records      = reinterpret_cast<decltype(records)>(symbol("ninfer_peer_records"));
         close        = reinterpret_cast<decltype(close)>(symbol("ninfer_peer_close"));
         error        = reinterpret_cast<decltype(error)>(symbol("ninfer_peer_error"));
 #endif
@@ -216,6 +218,7 @@ struct PeerMissService::Impl {
     // When the call that is inside the library started (steady clock, ns); 0 while none is.
     std::atomic<std::int64_t> call_started{0};
     std::atomic<std::uint64_t> served{0}, experts{0};
+    std::atomic<std::uint64_t> narrow_distinct{0}, narrow_loaded{0}, narrow_evicted{0}, narrow_busy_ns{0}; // NarrowStats
     mutable std::mutex failure_mutex;
     std::string failure;
     std::mutex library_mutex; // one library call at a time: the miss thread's or the wide thread's
@@ -400,11 +403,17 @@ struct PeerMissService::Impl {
                 call.x      = x;
                 call.y      = y;
                 int result  = 0;
+                std::uint64_t loaded_before = 0, evicted_before = 0, loaded = 0, evicted = 0;
+                std::int64_t busy = 0;
                 {
                     const std::lock_guard<std::mutex> lock(library_mutex);
-                    call_started.store(now_ns(), std::memory_order_release);
+                    (void)library.records(peer, &loaded_before, &evicted_before);
+                    const std::int64_t began = now_ns();
+                    call_started.store(began, std::memory_order_release);
                     result = library.compute(peer, &call);
                     call_started.store(0, std::memory_order_release);
+                    busy = now_ns() - began;
+                    if (library.records(peer, &loaded, &evicted) != 0) { loaded = loaded_before, evicted = evicted_before; }
                 }
                 if (result != 0) {
                     const char* why = library.error(peer);
@@ -412,6 +421,13 @@ struct PeerMissService::Impl {
                                              (why != nullptr ? why : "unknown error"));
                 }
                 // Counted before the answer: a caller that has seen `done` reads counters that include this request.
+                // A job wider than kMaxColumns takes consecutive slots of one expert: one expert, counted once.
+                std::uint64_t distinct = 0;
+                for (int j = 0; j < count; ++j) { distinct += j == 0 || call.expert[j] != call.expert[j - 1] ? 1U : 0U; }
+                narrow_distinct.fetch_add(distinct, std::memory_order_relaxed);
+                narrow_loaded.fetch_add(loaded - loaded_before, std::memory_order_relaxed);
+                narrow_evicted.fetch_add(evicted - evicted_before, std::memory_order_relaxed);
+                narrow_busy_ns.fetch_add(static_cast<std::uint64_t>(busy), std::memory_order_relaxed);
                 served.fetch_add(1, std::memory_order_relaxed);
                 experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
                 g_process_experts.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
@@ -907,6 +923,14 @@ MoeCpuChannel PeerMissService::channel(int layer) const {
 
 std::uint64_t PeerMissService::served_requests() const noexcept { return impl_->served.load(std::memory_order_relaxed); }
 std::uint64_t PeerMissService::served_experts() const noexcept { return impl_->experts.load(std::memory_order_relaxed); }
+PeerMissService::NarrowStats PeerMissService::narrow_stats() const noexcept {
+    const Impl& s = *impl_;
+    return {.requests = s.served.load(std::memory_order_relaxed),
+            .experts  = s.narrow_distinct.load(std::memory_order_relaxed),
+            .loaded   = s.narrow_loaded.load(std::memory_order_relaxed),
+            .evicted  = s.narrow_evicted.load(std::memory_order_relaxed),
+            .busy_ns  = s.narrow_busy_ns.load(std::memory_order_relaxed)};
+}
 std::uint64_t PeerMissService::process_served_experts() noexcept {
     return g_process_experts.load(std::memory_order_relaxed);
 }
