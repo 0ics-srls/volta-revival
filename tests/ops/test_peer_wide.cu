@@ -24,6 +24,7 @@
 #include "ninfer/ops/peer_experts_abi.h"
 #include "offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
+#include "ops/offloaded_sparse_moe/peer/peer_wide.h"
 
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -220,7 +221,11 @@ std::vector<std::int32_t> wide_call(const Library& library, NinferPeer* peer, La
     sample.push_back(columns - 1);
     const auto parts = om::record_geometry(layer.format, kShape);
     for (const int t : sample) {
-        const int piece_first = t / kPiece * kPiece, width = std::min(kPiece, columns - piece_first);
+        int piece_first = 0; // the library's piece holding column t (peer_wide::piece_end)
+        while (om::peer_wide::piece_end(piece_first, columns, kPiece) <= t) {
+            piece_first = om::peer_wide::piece_end(piece_first, columns, kPiece);
+        }
+        const int width = om::peer_wide::piece_end(piece_first, columns, kPiece) - piece_first;
         const bool tensor     = om::hmma::enabled() && width >= om::hmma::kMinColumns && om::hmma::serves(parts.gate_up, parts.down);
         const std::uint16_t* xt = xs + static_cast<std::size_t>(t) * kH;
         const std::span<const std::uint16_t> got(y + static_cast<std::size_t>(t) * kH, kH);
@@ -232,9 +237,9 @@ std::vector<std::int32_t> wide_call(const Library& library, NinferPeer* peer, La
             }
             if (oracle.want.empty()) { oracle.want.assign(kH, 0.0); }
             double distance = 0.0;
-            check(within(oracle, got, &distance), where + ": column " + std::to_string(t) +
-                                                      " is outside the FP64 criterion (distance " + std::to_string(distance) +
-                                                      ", bound " + std::to_string(oracle.bound) + ")");
+            const bool ok = within(oracle, got, &distance); // first: the message reads the distance it measured
+            check(ok, where + ": column " + std::to_string(t) + " is outside the FP64 criterion (distance " +
+                          std::to_string(distance) + ", bound " + std::to_string(oracle.bound) + ")");
             ++tensor_columns;
             continue;
         }

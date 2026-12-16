@@ -18,10 +18,24 @@ namespace ninfer::ops::offloaded_moe::peer_wide {
 struct Layout {
     std::size_t x[2]{}, ids[2]{}, weights[2]{}, y[2]{}; // the double-buffered piece
     std::size_t outputs = 0, workspace = 0, dispatch = 0;  // the experts of the piece being computed
-    std::size_t zero_shared = 0, zero_gate = 0;            // moe_combine's shared term, zero: the sum alone
     std::size_t frames = 0;                                // the layer's frame table
     std::size_t bytes  = 0;
 };
+
+// The pieces of a wide call of `columns` columns at piece width `piece`, which the library computes and the service
+// copies out one by one: the first and the last a quarter of a piece (at least 64 columns, the tensor-core route's
+// least), full pieces between them, and a rest too small for two pieces in one. Only the first piece's copies
+// precede the peer's work and only the last one's follow it, so the small ends shorten the pipeline's fill and drain
+// while the middle keeps the full width's tiles. Returns the end of the piece that starts at column `at` (< columns).
+constexpr std::int32_t piece_end(std::int32_t at, std::int32_t columns, std::int32_t piece) {
+    const std::int32_t end_piece = std::min(piece, std::max<std::int32_t>(64, piece / 4));
+    const std::int32_t rest      = columns - at;
+    if (at == 0) { return at + std::min(rest, end_piece); }
+    if (rest - end_piece < end_piece) { return at + std::min(piece, rest); }
+    return at + std::min(piece, rest - end_piece);
+}
+// The most pieces a call of `columns` columns takes.
+constexpr std::int32_t max_pieces(std::int32_t columns, std::int32_t piece) { return (columns + piece - 1) / piece + 2; }
 
 // The block of a peer whose layers have at most `experts` experts, for pieces of `columns` columns and `top_k`
 // routed experts a column. Every part starts on a 256-byte boundary.
@@ -47,8 +61,6 @@ inline Layout layout(MoeShape shape, std::int32_t experts, std::int32_t top_k, s
     l.outputs     = take(h * k * p * 2);
     l.workspace   = take(moe_experts_narrow_workspace_bytes(shape, max_jobs, entries, columns, false));
     l.dispatch    = take(moe_dispatch_bytes(experts, entries));
-    l.zero_shared = take(h * p * 2);
-    l.zero_gate   = take(p * 4);
     l.frames      = take(static_cast<std::size_t>(experts) * 4);
     l.bytes       = at;
     return l;

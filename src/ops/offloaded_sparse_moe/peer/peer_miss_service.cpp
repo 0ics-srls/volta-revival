@@ -234,6 +234,11 @@ struct PeerMissService::Impl {
     cudaEvent_t wide_ready       = nullptr;
     cudaEvent_t wide_landed      = nullptr;
     std::vector<cudaEvent_t> wide_pieces;
+    // Timing (WideStats::out_ns, back_ns): each piece's copy out starts at out_start[q] and ends at wide_pieces[q]; the
+    // k-th copy back runs from back_start[k] to back_end[k]; back_pending of them are not read yet.
+    std::vector<cudaEvent_t> out_start, back_start, back_end;
+    int back_count = 0, back_pending = 0;
+    std::vector<std::int32_t> piece_ends; // the call's pieces (peer_wide::piece_end), the library's too
     std::mutex wide_mutex; // guards the fields below; wide_cv signals their changes
     std::condition_variable wide_cv;
     WideState wide_state = WideState::Idle;
@@ -270,7 +275,9 @@ struct PeerMissService::Impl {
         for (cudaStream_t s : {wide_down, wide_up, wide_fetch}) {
             if (s != nullptr) { (void)cudaStreamSynchronize(s); }
         }
-        for (cudaEvent_t event : wide_pieces) { (void)cudaEventDestroy(event); }
+        for (const auto* events : {&wide_pieces, &out_start, &back_start, &back_end}) {
+            for (cudaEvent_t event : *events) { (void)cudaEventDestroy(event); }
+        }
         for (cudaEvent_t event : {wide_ready, wide_landed, local_done[0], local_done[1], resumed[0], resumed[1]}) {
             if (event != nullptr) { (void)cudaEventDestroy(event); }
         }
@@ -405,12 +412,15 @@ struct PeerMissService::Impl {
 
     int piece_columns() const noexcept { return std::min(options.wide_piece, options.wide_columns); }
 
-    // NinferPeerWideCall::ready: the copy out of every piece up to `end` is done (they run in order on one stream).
+    // NinferPeerWideCall::ready: the copy out of every piece up to `end` is done (they run in order on one stream; the
+    // library's pieces are the service's, peer_wide::piece_end).
     static int wide_ready_columns(void* context, std::int32_t end) {
         auto& s = *static_cast<Impl*>(context);
         try {
             const PrimaryScope primary(s.primary);
-            const auto piece = static_cast<std::size_t>((end - 1) / s.piece_columns());
+            const auto at = std::lower_bound(s.piece_ends.begin(), s.piece_ends.end(), end);
+            if (at == s.piece_ends.end()) { throw std::runtime_error("a wide call's piece ends past its columns"); }
+            const auto piece = static_cast<std::size_t>(at - s.piece_ends.begin());
             cuda_require(cudaEventSynchronize(s.wide_pieces.at(piece)), "waiting for a wide piece's copy");
             return 0;
         } catch (const std::exception& error) {
@@ -433,9 +443,12 @@ struct PeerMissService::Impl {
         const std::size_t count  = static_cast<std::size_t>(end - s.wide_copied) * column;
         try {
             const PrimaryScope primary(s.primary);
+            const auto k = static_cast<std::size_t>(s.back_count++);
+            cuda_require(cudaEventRecord(s.back_start.at(k), s.wide_up), "cudaEventRecord");
             cuda_require(cudaMemcpyAsync(static_cast<std::uint16_t*>(s.wide_call.exchange.data) + from, s.wide_y + from,
                                          count * 2, cudaMemcpyHostToDevice, s.wide_up),
                          "copying a wide piece's sums back");
+            cuda_require(cudaEventRecord(s.back_end.at(k), s.wide_up), "cudaEventRecord");
         } catch (const std::exception& error) {
             if (s.wide_error.empty()) { s.wide_error = error.what(); }
         }
@@ -468,10 +481,31 @@ struct PeerMissService::Impl {
         return 1;
     }
 
+    // The previous call's copies back, on the primary's clock (WideStats::back_ns), once done (waiting when `wait`).
+    // Called with wide_mutex held.
+    void harvest_back(bool wait) {
+        for (int k = 0; k < back_pending; ++k) {
+            const auto at = static_cast<std::size_t>(k);
+            if (wait) { cuda_require(cudaEventSynchronize(back_end[at]), "a wide copy back's timing event"); }
+            float ms = 0.0F;
+            cuda_require(cudaEventElapsedTime(&ms, back_start[at], back_end[at]), "a wide copy back's timing");
+            stats.back_ns += static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
+        }
+        back_pending = 0;
+    }
+
     // One submitted call, on the wide thread (the primary current).
     void run_wide() {
         const WideCall& c = wide_call;
         cuda_require(cudaEventSynchronize(wide_ready), "waiting for the primary's split of a wide call");
+        const std::int64_t split_done = now_ns();
+        {
+            // The previous call's copies back are done: the primary's stream waited for them before this split.
+            const std::lock_guard<std::mutex> lock(wide_mutex);
+            stats.split_wait_ns += static_cast<std::uint64_t>(split_done - submitted_ns);
+            harvest_back(false);
+            back_count = 0;
+        }
         cuda_require(cudaMemcpyAsync(wide_count, c.split.count, sizeof(std::int32_t), cudaMemcpyDeviceToHost, wide_down),
                      "reading a wide call's column count");
         cuda_require(cudaStreamSynchronize(wide_down), "reading a wide call's column count");
@@ -494,8 +528,12 @@ struct PeerMissService::Impl {
             const std::size_t H = static_cast<std::size_t>(options.shape.hidden);
             const std::size_t K = static_cast<std::size_t>(c.top_k);
             const std::int32_t piece = piece_columns();
-            for (std::int32_t a = 0, q = 0; a < n; a += piece, ++q) {
-                const std::size_t first = static_cast<std::size_t>(a), count = static_cast<std::size_t>(std::min(piece, n - a));
+            std::int32_t pieces = 0;
+            piece_ends.clear();
+            for (std::int32_t a = 0, q = 0; a < n; a = piece_ends.back(), ++q, ++pieces) {
+                piece_ends.push_back(peer_wide::piece_end(a, n, piece));
+                const std::size_t first = static_cast<std::size_t>(a), count = static_cast<std::size_t>(piece_ends.back() - a);
+                cuda_require(cudaEventRecord(out_start[static_cast<std::size_t>(q)], wide_down), "cudaEventRecord");
                 cuda_require(cudaMemcpyAsync(wide_x + first * H, static_cast<const std::uint16_t*>(c.exchange.data) + first * H,
                                              count * H * 2, cudaMemcpyDeviceToHost, wide_down),
                              "copying a wide piece's x out");
@@ -522,6 +560,8 @@ struct PeerMissService::Impl {
             call.ready      = &Impl::wide_ready_columns;
             call.written    = &Impl::wide_written_columns;
             call.fetch      = &Impl::wide_fetch_record;
+            NinferPeerWideTimes times{};
+            call.times      = &times;
             int result      = 0;
             {
                 const std::lock_guard<std::mutex> lock(library_mutex);
@@ -553,7 +593,26 @@ struct PeerMissService::Impl {
                 }
             }
             g_process_resident_pairs.fetch_add(resident, std::memory_order_relaxed);
+            // The copies out are done (the library waited for each piece's); the peer's stages it timed.
+            double out_ms = 0.0;
+            for (std::int32_t q = 0; q < pieces; ++q) {
+                float ms = 0.0F;
+                cuda_require(cudaEventElapsedTime(&ms, out_start[static_cast<std::size_t>(q)],
+                                                  wide_pieces[static_cast<std::size_t>(q)]),
+                             "a wide copy out's timing");
+                out_ms += static_cast<double>(ms);
+            }
+            const auto ns = [](double ms) { return static_cast<std::uint64_t>(ms * 1e6); };
             const std::lock_guard<std::mutex> lock(wide_mutex);
+            stats.out_ns += ns(out_ms);
+            stats.upload_ns += ns(times.upload_ms);
+            stats.load_ns += ns(times.load_ms);
+            stats.dispatch_ns += ns(times.dispatch_ms);
+            stats.experts_ns += ns(times.experts_ms);
+            stats.combine_ns += ns(times.combine_ms);
+            stats.download_ns += ns(times.download_ms);
+            stats.span_ns += ns(times.span_ms);
+            back_pending = back_count;
             stats.columns += static_cast<std::uint64_t>(n);
             stats.pairs += pairs;
             stats.resident_pairs += resident;
@@ -566,7 +625,7 @@ struct PeerMissService::Impl {
         const std::lock_guard<std::mutex> lock(wide_mutex);
         const std::int64_t now = now_ns();
         ++stats.calls;
-        stats.busy_ns += static_cast<std::uint64_t>(now - submitted_ns);
+        stats.busy_ns += static_cast<std::uint64_t>(now - split_done);
         last_sums_ns = now;
     }
 
@@ -712,11 +771,13 @@ PeerMissService::PeerMissService(std::vector<Layer> layers, Options options) : i
             cuda_require(cudaEventCreate(&s.local_done[slot]), "cudaEventCreate");
             cuda_require(cudaEventCreate(&s.resumed[slot]), "cudaEventCreate");
         }
-        const int pieces = (o.wide_columns + s.piece_columns() - 1) / s.piece_columns();
-        for (int q = 0; q < pieces; ++q) {
-            cudaEvent_t event = nullptr;
-            cuda_require(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate");
-            s.wide_pieces.push_back(event);
+        const int pieces = peer_wide::max_pieces(o.wide_columns, s.piece_columns());
+        for (auto* events : {&s.wide_pieces, &s.out_start, &s.back_start, &s.back_end}) {
+            for (int q = 0; q < pieces; ++q) {
+                cudaEvent_t event = nullptr;
+                cuda_require(cudaEventCreate(&event), "cudaEventCreate"); // timing: WideStats::out_ns, back_ns
+                events->push_back(event);
+            }
         }
     }
 
@@ -834,6 +895,7 @@ PeerMissService::WideStats PeerMissService::wide_stats() {
     Impl& s = *impl_;
     for (const int slot : {0, 1}) { s.harvest_timing(slot, true); }
     const std::lock_guard<std::mutex> lock(s.wide_mutex);
+    s.harvest_back(true);
     return s.stats;
 }
 

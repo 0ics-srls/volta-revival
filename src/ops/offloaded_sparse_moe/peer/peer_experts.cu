@@ -8,12 +8,11 @@
 // holds what offloaded_moe::CpuMissService writes for the same request.
 //
 // The wide entry (ninfer_peer_compute_wide) takes a prefill layer call's columns that route to experts the primary
-// does not hold: per piece of wide_columns columns, ops::moe_dispatch over the routed ids (-1 for a slot the primary
+// does not hold: per piece (peer_wide::piece_end), ops::moe_dispatch over the routed ids (-1 for a slot the primary
 // computes: not dispatched), ops::moe_experts_narrow at the piece's width over the same frame cache (on sm_70 the
-// FP16 tensor-core kernels from 64 columns up, the route the V100 takes when it runs the model), and ops::moe_combine
-// with a zero shared term, over outputs cleared first: the slots of the primary add exact zeros, so a column's sum is
-// its peer slots' weighted outputs in slot order. Three streams overlap the next piece's upload, this piece's experts
-// and the previous piece's download.
+// FP16 tensor-core kernels from 64 columns up; Q8_0 records on the role-split kernels, enable_q8_role_split), and
+// wide_sums_kernel: each column's peer slots' weighted outputs in slot order (moe_combine's chain). Three streams
+// overlap the next piece's upload, this piece's experts and the previous piece's download.
 
 #include "ninfer/ops/peer_experts_abi.h"
 
@@ -29,6 +28,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -128,12 +128,46 @@ struct Event {
     Event& operator=(const Event&) = delete;
 };
 
+// A timing event (NinferPeerWideTimes).
+struct TimedEvent {
+    cudaEvent_t e = nullptr;
+    TimedEvent() { cuda_require(cudaEventCreate(&e), "cudaEventCreate"); }
+    ~TimedEvent() {
+        if (e != nullptr) { (void)cudaEventDestroy(e); }
+    }
+    TimedEvent(const TimedEvent&)            = delete;
+    TimedEvent& operator=(const TimedEvent&) = delete;
+};
+
+// One piece's stage boundaries: upload (in), load, dispatch, experts and combine (the compute stream), download (out).
+struct StageEvents {
+    TimedEvent up0, up1, ld0, ld1, c0, c1, c2, c3, d0, d1;
+};
+
+double elapsed_ms(const TimedEvent& from, const TimedEvent& to) {
+    float ms = 0.0F;
+    cuda_require(cudaEventElapsedTime(&ms, from.e, to.e), "cudaEventElapsedTime");
+    return static_cast<double>(ms);
+}
+
 // The wide entry's streams beside the compute stream (Peer::stream_), and the events of its two buffer sets.
 struct WideStreams {
     Stream in, out;
     std::array<Event, 2> landed, computed, copied;
     std::array<Event, 2> fetched; // the upload from each fetch staging buffer
+    std::array<StageEvents, 2> stage; // with NinferPeerWideCall::times
+    TimedEvent begin;                  // the first upload's start
 };
+
+// A piece's stage times, once its download is done.
+void add_stage_times(NinferPeerWideTimes& t, const StageEvents& e) {
+    t.upload_ms += elapsed_ms(e.up0, e.up1);
+    t.load_ms += elapsed_ms(e.ld0, e.ld1);
+    t.dispatch_ms += elapsed_ms(e.c0, e.c1);
+    t.experts_ms += elapsed_ms(e.c1, e.c2);
+    t.combine_ms += elapsed_ms(e.c2, e.c3);
+    t.download_ms += elapsed_ms(e.d0, e.d1);
+}
 
 // Widest piece of the wide entry (its buffers grow with it).
 constexpr std::int32_t kMaxWideColumns = 1 << 16;
@@ -149,6 +183,25 @@ __global__ void copy_columns_kernel(const uint4* __restrict__ src, const std::in
 }
 
 constexpr int kCopyThreads = 256;
+
+// A wide piece's sums: y[:, t] = bf16(the FP32 fma chain, in slot order, of weights[i, t] * outputs[:, t K + i] over the
+// slots with ids[i, t] >= 0), then + 0 (ops::moe_combine's chain with a zero shared term and zero outputs for the other
+// slots, bit for bit: those add +0, which only turns a -0 sum into +0). The other slots' outputs are not read: the
+// tensor-core routes use `outputs` as scratch (x cast to FP16), so they are not zero.
+__global__ void wide_sums_kernel(const __nv_bfloat16* __restrict__ outputs, const std::int32_t* __restrict__ ids,
+                                 const float* __restrict__ weights, int hidden, int top_k,
+                                 __nv_bfloat16* __restrict__ y) {
+    const int t = static_cast<int>(blockIdx.x);
+    const std::size_t row = static_cast<std::size_t>(t) * top_k;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {
+        float sum = 0.0F;
+        for (int k = 0; k < top_k; ++k) {
+            if (ids[row + k] < 0) { continue; }
+            sum = __fmaf_rn(weights[row + k], __bfloat162float(outputs[(row + k) * hidden + d]), sum);
+        }
+        y[static_cast<std::size_t>(t) * hidden + d] = __float2bfloat16_rn(__fadd_rn(sum, 0.0F));
+    }
+}
 
 struct LayerState {
     moe::RecordGeometry geometry;
@@ -244,6 +297,12 @@ Peer::Peer(const NinferPeerConfig& c) {
         wide_columns_ = c.wide_columns;
         wide_top_k_   = c.wide_top_k;
         wide_         = moe::peer_wide::layout(shape_, max_experts_, wide_top_k_, wide_columns_);
+        // Q8_0 records' wide pieces on sm_70's role-split kernels rather than the Q8_0 block kernels: measured on
+        // Swift Q8 (16,384-column calls) as the peer leg's bound. NINFER_PEER_Q8_RS=0 keeps the block kernels. This
+        // copy of the Op is the library's own: the engine's kernels are unchanged. The narrow entry's calls stay below
+        // the tensor-core width and never meet it.
+        const char* q8_rs = std::getenv("NINFER_PEER_Q8_RS");
+        moe::hmma::enable_q8_role_split(q8_rs == nullptr || std::strcmp(q8_rs, "0") != 0);
     }
 
     // On an sm_70 build a narrow call of hmma::kMinColumns columns or more takes the FP16 tensor-core kernels, whose
@@ -281,14 +340,6 @@ Peer::Peer(const NinferPeerConfig& c) {
         wide_block_       = DeviceBlock(wide_.bytes, "cudaMalloc of the wide entry's buffers");
         wide_frames_host_ = PinnedBlock(2 * static_cast<std::size_t>(max_experts_) * 4, "cudaHostAlloc of the wide frame table");
         wide_staging_     = PinnedBlock(2 * static_cast<std::size_t>(frame_stride_), "cudaHostAlloc of the fetch staging");
-        auto* base        = static_cast<std::uint8_t*>(wide_block_.p);
-        // The zero shared term of every piece's combine, written once.
-        const std::size_t columns = static_cast<std::size_t>(wide_columns_);
-        cuda_require(cudaMemsetAsync(base + wide_.zero_shared, 0, columns * static_cast<std::size_t>(shape_.hidden) * 2,
-                                     stream_.s),
-                     "clearing the wide entry's zero term");
-        cuda_require(cudaMemsetAsync(base + wide_.zero_gate, 0, columns * 4, stream_.s), "clearing the wide entry's zero gate");
-        cuda_require(cudaStreamSynchronize(stream_.s), "cudaStreamSynchronize");
     }
 }
 
@@ -500,8 +551,12 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
     const std::size_t column = static_cast<std::size_t>(H) * 2;
     WideStreams& w           = *wide_streams_;
     std::int32_t last        = 0; // the buffer set of the last piece
+    // A stage boundary, when the caller asked for the times.
+    const auto mark = [&](const TimedEvent& event, cudaStream_t on) {
+        if (call.times != nullptr) { cuda_require(cudaEventRecord(event.e, on), "cudaEventRecord"); }
+    };
     for (std::int32_t piece = 0, a = 0; a < call.columns; ++piece) {
-        const std::int32_t b = std::min(call.columns, a + wide_columns_), n = b - a;
+        const std::int32_t b = moe::peer_wide::piece_end(a, call.columns, wide_columns_), n = b - a;
         const int s          = piece % 2;
         // Buffer set s was piece - 2's, whose download the previous iteration waited for.
         if (call.ready != nullptr && call.ready(call.context, b) != 0) {
@@ -509,11 +564,16 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
         }
         const std::size_t first = static_cast<std::size_t>(a) * static_cast<std::size_t>(K);
         const std::size_t count = static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
+        StageEvents& stage      = w.stage[static_cast<std::size_t>(s)];
+        mark(stage.ld0, stream_.s);
         load_piece(call, layer, named, source, first, count, s);
+        mark(stage.ld1, stream_.s);
         auto* x  = base + wide_.x[s];
         auto* id = base + wide_.ids[s];
         auto* wt = base + wide_.weights[s];
         auto* y  = base + wide_.y[s];
+        if (piece == 0) { mark(w.begin, w.in.s); }
+        mark(stage.up0, w.in.s);
         cuda_require(cudaMemcpyAsync(x, call.x + static_cast<std::size_t>(a) * H, static_cast<std::size_t>(n) * column,
                                      cudaMemcpyHostToDevice, w.in.s),
                      "upload of a wide piece's x");
@@ -521,38 +581,50 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
                      "upload of a wide piece's ids");
         cuda_require(cudaMemcpyAsync(wt, call.weights + first, count * 4, cudaMemcpyHostToDevice, w.in.s),
                      "upload of a wide piece's weights");
+        mark(stage.up1, w.in.s);
         cuda_require(cudaEventRecord(w.landed[s].e, w.in.s), "cudaEventRecord");
 
         cuda_require(cudaStreamWaitEvent(stream_.s, w.landed[s].e, 0), "cudaStreamWaitEvent");
-        ops::MoeRouting routing{Tensor(id, DType::I32, {K, n}), Tensor(wt, DType::FP32, {K, n}),
-                                Tensor(base + wide_.zero_gate, DType::FP32, {n})};
+        mark(stage.c0, stream_.s);
+        // moe_dispatch reads the ids alone: the primary's slots (-1) are not dispatched.
+        ops::MoeRouting routing{Tensor(id, DType::I32, {K, n}), Tensor(wt, DType::FP32, {K, n}), Tensor{}};
         ops::MoeDispatch dispatch = ops::carve_moe_dispatch(base + wide_.dispatch, experts, K * n);
         ops::moe_dispatch(routing, experts, dispatch, nullptr, stream_.s);
-        // The primary's slots are not dispatched: their outputs stay zero and add nothing to the sum.
+        mark(stage.c1, stream_.s);
         Tensor outputs(base + wide_.outputs, DType::BF16, {H, K * n});
-        cuda_require(cudaMemsetAsync(outputs.data, 0, outputs.bytes(), stream_.s), "clearing a wide piece's outputs");
         const Tensor xt(x, DType::BF16, {H, n});
         ops::moe_experts_narrow(shape_, xt, dispatch, records, K, std::min(experts, K * n), base + wide_.workspace,
                                 outputs, stream_.s);
-        const Tensor zero(base + wide_.zero_shared, DType::BF16, {H, n});
-        Tensor sums(y, DType::BF16, {H, n});
-        ops::moe_combine(outputs, routing, zero, sums, stream_.s);
+        mark(stage.c2, stream_.s);
+        wide_sums_kernel<<<n, kCopyThreads, 0, stream_.s>>>(static_cast<const __nv_bfloat16*>(outputs.data),
+                                                            reinterpret_cast<const std::int32_t*>(id),
+                                                            reinterpret_cast<const float*>(wt), H, K,
+                                                            reinterpret_cast<__nv_bfloat16*>(y));
+        cuda_require(cudaGetLastError(), "a wide piece's sums");
+        mark(stage.c3, stream_.s);
         cuda_require(cudaEventRecord(w.computed[s].e, stream_.s), "cudaEventRecord");
 
         cuda_require(cudaStreamWaitEvent(w.out.s, w.computed[s].e, 0), "cudaStreamWaitEvent");
+        mark(stage.d0, w.out.s);
         cuda_require(cudaMemcpyAsync(call.y + static_cast<std::size_t>(a) * H, y, static_cast<std::size_t>(n) * column,
                                      cudaMemcpyDeviceToHost, w.out.s),
                      "download of a wide piece's sums");
+        mark(stage.d1, w.out.s);
         cuda_require(cudaEventRecord(w.copied[s].e, w.out.s), "cudaEventRecord");
         // The previous piece's sums are in y once its download is done: tell the caller, and free its buffer set.
         if (piece > 0) {
             cuda_require(cudaEventSynchronize(w.copied[1 - s].e), "the download of a wide piece");
+            if (call.times != nullptr) { add_stage_times(*call.times, w.stage[static_cast<std::size_t>(1 - s)]); }
             if (call.written != nullptr) { call.written(call.context, a); }
         }
         last = s;
         a    = b;
     }
     cuda_require(cudaEventSynchronize(w.copied[last].e), "the download of a wide piece");
+    if (call.times != nullptr) {
+        add_stage_times(*call.times, w.stage[static_cast<std::size_t>(last)]);
+        call.times->span_ms += elapsed_ms(w.begin, w.stage[static_cast<std::size_t>(last)].d1);
+    }
     if (call.written != nullptr) { call.written(call.context, call.columns); }
 }
 
@@ -622,9 +694,13 @@ int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerWideCall* call) {
     if (peer == nullptr || peer->failed) { return 1; }
     const int result = guarded(peer->error, [&] {
         require(call != nullptr, "ninfer_peer_compute_wide needs a call");
-        // A version 2 caller's call ends before `fetch`: read only its own fields, the rest stays null.
+        // An earlier caller's call ends before the fields of later versions (version 2 before `fetch`, 3 before
+        // `times`): read only its own, the rest stays null.
         NinferPeerWideCall whole{};
-        std::memcpy(&whole, call, peer->version < 3 ? offsetof(NinferPeerWideCall, fetch) : sizeof(whole));
+        const std::size_t own = peer->version < 3   ? offsetof(NinferPeerWideCall, fetch)
+                                : peer->version < 4 ? offsetof(NinferPeerWideCall, times)
+                                                    : sizeof(whole);
+        std::memcpy(&whole, call, own);
         const DeviceScope scope(peer->device);
         peer->peer->compute_wide(whole);
     });

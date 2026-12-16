@@ -322,3 +322,9 @@ set_tests_properties(ninfer_peer_qwen4_forward_test PROPERTIES SKIP_RETURN_CODE 
 ninfer_add_test_variant(ninfer_peer_qwen4_prefill_test ninfer_peer_qwen4_forward_test --prefill)
 set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0;NINFER_PEER_PREFILL_PIECE=1536")
+# The peer leg's bench (--bench): a 33,000-token prompt read twice with NINFER_PEER_PREFILL=1 in serve.sh's calls of
+# 16,384 columns, on a 12 GiB expert cache; its figures are the request lines' peer prefill clauses in the log. Skipped
+# (77) without NINFER_TEST_QWEN4EXP_ARTIFACT.
+ninfer_add_test_variant(ninfer_peer_qwen4_prefill_bench_test ninfer_peer_qwen4_forward_test --bench)
+set_tests_properties(ninfer_peer_qwen4_prefill_bench_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=16384;NINFER_NGRAM_COLD_RAMP=0")

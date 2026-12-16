@@ -24,6 +24,9 @@
 // of its own when it needs to load one. A wide call loads, piece by piece, only the experts the piece routes to that
 // the peer does not hold. A version 2 caller's wide call ends before `fetch`, which the library then does not read.
 //
+// Version 4 lets a wide call ask for the device time of each of its stages on the peer (NinferPeerWideTimes), read
+// from timing events on the library's streams. A version 3 caller's wide call ends before `times`.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -40,7 +43,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 3U
+#define NINFER_PEER_ABI_VERSION 4U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -84,6 +87,14 @@ typedef struct NinferPeerCall {
     uint16_t* y;       // BF16 [hidden, jobs * 8]: job j's column c at y + (j * 8 + c) * hidden
 } NinferPeerCall;
 
+// Version 4: a wide call's stages on the peer's clock, each summed over the call's pieces (milliseconds). Upload and
+// download are the copies of x, ids and weights in and of the sums out; load the records copied into the cache and
+// the frame table; dispatch, experts and combine (the weighted sums) the kernels. span runs from the first
+// upload's start to the last download's end: the stages overlap across pieces, so span is below their sum.
+typedef struct NinferPeerWideTimes {
+    double upload_ms, load_ms, dispatch_ms, experts_ms, combine_ms, download_ms, span_ms;
+} NinferPeerWideTimes;
+
 // One layer of a wide prefill call (version 2). Column t's sum is
 //   y[:, t] = bf16(sum over slots i with ids[i, t] >= 0, in slot order, of weights[i, t] * Expert_{ids[i, t]}(x[:, t]))
 // with an FP32 fma chain (ops::moe_combine's), each expert's output BF16 as ops::moe_experts_narrow gives it. A slot
@@ -120,6 +131,8 @@ typedef struct NinferPeerWideCall {
     void (*written)(void* context, int32_t end);
     // Version 3: required when a record address is null.
     int (*fetch)(void* context, int32_t expert, void* destination, uint64_t bytes);
+    // Version 4, optional: the library adds the call's stage times to it.
+    NinferPeerWideTimes* times;
 } NinferPeerWideCall;
 
 // Allocates the peer's cache and buffers on `config->device`. *out is set only on success.

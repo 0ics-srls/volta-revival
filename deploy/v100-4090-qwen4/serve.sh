@@ -30,6 +30,8 @@
 #                         least used first, left to the peer; the others are streamed into the primary as without it
 #   NINFER_PEER_PREFILL_PIECE  with it, the tokens the peer computes at a time (a multiple of 64 from 64 to 16384,
 #                         default 4096): smaller pieces overlap more of the copies between the cards with its work
+#   NINFER_PEER_Q8_RS=0   with it, a V100 peer computes Q8_0 experts on the block kernels instead of the role-split
+#                         ones (the default: measured 46% less time for the peer's experts); passed on as given
 #   NINFER_PEER_PREFILL_RESIDENT  with it, 0-100 (default 0): the percent of each wide call's work on experts the
 #                         primary holds that the peer takes as well (whole experts, the busiest first); the peer loads
 #                         those records too, from RAM or from the primary's VRAM, within its cache

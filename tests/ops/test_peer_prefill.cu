@@ -279,17 +279,14 @@ PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Cal
     check(service.served_wide_columns() - before == static_cast<std::uint64_t>(out.packed),
           "the peer was not handed exactly the packed columns");
     const auto after = service.wide_stats();
-    out.stats        = {.calls           = after.calls - stats_before.calls,
-                        .columns         = after.columns - stats_before.columns,
-                        .pairs           = after.pairs - stats_before.pairs,
-                        .resident_pairs  = after.resident_pairs - stats_before.resident_pairs,
-                        .fetched         = after.fetched - stats_before.fetched,
-                        .bytes_out       = after.bytes_out - stats_before.bytes_out,
-                        .bytes_back      = after.bytes_back - stats_before.bytes_back,
-                        .join_wait_ns    = after.join_wait_ns - stats_before.join_wait_ns,
-                        .primary_idle_ns = after.primary_idle_ns - stats_before.primary_idle_ns,
-                        .busy_ns         = after.busy_ns - stats_before.busy_ns,
-                        .idle_ns         = after.idle_ns - stats_before.idle_ns};
+    using Stats      = om::PeerMissService::WideStats;
+    for (std::uint64_t Stats::*field :
+         {&Stats::calls, &Stats::columns, &Stats::pairs, &Stats::resident_pairs, &Stats::fetched, &Stats::bytes_out,
+          &Stats::bytes_back, &Stats::join_wait_ns, &Stats::primary_idle_ns, &Stats::split_wait_ns, &Stats::busy_ns,
+          &Stats::idle_ns, &Stats::out_ns, &Stats::back_ns, &Stats::upload_ns, &Stats::load_ns, &Stats::dispatch_ns,
+          &Stats::experts_ns, &Stats::combine_ns, &Stats::download_ns, &Stats::span_ns}) {
+        out.stats.*field = after.*field - stats_before.*field;
+    }
     // The counters against the call: its columns and bytes, the pairs of the peer's experts (the non-resident ones
     // and the resident share, which the fixtures' oracle states), no idle time after wide_mark.
     const auto hand = handed_residents(c.host_ids, frames, resident_percent);
@@ -305,6 +302,10 @@ PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Cal
               out.stats.bytes_back == n * kH * 2 && out.stats.idle_ns == 0 && out.stats.busy_ns > 0 &&
               out.stats.join_wait_ns > 0,
           "the wide entry's counters disagree with the call");
+    // With columns, every timed stage ran: the copies out and back, and the peer's upload, experts and download.
+    check(n == 0 || (out.stats.out_ns > 0 && out.stats.back_ns > 0 && out.stats.upload_ns > 0 &&
+                     out.stats.experts_ns > 0 && out.stats.download_ns > 0 && out.stats.span_ns > 0),
+          "a stage of the wide call was not timed");
     return out;
 }
 
@@ -330,11 +331,13 @@ void check_sample(Bank& bank, const Call& c, const std::vector<std::uint16_t>& y
         const SumOracle o    = oracle_of(bank, c, t);
         const std::size_t at = static_cast<std::size_t>(t) * kH;
         double got = 0.0, want = 0.0;
-        check(within(o, std::span<const std::uint16_t>(ref).subspan(at, kH), &want),
-              where + ": the reference's column " + std::to_string(t) + " is outside the FP64 criterion");
-        check(within(o, std::span<const std::uint16_t>(y).subspan(at, kH), &got),
-              where + ": column " + std::to_string(t) + " with the peer is outside the FP64 criterion (distance " +
-                  std::to_string(got) + ", bound " + std::to_string(o.bound + 0x1p-8 * norm2(o.want)) + ")");
+        // Each verdict first: the message reads the distance it measured.
+        const bool ref_ok = within(o, std::span<const std::uint16_t>(ref).subspan(at, kH), &want);
+        check(ref_ok, where + ": the reference's column " + std::to_string(t) + " is outside the FP64 criterion (distance " +
+                          std::to_string(want) + ")");
+        const bool ok = within(o, std::span<const std::uint16_t>(y).subspan(at, kH), &got);
+        check(ok, where + ": column " + std::to_string(t) + " with the peer is outside the FP64 criterion (distance " +
+                      std::to_string(got) + ", bound " + std::to_string(o.bound + 0x1p-8 * norm2(o.want)) + ")");
     }
     for (const std::uint16_t v : y) { check(std::isfinite(bf16_value(v)), where + ": an output is not finite"); }
     double d2 = 0.0, r2 = 0.0;
@@ -401,15 +404,17 @@ int run(const char* library) {
                     check_sample(bank, c, got.y, ref, where);
                     if (columns == kWideColumns) {
                         const auto& w = got.stats;
-                        std::printf("%s: %llu columns, %llu pairs (%llu resident), %llu records fetched, %.1f MiB out "
-                                    "and %.1f MiB back; submit to join %.1f ms, join wait %.1f ms, primary idle %.1f ms, "
-                                    "peer busy %.1f ms\n",
+                        const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
+                        std::printf("%s: %llu columns, %llu pairs (%llu resident), %llu records fetched; submit to join "
+                                    "%.1f ms, primary idle %.1f ms, split wait %.1f ms, peer leg %.1f ms (out %.1f, back "
+                                    "%.1f; upload %.1f, load %.1f, dispatch %.1f, experts %.1f, combine %.1f, download "
+                                    "%.1f, span %.1f)\n",
                                     where.c_str(), static_cast<unsigned long long>(w.columns),
                                     static_cast<unsigned long long>(w.pairs), static_cast<unsigned long long>(w.resident_pairs),
-                                    static_cast<unsigned long long>(w.fetched), static_cast<double>(w.bytes_out) / (1 << 20),
-                                    static_cast<double>(w.bytes_back) / (1 << 20), got.leg_ms,
-                                    static_cast<double>(w.join_wait_ns) * 1e-6, static_cast<double>(w.primary_idle_ns) * 1e-6,
-                                    static_cast<double>(w.busy_ns) * 1e-6);
+                                    static_cast<unsigned long long>(w.fetched), got.leg_ms, ms(w.primary_idle_ns),
+                                    ms(w.split_wait_ns), ms(w.busy_ns), ms(w.out_ns), ms(w.back_ns), ms(w.upload_ns),
+                                    ms(w.load_ns), ms(w.dispatch_ns), ms(w.experts_ns), ms(w.combine_ns), ms(w.download_ns),
+                                    ms(w.span_ns));
                     }
                 }
             }

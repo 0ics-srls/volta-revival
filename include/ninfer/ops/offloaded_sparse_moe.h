@@ -686,12 +686,21 @@ public:
     //   primary_idle_ns: of the primary's stream, the time between the end of the work enqueued before wide_join and
     //     the sums' arrival, from two timing events on the stream (no synchronization: each pair is read two layer
     //     calls later, or by wide_stats);
-    //   busy_ns: from each wide_submit to its sums in host memory; idle_ns: from one call's sums to the next submit,
-    //     not counted across wide_mark.
+    //   split_wait_ns: from each wide_submit until the primary's split of the layer is done (the service thread waits
+    //     for the primary's work before the layer's MoE: not the peer's time);
+    //   busy_ns: from the split's end to the sums in host memory: the peer leg (copies out, the peer's stages, the
+    //     last piece's copy back enqueued); idle_ns: from one call's sums to the next submit, not counted across
+    //     wide_mark;
+    //   out_ns, back_ns: the primary's copies of the packed columns out and of the sums back, on its own clock (timing
+    //     events around each piece's copies on the service's streams);
+    //   upload_ns ... span_ns: the peer's stages on its clock (NinferPeerWideTimes).
     struct WideStats {
         std::uint64_t calls = 0, columns = 0, pairs = 0, resident_pairs = 0, fetched = 0;
         std::uint64_t bytes_out = 0, bytes_back = 0;
-        std::uint64_t join_wait_ns = 0, primary_idle_ns = 0, busy_ns = 0, idle_ns = 0;
+        std::uint64_t join_wait_ns = 0, primary_idle_ns = 0, split_wait_ns = 0, busy_ns = 0, idle_ns = 0;
+        std::uint64_t out_ns = 0, back_ns = 0;
+        std::uint64_t upload_ns = 0, load_ns = 0, dispatch_ns = 0, experts_ns = 0, combine_ns = 0, download_ns = 0,
+                      span_ns = 0;
     };
     // Reads the timing events still pending (it waits for them: call it once their stream has finished).
     [[nodiscard]] WideStats wide_stats();

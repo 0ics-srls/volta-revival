@@ -120,9 +120,9 @@ struct Run {
     std::chrono::steady_clock::time_point submitted, finished;
 };
 
-Run generate(Engine& engine, const std::vector<TokenId>& prompt) {
+Run generate(Engine& engine, const std::vector<TokenId>& prompt, std::uint32_t tokens = kTokens) {
     RequestOptions request;
-    request.execution.requested_output_tokens = kTokens;
+    request.execution.requested_output_tokens = tokens;
     request.execution.allow_prefix_reuse      = false;
     request.execution.sampling.temperature    = 0.0F;
     request.stop.include_model_defaults       = false;
@@ -329,6 +329,42 @@ void prefill_case(const std::string& artifact, const std::string& library) {
     }
 }
 
+// The peer leg's bench (--bench): with NINFER_PEER_PREFILL=1, in calls of 16,384 columns, on a 12 GiB expert cache (as
+// the 4090 holds about 37% of the experts at a 469k context), a 17,000-token prompt that loads the peer's cache (one
+// full call), then the measured 33,000-token prompt (two full calls and a short one), one generated token each (decode
+// promotions would take the RAM slots the next prompt's lend needs). The figures are the request lines' peer prefill
+// clauses (the Engine's diagnostics); the case checks that the peer computed wide calls of 16,384 packed columns and
+// that the prompt's logits are finite.
+void bench_case(const std::string& artifact, const std::string& library) {
+    std::puts("-- bench: a 17,000-token prompt (the peer's cache), then a 33,000-token one, with NINFER_PEER_PREFILL=1 "
+              "in calls of 16,384 columns");
+    EngineOptions options                 = base_options(artifact, 1, 0);
+    options.max_context                   = 40960;
+    options.kv_capacity                   = KvCapacityPolicy::explicit_capacity(40960);
+    options.flash_next.expert_cache_bytes = 12ULL << 30;
+    with_peer(options, library);
+    const ScopedEnv flag("NINFER_PEER_PREFILL", "1");
+    const std::uint64_t before = om::PeerMissService::process_wide_columns();
+    {
+        Engine engine(options);
+        Program::probe_round_logits(true);
+        (void)generate(engine, synthetic(17'000, 5), 1);
+        (void)generate(engine, synthetic(33'000, 4), 1);
+        Program::probe_round_logits(false);
+    }
+    const std::uint64_t wide = om::PeerMissService::process_wide_columns() - before;
+    const auto logits        = Program::process_prompt_logits();
+    std::printf("bench: %llu packed columns on the peer, the widest layer call %d\n", static_cast<unsigned long long>(wide),
+                om::PeerMissService::process_widest_wide_call());
+    expect(wide > 0 && om::PeerMissService::process_widest_wide_call() >= 16000,
+           "the peer computed wide calls of about 16,384 packed columns");
+    bool finite = !logits.empty();
+    for (const std::uint16_t h : logits) {
+        finite = finite && std::isfinite(std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16));
+    }
+    expect(finite, "the prompt's logits are finite");
+}
+
 void cuda_ok(cudaError_t error, const char* what) {
     if (error != cudaSuccess) { throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(error)); }
 }
@@ -377,7 +413,8 @@ int main(int argc, char** argv) {
         const char* library  = std::getenv("NINFER_TEST_PEER_LIBRARY");
         const bool model     = artifact != nullptr && artifact[0] != '\0';
         const bool peer      = library != nullptr && library[0] != '\0';
-        const bool prefill   = argc >= 2 && std::string(argv[1]) == "--prefill";
+        const bool bench     = argc >= 2 && std::string(argv[1]) == "--bench";
+        const bool prefill   = bench || (argc >= 2 && std::string(argv[1]) == "--prefill");
         if (prefill && !model) {
             std::puts("SKIP: the prefill case needs NINFER_TEST_QWEN4EXP_ARTIFACT (a Qwen4-35B-A3B artifact) and "
                       "NINFER_TEST_PEER_LIBRARY; it was not run");
@@ -401,7 +438,9 @@ int main(int argc, char** argv) {
             std::printf("FAIL: the peer needs a second CUDA device; this process sees %d\n", devices);
             return 1;
         }
-        if (prefill) {
+        if (bench) {
+            bench_case(artifact, library);
+        } else if (prefill) {
             prefill_case(artifact, library);
         } else {
             verification_case(artifact, library);

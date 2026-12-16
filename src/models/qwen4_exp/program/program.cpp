@@ -5736,6 +5736,9 @@ private:
             // NINFER_PEER_PREFILL=1: the stream leaves the peer's share of each layer's non-resident experts out (the
             // coldest), and the call's layers hand them to the peer.
             forward_->set_peer_prefill(peer_call, peer_prefill_resident_);
+            // The peer's idle time is counted between the layer calls of one forward call only: what lies between two
+            // calls (or before a prompt's first) is the host's, not a gap of the layer pipeline.
+            if (peer_call) { peer_wide_->wide_mark(); }
             try {
                 if (streaming) {
                     execution::ExpertStream::Share share;
@@ -8151,26 +8154,31 @@ private:
             std::size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) { free_vram = 0; }
             // NINFER_PEER_PREFILL: the prompt's wide layer calls on the peer (PeerMissService::WideStats).
-            char peer[400] = "";
+            char peer[640] = "";
             if (peer_prefill_) {
                 const auto w = peer_wide_->wide_stats();
                 const auto& b = L().peer_at_admission;
+                const auto s  = [](std::uint64_t now, std::uint64_t then) { return static_cast<double>(now - then) * 1e-9; };
                 std::snprintf(peer, sizeof(peer),
                               "; peer prefill %llu layer calls, %llu columns, %llu pairs (%llu resident), %llu records "
-                              "fetched, %.0f MiB out and %.0f MiB back, peer busy %.2f s and idle %.2f s, join wait "
-                              "%.2f s (primary idle %.2f s)",
+                              "fetched, %.0f MiB out and %.0f MiB back, peer leg %.2f s (primary out %.2f s, back %.2f s; "
+                              "peer upload %.2f s, load %.2f s, dispatch %.2f s, experts %.2f s, combine %.2f s, download "
+                              "%.2f s, span %.2f s), split wait %.2f s, peer idle %.2f s, join wait %.2f s (primary idle "
+                              "%.2f s)",
                               static_cast<unsigned long long>(w.calls - b.calls),
                               static_cast<unsigned long long>(w.columns - b.columns),
                               static_cast<unsigned long long>(w.pairs - b.pairs),
                               static_cast<unsigned long long>(w.resident_pairs - b.resident_pairs),
                               static_cast<unsigned long long>(w.fetched - b.fetched),
                               static_cast<double>(w.bytes_out - b.bytes_out) / (1 << 20),
-                              static_cast<double>(w.bytes_back - b.bytes_back) / (1 << 20),
-                              static_cast<double>(w.busy_ns - b.busy_ns) * 1e-9, static_cast<double>(w.idle_ns - b.idle_ns) * 1e-9,
-                              static_cast<double>(w.join_wait_ns - b.join_wait_ns) * 1e-9,
-                              static_cast<double>(w.primary_idle_ns - b.primary_idle_ns) * 1e-9);
+                              static_cast<double>(w.bytes_back - b.bytes_back) / (1 << 20), s(w.busy_ns, b.busy_ns),
+                              s(w.out_ns, b.out_ns), s(w.back_ns, b.back_ns), s(w.upload_ns, b.upload_ns),
+                              s(w.load_ns, b.load_ns), s(w.dispatch_ns, b.dispatch_ns), s(w.experts_ns, b.experts_ns),
+                              s(w.combine_ns, b.combine_ns), s(w.download_ns, b.download_ns), s(w.span_ns, b.span_ns),
+                              s(w.split_wait_ns, b.split_wait_ns), s(w.idle_ns, b.idle_ns),
+                              s(w.join_wait_ns, b.join_wait_ns), s(w.primary_idle_ns, b.primary_idle_ns));
             }
-            char text[1024];
+            char text[1536];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
