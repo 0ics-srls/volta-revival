@@ -460,9 +460,13 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 //
 // Qwen4-35B-A3B's kQwen4A3bShape also takes CPU-served misses (MoeExpertSource::cpu, a CpuMissService of that shape),
 // as moe_experts does at [2560, 640]: with wait_for_cpu == false the caller places them with moe_experts_cpu_wait.
+// `job_columns`, when positive, is the most columns a job of the call has: the narrow kernels' column template (1, 4
+// or 8 columns a pass) follows it instead of x's column count, which is larger when x holds every job's columns apart
+// (the peer library's calls). The template bounds a pass, never the result: the same bits either way.
 void moe_experts_narrow(offloaded_moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch,
                         const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                        Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true, MoeA8Input input = {});
+                        Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true, MoeA8Input input = {},
+                        std::int32_t job_columns = 0);
 
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.

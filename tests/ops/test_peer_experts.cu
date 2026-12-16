@@ -199,10 +199,141 @@ void serve_on_cpu(const om::CpuMissService& service, const ops::MoeCpuChannel& c
     }
 }
 
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference);
+
+// --bench: the narrow call's time on device 0 against its floor. One layer of random Q8_0 records (Swift Q8's format),
+// every record loaded first; then calls of E experts x C columns each, as a decode or verification round hands the peer
+// (8 experts of 3 to 5 columns at 469k), 200 a shape after 20 not counted. Per call: the library's host time up to its
+// last enqueue and the peer's stream (ninfer_peer_narrow_timing), and the floor, the records' bytes at 900 GB/s. A fit
+// over the expert counts at each width splits the stream's time into a fixed part and a part per expert. Each of the
+// library's narrow switches (NINFER_PEER_NARROW_FIT, NINFER_PEER_NARROW_REGISTERS, read when a peer opens) runs the
+// same calls, and every call's outputs must equal those of the run without them, bit for bit.
+int bench(const Library& library) {
+    std::vector<std::vector<std::uint16_t>> reference; // the outputs of each call without the switches
+    for (const auto& [fit, registers] : {std::pair{"0", "0"}, std::pair{"1", "0"}, std::pair{"0", "1"}, std::pair{"1", "1"}}) {
+        check(setenv("NINFER_PEER_NARROW_FIT", fit, 1) == 0 && setenv("NINFER_PEER_NARROW_REGISTERS", registers, 1) == 0,
+              "setenv");
+        std::printf("bench: NINFER_PEER_NARROW_FIT=%s NINFER_PEER_NARROW_REGISTERS=%s\n", fit, registers);
+        bench_variant(library, reference);
+    }
+    (void)unsetenv("NINFER_PEER_NARROW_FIT");
+    (void)unsetenv("NINFER_PEER_NARROW_REGISTERS");
+    return 0;
+}
+
+// --bench's variant: the calls below with the switches in the environment. A call's outputs go to `reference` the first
+// time and are compared with it afterwards.
+void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t>>& reference) {
+    std::mt19937 rng(7);
+    constexpr QType kFormat = QType::GGML_REC_Q8_0_Q8_0;
+    const std::uint64_t bytes  = om::record_geometry(kFormat, kShape).bytes;
+    const std::uint64_t stride = (bytes + 255) / 256 * 256;
+    constexpr int kBenchExperts = 32, kBenchColumns = 64;
+    std::vector<std::vector<std::uint8_t>> records;
+    std::vector<const std::uint8_t*> slots(kExperts, nullptr);
+    for (int e = 0; e < kBenchExperts; ++e) {
+        records.push_back(random_record(kFormat, rng, kShape));
+        slots[static_cast<std::size_t>(e)] = records.back().data();
+    }
+    const NinferPeerLayer layer{.record_stride = stride, .format = static_cast<std::uint32_t>(kFormat), .experts = kExperts};
+    NinferPeerConfig config{};
+    config.abi_version  = NINFER_PEER_ABI_VERSION;
+    config.device       = 0;
+    config.hidden       = kShape.hidden;
+    config.intermediate = kShape.intermediate;
+    config.layers       = 1;
+    config.max_jobs     = kMaxJobs;
+    config.max_columns  = kBenchColumns;
+    config.layer        = &layer;
+    config.vram_bytes   = (bytes + 15) / 16 * 16 * (kBenchExperts + 32);
+    NinferPeer* peer    = nullptr;
+    check(library.open(&config, &peer) == 0 && peer != nullptr, std::string("ninfer_peer_open: ") + library.error(nullptr));
+    const Mapped x(static_cast<std::size_t>(kBenchColumns) * kH * 2);
+    const Mapped y(static_cast<std::size_t>(kMaxJobs) * om::kMaxColumns * kH * 2);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kBenchColumns) * kH; ++i) {
+        static_cast<std::uint16_t*>(x.p)[i] = bf16_bits(normal(rng));
+    }
+    // E experts of C columns each, the columns of a round of C tokens (every expert reads all of them).
+    const auto call_of = [&](int experts, int columns, std::vector<std::int32_t>& expert, std::vector<std::int32_t>& ncols,
+                             std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>>& column,
+                             std::vector<const std::uint8_t*>& record) {
+        expert.clear(), ncols.clear(), column.clear(), record.clear();
+        for (int e = 0; e < experts; ++e) {
+            expert.push_back(e);
+            ncols.push_back(columns);
+            std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS> c{};
+            for (int k = 0; k < columns; ++k) { c[static_cast<std::size_t>(k)] = k; }
+            column.push_back(c);
+            record.push_back(slots[static_cast<std::size_t>(e)]);
+        }
+        NinferPeerCall call{};
+        call.layer  = 0;
+        call.jobs   = experts;
+        call.expert = expert.data();
+        call.ncols  = ncols.data();
+        call.column = reinterpret_cast<const std::int32_t (*)[NINFER_PEER_JOB_COLUMNS]>(column.data());
+        call.record = record.data();
+        call.x      = static_cast<const std::uint16_t*>(x.p);
+        call.y      = static_cast<std::uint16_t*>(y.p);
+        return call;
+    };
+    std::vector<std::int32_t> expert, ncols;
+    std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
+    std::vector<const std::uint8_t*> record;
+    {
+        const NinferPeerCall all = call_of(kBenchExperts, 1, expert, ncols, column, record);
+        check(library.compute(peer, &all) == 0, std::string("ninfer_peer_compute: ") + library.error(peer));
+    }
+    std::uint64_t host = 0, device = 0;
+    check(library.narrow_timing(peer, 1, &host, &device) == 0, "ninfer_peer_narrow_timing failed");
+    std::printf("bench: %s records of %llu bytes; floor = the records' bytes at 900 GB/s\n", format_name(kFormat),
+                static_cast<unsigned long long>(bytes));
+    std::size_t shape = 0; // the call's place in `reference`
+    for (const int columns : {1, 4, 8}) {
+        std::vector<std::pair<double, double>> points; // (experts, device us)
+        for (const int experts : {1, 2, 4, 8, 16}) {
+            const NinferPeerCall call = call_of(experts, columns, expert, ncols, column, record);
+            constexpr int kWarm = 20, kTimed = 200;
+            for (int i = 0; i < kWarm; ++i) { check(library.compute(peer, &call) == 0, "ninfer_peer_compute failed"); }
+            const auto* out = static_cast<const std::uint16_t*>(y.p);
+            const std::vector<std::uint16_t> got(out, out + static_cast<std::size_t>(experts) * om::kMaxColumns * kH);
+            if (shape == reference.size()) { reference.push_back(got); }
+            check(reference[shape++] == got, std::to_string(experts) + " experts x " + std::to_string(columns) +
+                                                 " columns: the outputs differ from the run without the switches");
+            std::uint64_t host0 = 0, device0 = 0, host1 = 0, device1 = 0, loaded = 0, evicted = 0, loaded1 = 0;
+            check(library.narrow_timing(peer, 1, &host0, &device0) == 0, "ninfer_peer_narrow_timing failed");
+            check(library.records(peer, &loaded, &evicted) == 0, "ninfer_peer_records failed");
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < kTimed; ++i) { check(library.compute(peer, &call) == 0, "ninfer_peer_compute failed"); }
+            const double wall =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / kTimed;
+            check(library.narrow_timing(peer, 1, &host1, &device1) == 0, "ninfer_peer_narrow_timing failed");
+            check(library.records(peer, &loaded1, &evicted) == 0 && loaded1 == loaded, "a bench call loaded records");
+            const double dev   = static_cast<double>(device1 - device0) * 1e-3 / kTimed;
+            const double hst   = static_cast<double>(host1 - host0) * 1e-3 / kTimed;
+            const double floor = static_cast<double>(bytes) * experts / 900e9 * 1e6;
+            std::printf("bench: %2d experts x %d columns: V100 stream %7.1f us, host %5.1f us, call %7.1f us; floor %6.1f us "
+                        "(%.0f GB/s on the stream)\n",
+                        experts, columns, dev, hst, wall, floor, static_cast<double>(bytes) * experts / (dev * 1e3));
+            points.emplace_back(experts, dev);
+        }
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (const auto& [px, py] : points) { sx += px, sy += py, sxx += px * px, sxy += px * py; }
+        const auto n      = static_cast<double>(points.size());
+        const double per  = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        const double base = (sy - per * sx) / n;
+        std::printf("bench: %d columns: stream = %.1f us + %.2f us an expert (the floor's %.2f us an expert)\n", columns, base,
+                    per, static_cast<double>(bytes) / 900e9 * 1e6);
+    }
+    check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    check(argc >= 2, "usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so>");
+    check(argc >= 2, "usage: ninfer_peer_experts_test <path of libninfer_peer_experts.so> [--bench]");
+    if (argc >= 3 && std::string(argv[2]) == "--bench") { return bench(Library(argv[1])); }
     int devices = 0;
     check(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0, "no usable CUDA device");
     cuda_ok(cudaSetDevice(0), "cudaSetDevice");

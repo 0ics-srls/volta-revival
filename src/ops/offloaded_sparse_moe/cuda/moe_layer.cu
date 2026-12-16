@@ -2528,8 +2528,12 @@ bool qwen4_block_down_record(QType gate_up, QType down) noexcept {
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
                          const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu, MoeA8Input input) {
+                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu, MoeA8Input input,
+                         std::int32_t job_columns) {
     const Geometry g      = device_geometry(geometry);
+    // The narrow kernels' column template: the widest job's columns when the caller knows them (moe_experts_narrow).
+    const int template_columns = job_columns > 0 ? std::min<int>(job_columns, static_cast<int>(x.ne[1]))
+                                                 : static_cast<int>(x.ne[1]);
     const bool cast_given = input.codes != nullptr && input.scales != nullptr;
     const auto layout     = carve_workspace(workspace, max_jobs, outputs.ne[1],
                                             source.precast_input && !cast_given ? x.ne[1] : 0, Dm::kHidden,
@@ -2610,8 +2614,8 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
             continue;
         }
         if (narrow) {
-            launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source,
-                            g, top_k, records, narrow_flags, base, jobs, layout.h_rows,
+            launch_pass<Dm>(geometry.gate_up, geometry.down, template_columns, static_cast<const bf16*>(x.data), dispatch,
+                            source, g, top_k, records, narrow_flags, base, jobs, layout.h_rows,
                             static_cast<bf16*>(outputs.data), precast, stream);
         }
         if (wide_q8) {
@@ -2650,8 +2654,9 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                         std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream,
-                        bool wait_for_cpu, MoeA8Input input) {
+                        bool wait_for_cpu, MoeA8Input input, std::int32_t job_columns) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
+    require(job_columns >= 0, "a job's column count is negative");
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     require(x.ne[0] == shape.hidden && outputs.ne[0] == shape.hidden && outputs.ne[1] == x.ne[1] * top_k && top_k > 0,
             "experts geometry differs from the expert shape");
@@ -2707,10 +2712,10 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
     }
     if (dsv4) {
         narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true,
-                                      MoeA8Input{});
+                                      MoeA8Input{}, job_columns);
     } else {
         narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
-                                          wait_for_cpu, input);
+                                          wait_for_cpu, input, job_columns);
     }
 }
 

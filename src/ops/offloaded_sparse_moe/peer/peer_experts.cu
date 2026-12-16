@@ -300,6 +300,10 @@ private:
     bool narrow_timed_ = false;
     std::unique_ptr<std::array<TimedEvent, 2>> narrow_events_;
     std::uint64_t narrow_host_ns_ = 0, narrow_device_ns_ = 0;
+    // The narrow calls' kernels (read at open, the same bits either way): NINFER_PEER_NARROW_FIT=1 sizes the column
+    // template to the call's widest expert instead of all its entries; NINFER_PEER_NARROW_REGISTERS=1 takes the register
+    // gate/up kernel (GateUpVariant::Registers) instead of the staged one.
+    bool narrow_fit_ = false, narrow_registers_ = false;
 };
 
 Peer::Peer(const NinferPeerConfig& c) {
@@ -358,6 +362,12 @@ Peer::Peer(const NinferPeerConfig& c) {
 
     owner_.assign(static_cast<std::size_t>(frames), FrameOwner{});
     touched_.assign(static_cast<std::size_t>(frames), 0);
+    const auto on = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    };
+    narrow_fit_       = on("NINFER_PEER_NARROW_FIT");
+    narrow_registers_ = on("NINFER_PEER_NARROW_REGISTERS");
     at_.reserve(static_cast<std::size_t>(frames));
     for (std::int32_t f = 0; f < static_cast<std::int32_t>(frames); ++f) { at_.push_back(lru_.insert(lru_.end(), f)); }
     cursor_.assign(static_cast<std::size_t>(max_experts_), 0);
@@ -469,11 +479,11 @@ void Peer::compute(const NinferPeerCall& call) {
     // One dispatch per narrow call (ops::MoeDispatch's arrays, as offloaded_moe::plan_dispatch orders them): the
     // jobs in ascending expert id, an expert's entries in ascending order.
     struct NarrowCall {
-        std::int32_t first = 0, entries = 0, jobs = 0;
+        std::int32_t first = 0, entries = 0, jobs = 0, widest = 0; // widest: an expert's most columns
     };
     std::vector<NarrowCall> calls;
     for (std::int32_t j = 0, first = 0; j < call.jobs;) {
-        NarrowCall narrow{first, 0, 0};
+        NarrowCall narrow{first, 0, 0, 0};
         const std::int32_t begin = j;
         while (j < call.jobs && narrow.entries + call.ncols[j] <= call_entries_) { narrow.entries += call.ncols[j++]; }
         const ops::MoeDispatch d = ops::carve_moe_dispatch(control_words(control_.dispatches + calls.size() * dispatch_bytes_),
@@ -485,6 +495,7 @@ void Peer::compute(const NinferPeerCall& call) {
             d.offsets[e + 1] = d.offsets[e] + d.counts[e];
             cursor_[static_cast<std::size_t>(e)] = d.offsets[e];
             if (d.counts[e] > 0) { d.jobs[narrow.jobs++] = e; }
+            narrow.widest = std::max(narrow.widest, d.counts[e]);
         }
         *d.job_count = narrow.jobs;
         for (std::int32_t k = begin, n = 0; k < j; ++k) {
@@ -518,6 +529,7 @@ void Peer::compute(const NinferPeerCall& call) {
     records.host_records  = static_cast<const std::uint8_t*>(cache_.p);
     records.record_stride = layer.record_stride;
     records.frame_stride  = frame_stride_;
+    if (narrow_registers_) { records.gate_up_variant = ops::GateUpVariant::Registers; }
     const std::size_t column = static_cast<std::size_t>(shape_.hidden) * 2;
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const NarrowCall& narrow = calls[i];
@@ -527,7 +539,8 @@ void Peer::compute(const NinferPeerCall& call) {
         const ops::MoeDispatch dispatch =
             ops::carve_moe_dispatch(const_cast<std::int32_t*>(device_words(control_.dispatches + i * dispatch_bytes_)),
                                     max_experts_, call_entries_);
-        ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s);
+        ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s,
+                                /*wait_for_cpu=*/true, ops::MoeA8Input{}, narrow_fit_ ? narrow.widest : 0);
     }
 
     copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(static_cast<const uint4*>(outputs_.p), nullptr,
