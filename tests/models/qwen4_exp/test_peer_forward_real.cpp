@@ -4,8 +4,9 @@
 // component's `prove` action sets to the other build's libninfer_peer_experts.so).
 //
 //   verification  MTP 3: 32 greedy tokens with the CPU miss service (--cpu-verify-misses) and with the peer, then
-//                 with the peer and the decode clock (NINFER_DECODE_STAGES=1). The ids, the MTP rounds, drafts and
-//                 acceptances, and every round's logits are the same, bit for bit.
+//                 with the peer and the decode clock (NINFER_DECODE_STAGES=1), then with the peer library's narrow
+//                 switches as well (NINFER_PEER_NARROW_FIT, NINFER_PEER_GATHER_ONCE). The ids, the MTP rounds,
+//                 drafts and acceptances, and every round's logits are the same, bit for bit.
 //   decode        no drafts: 32 greedy tokens on the primary alone (the misses read over PCIe) and with the peer
 //                 under NINFER_PEER_DECODE=1, one request at a time: the same ids and the same logits, bit for bit.
 //                 Then two requests at once (rounds of two rows): each one's ids are those of the request alone.
@@ -240,6 +241,12 @@ void verification_case(const std::string& artifact, const std::string& library) 
     // NINFER_DECODE_STAGES=1 marks the rounds' stages on the device clock and changes nothing they compute.
     const ScopedEnv clock("NINFER_DECODE_STAGES", "1");
     same_sitting("CPU miss service", reference, "peer with the decode clock", sit(peer, prompts));
+    // The peer library's narrow switches (read when it opens): the column template fitted to the call's widest expert,
+    // and each column of x across the link once. Where and how the peer moves the bytes changes, not what it computes.
+    const ScopedEnv fit("NINFER_PEER_NARROW_FIT", "1");
+    const ScopedEnv once("NINFER_PEER_GATHER_ONCE", "1");
+    same_sitting("CPU miss service", reference, "peer with NINFER_PEER_NARROW_FIT and NINFER_PEER_GATHER_ONCE",
+                 sit(peer, prompts));
 }
 
 // Plain decode rounds: the primary alone against the peer under NINFER_PEER_DECODE=1.

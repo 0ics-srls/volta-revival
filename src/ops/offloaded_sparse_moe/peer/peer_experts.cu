@@ -305,6 +305,9 @@ private:
     // template to the call's widest expert instead of all its entries; NINFER_PEER_NARROW_REGISTERS=1 takes the register
     // gate/up kernel (GateUpVariant::Registers) instead of the staged one.
     bool narrow_fit_ = false, narrow_registers_ = false;
+    // NINFER_PEER_GATHER_ONCE=1 (read at open): a narrow call's x columns cross the link once, into x_once_.
+    bool gather_once_ = false;
+    DeviceBlock x_once_;
     // NINFER_PEER_NARROW_PROFILE=1 (benches): the narrow calls' stream split by two more events, the control block and
     // the gather, the expert kernels, and the scatter, printed when the peer closes.
     struct NarrowProfile {
@@ -388,6 +391,7 @@ Peer::Peer(const NinferPeerConfig& c) {
     };
     narrow_fit_       = on("NINFER_PEER_NARROW_FIT");
     narrow_registers_ = on("NINFER_PEER_NARROW_REGISTERS");
+    gather_once_      = on("NINFER_PEER_GATHER_ONCE");
     if (on("NINFER_PEER_NARROW_PROFILE")) { profile_ = std::make_unique<NarrowProfile>(); }
     at_.reserve(static_cast<std::size_t>(frames));
     for (std::int32_t f = 0; f < static_cast<std::int32_t>(frames); ++f) { at_.push_back(lru_.insert(lru_.end(), f)); }
@@ -403,6 +407,10 @@ Peer::Peer(const NinferPeerConfig& c) {
     const std::size_t plane = static_cast<std::size_t>(max_entries) * static_cast<std::size_t>(shape_.hidden) * 2;
     cache_          = DeviceBlock(static_cast<std::size_t>(frames * frame_stride_), "cudaMalloc of the expert cache");
     x_              = DeviceBlock(plane, "cudaMalloc of x");
+    if (gather_once_) {
+        x_once_ = DeviceBlock(static_cast<std::size_t>(max_columns_) * static_cast<std::size_t>(shape_.hidden) * 2,
+                              "cudaMalloc of x's columns");
+    }
     outputs_        = DeviceBlock(plane, "cudaMalloc of the outputs");
     workspace_      = DeviceBlock(ops::moe_experts_narrow_workspace_bytes(shape_, call_jobs, call_entries_, call_entries_, true),
                                   "cudaMalloc of the workspace");
@@ -474,7 +482,7 @@ void Peer::compute(const NinferPeerCall& call) {
     // The entries, in job order: entry n reads x column source[n] and its output is y column target[n].
     std::int32_t* source = control_words(control_.source_column);
     std::int32_t* target = control_words(control_.target_column);
-    std::int32_t entries = 0;
+    std::int32_t entries = 0, distinct = 0; // distinct: the x columns the call reads, 0 .. distinct - 1
     for (std::int32_t j = 0; j < call.jobs; ++j) {
         require(call.expert[j] >= 0 && call.expert[j] < experts, "a job names an expert the layer does not have");
         require(call.ncols[j] >= 1 && call.ncols[j] <= kJobColumns, "a job's column count is out of range");
@@ -483,6 +491,7 @@ void Peer::compute(const NinferPeerCall& call) {
             require(call.column[j][c] >= 0 && call.column[j][c] < max_columns_, "a job reads a column x does not have");
             source[entries] = call.column[j][c];
             target[entries] = j * kJobColumns + c;
+            distinct        = std::max(distinct, call.column[j][c] + 1);
             ++entries;
         }
     }
@@ -537,8 +546,17 @@ void Peer::compute(const NinferPeerCall& call) {
     cuda_require(cudaHostGetDevicePointer(&y_mapped, call.y, 0), "cudaHostGetDevicePointer of y");
 
     const std::int32_t words = shape_.hidden / 8;
-    copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(static_cast<const uint4*>(x_mapped),
-                                                                 device_words(control_.source_column),
+    // Entry n's column of x, source[n]. NINFER_PEER_GATHER_ONCE=1: the columns the call reads cross the link once
+    // into x_once_, and the entries take them from there (several experts read the same column); else each entry reads
+    // its column across the link. The same bytes either way.
+    const uint4* gather_from = static_cast<const uint4*>(x_mapped);
+    if (gather_once_) {
+        copy_columns_kernel<<<distinct, kCopyThreads, 0, stream_.s>>>(gather_from, nullptr,
+                                                                      static_cast<uint4*>(x_once_.p), nullptr, words);
+        cuda_require(cudaGetLastError(), "copy of x's columns");
+        gather_from = static_cast<const uint4*>(x_once_.p);
+    }
+    copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(gather_from, device_words(control_.source_column),
                                                                  static_cast<uint4*>(x_.p), nullptr, words);
     cuda_require(cudaGetLastError(), "gather of x");
     profile_mark(1);

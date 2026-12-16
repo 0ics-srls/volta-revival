@@ -205,25 +205,34 @@ void bench_variant(const Library& library, std::vector<std::vector<std::uint16_t
 // every record loaded first; then calls of E experts x C columns each, as a decode or verification round hands the peer
 // (8 experts of 3 to 5 columns at 469k), 200 a shape after 20 not counted. Per call: the library's host time up to its
 // last enqueue and the peer's stream (ninfer_peer_narrow_timing), and the floor, the records' bytes at 900 GB/s. A fit
-// over the expert counts at each width splits the stream's time into a fixed part and a part per expert. Each of the
-// library's narrow switches (NINFER_PEER_NARROW_FIT, NINFER_PEER_NARROW_REGISTERS, read when a peer opens) runs the
-// same calls, and every call's outputs must equal those of the run without them, bit for bit.
+// over the expert counts at each width splits the stream's time into a fixed part and a part per expert. The library's
+// narrow switches (NINFER_PEER_NARROW_FIT, NINFER_PEER_NARROW_REGISTERS, NINFER_PEER_GATHER_ONCE, read when a peer
+// opens) run the same calls, and every call's outputs must equal those of the run without them, bit for bit; after
+// each set, the 8 x 4 call once more with the library's stage split (NINFER_PEER_NARROW_PROFILE).
 int bench(const Library& library) {
+    // The switches, read when a peer opens; each line adds to the one before (the steps of the narrow call's cut).
+    constexpr std::array<const char*, 4> kSwitches = {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_NARROW_REGISTERS",
+                                                      "NINFER_PEER_GATHER_ONCE", "NINFER_PEER_NARROW_PROFILE"};
+    constexpr std::array<std::array<bool, 3>, 4> kSteps = {{{false, false, false},
+                                                            {true, false, false},
+                                                            {true, true, false},
+                                                            {true, false, true}}};
     std::vector<std::vector<std::uint16_t>> reference; // the outputs of each call without the switches
-    for (const auto& [fit, registers] : {std::pair{"0", "0"}, std::pair{"1", "0"}, std::pair{"0", "1"}, std::pair{"1", "1"}}) {
-        check(setenv("NINFER_PEER_NARROW_FIT", fit, 1) == 0 && setenv("NINFER_PEER_NARROW_REGISTERS", registers, 1) == 0,
-              "setenv");
-        std::printf("bench: NINFER_PEER_NARROW_FIT=%s NINFER_PEER_NARROW_REGISTERS=%s\n", fit, registers);
+    for (const auto& step : kSteps) {
+        std::string named;
+        for (std::size_t s = 0; s < step.size(); ++s) {
+            check(setenv(kSwitches[s], step[s] ? "1" : "0", 1) == 0, "setenv");
+            if (step[s]) { named += std::string(named.empty() ? "" : " ") + kSwitches[s] + "=1"; }
+        }
+        std::printf("bench: %s\n", named.empty() ? "no switch" : named.c_str());
         bench_variant(library, reference, false);
+        // The 8 x 4 call once more with the library's stage split, printed when it closes.
+        check(setenv(kSwitches[3], "1", 1) == 0, "setenv");
+        std::fflush(stdout);
+        bench_variant(library, reference, true);
+        check(setenv(kSwitches[3], "0", 1) == 0, "setenv");
     }
-    (void)unsetenv("NINFER_PEER_NARROW_FIT");
-    (void)unsetenv("NINFER_PEER_NARROW_REGISTERS");
-    // The 8 x 4 call once more with the library's stage split (NINFER_PEER_NARROW_PROFILE), printed when it closes.
-    check(setenv("NINFER_PEER_NARROW_PROFILE", "1", 1) == 0, "setenv");
-    std::printf("bench: NINFER_PEER_NARROW_PROFILE=1, 8 experts x 4 columns\n");
-    std::fflush(stdout);
-    bench_variant(library, reference, true);
-    (void)unsetenv("NINFER_PEER_NARROW_PROFILE");
+    for (const char* name : kSwitches) { (void)unsetenv(name); }
     return 0;
 }
 

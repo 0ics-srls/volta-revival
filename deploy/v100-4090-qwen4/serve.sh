@@ -23,6 +23,8 @@
 # Optional:
 #   NINFER_PEER_DECODE    1 = plain decoding rounds also send their misses to the peer; passed on as given
 #   NINFER_PEER_PCIE_DIVISOR  passed on as given
+#   NINFER_PEER_NARROW_FIT=1, NINFER_PEER_GATHER_ONCE=1  the peer library's narrow calls: the column template sized to a
+#                         call's widest expert, each x column across the link once; the same results; passed on as given
 #   NINFER_PEER_EVICT_HELD=1  the peer's cache makes room first with the records the primary holds (decode never asks
 #                         the peer for them) instead of the least recently used; the same results; passed on as given
 #   NINFER_PEER_PREFILL=1 wide prompt calls (NINFER_WIDE_CHUNK) hand the peer the experts the primary does not hold:
