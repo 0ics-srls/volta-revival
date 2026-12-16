@@ -156,6 +156,13 @@ ninfer_add_op_test(ninfer_peer_copy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_copy.cu"
   LIBRARIES ninfer_ops)
 set_tests_properties(ninfer_peer_copy_test PROPERTIES SKIP_RETURN_CODE 77)
+# The wide expert shape's ceiling on device 0 (Qwen4-35B-A3B's Q8_0 experts, 256 of them, 64 to 1,024 columns each):
+# today's route against dequantising the records and cuBLAS FP16 and int8 GEMMs of the same shapes. Figures printed;
+# it checks that each ran.
+ninfer_add_op_test(ninfer_expert_gemm_ceiling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_gemm_ceiling.cu"
+  LIBRARIES ninfer_ops CUDA::cublas)
+set_tests_properties(ninfer_expert_gemm_ceiling_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
