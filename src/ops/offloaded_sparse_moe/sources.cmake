@@ -17,7 +17,9 @@ elseif(MSVC)
 endif()
 
 # GPU: routing, dispatch, staging, the narrow expert route, the CPU channel and the combine; the wide
-# expert route (experts with more than 8 columns in a call) on integer tensor cores.
+# expert route (experts with more than 8 columns in a call) on integer tensor cores, and its Q8_0 form at
+# Qwen4-35B-A3B's shape (NINFER_SM89_WIDE_TC=1).
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/moe_layer.cu"
                                   "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert.cu"
+                                  "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert_q8.cu"
                                   "${CMAKE_CURRENT_LIST_DIR}/cuda/expert_hmma_sm70.cu")

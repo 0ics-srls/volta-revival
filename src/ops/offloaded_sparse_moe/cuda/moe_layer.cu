@@ -30,6 +30,7 @@
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
 #include "ops/offloaded_sparse_moe/cuda/route_column.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
+#include "ops/offloaded_sparse_moe/cuda/wide_expert_q8.h"
 
 #include <cuda_bf16.h>
 
@@ -2484,6 +2485,9 @@ bool qwen_gate_up_part(QType f) noexcept {
     }
 }
 
+// The narrowest call the int8 tensor-core route of Q8_0 records takes (NINFER_SM89_WIDE_TC=1).
+constexpr std::int32_t kWideQ8Columns = 64;
+
 // Q8_0 records (gate/up and down both Q8_0) run at the Qwen4 [E, 2048, 512] shape only.
 bool qwen4_q8_record(QType gate_up, QType down) noexcept {
     return gate_up == QType::GGML_Q8_0 && down == QType::GGML_Q8_0;
@@ -2529,12 +2533,28 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
     const bool tensor_cores = std::is_same_v<Dm, Qwen4A3bDims> && x.ne[1] >= moe::hmma::kMinColumns &&
                               (!cpu || hybrid_prefill) && moe::hmma::enabled(cpu) &&
                               moe::hmma::serves(geometry.gate_up, geometry.down);
+    // NINFER_SM89_WIDE_TC=1: in a prompt call (kWideQ8Columns columns or more: no decode or verification round is
+    // that wide), the Q8_0 experts with more than kMaxColumns columns (every expert from wide::kAllWideColumns columns
+    // on) take the int8 tensor-core route, whose bits are the narrow route's; the narrow kernels skip them
+    // (wide_q8.skip, which also flags the CPU's jobs).
+    const bool wide_q8 = std::is_same_v<Dm, Qwen4A3bDims> && !tensor_cores && x.ne[1] >= kWideQ8Columns &&
+                         qwen4_q8_record(geometry.gate_up, geometry.down) && moe::wide_q8::enabled();
+    const std::int32_t* narrow_flags = flags;
+    moe::wide_q8::Workspace wide_q8_ws;
+    if (wide_q8) {
+        wide_q8_ws = moe::wide_q8::carve(static_cast<std::uint8_t*>(workspace) + layout.bytes, max_jobs, outputs.ne[1],
+                                         x.ne[1]);
+        moe::wide_q8::prepare(static_cast<const std::uint16_t*>(x.data), x.ne[1], dispatch, max_jobs, pass_jobs, flags,
+                              wide_q8_ws, stream);
+        narrow_flags = wide_q8_ws.skip;
+    }
+    const bool narrow = !wide_q8 || !moe::wide::all_wide(x.ne[1]);
     PrecastInput precast;
     PrecastJob precast_job;
     int precast_job_ctas = 0;
     if (cast_given) {
         precast = PrecastInput{const_cast<std::int8_t*>(input.codes), const_cast<float*>(input.scales)};
-    } else if (source.precast_input && !tensor_cores) {
+    } else if (source.precast_input && !tensor_cores && narrow) {
         const std::int64_t groups = static_cast<std::int64_t>(x.ne[1]) * Dm::kXGroups;
         const int precast_ctas =
             grid_blocks(groups * kPrecastLanes, kThreads, kGridMaxX, "precast input exceeds the launch grid");
@@ -2569,9 +2589,16 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
                                          layout.h_rows, static_cast<bf16*>(outputs.data), stream, single_pass);
             continue;
         }
-        launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,
-                        top_k, records, flags, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,
-                        stream);
+        if (narrow) {
+            launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source,
+                            g, top_k, records, narrow_flags, base, jobs, layout.h_rows,
+                            static_cast<bf16*>(outputs.data), precast, stream);
+        }
+        if (wide_q8) {
+            moe::wide_q8::run_pass(dispatch, source, geometry.up_offset, geometry.down_offset, top_k, max_jobs, pass_jobs,
+                                   base / pass_jobs, records, wide_q8_ws, layout.h_rows,
+                                   static_cast<std::uint16_t*>(outputs.data), stream);
+        }
     }
     if (cpu && wait_for_cpu) {
         cpu_wait_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, source, layout.cpu_call,
@@ -2594,7 +2621,11 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
                                                std::int32_t columns, bool precast_input) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
     require(max_jobs > 0 && entries > 0 && columns > 0, "experts workspace needs positive extents");
-    return carve_workspace(nullptr, max_jobs, entries, precast_input ? columns : 0, shape.hidden, shape.intermediate).bytes;
+    const std::size_t narrow =
+        carve_workspace(nullptr, max_jobs, entries, precast_input ? columns : 0, shape.hidden, shape.intermediate).bytes;
+    // NINFER_SM89_WIDE_TC=1: a wide call at Qwen4-35B-A3B's shape may take the int8 tensor-core route (Q8_0 records).
+    const bool wide_q8 = is_shape<Qwen4A3bDims>(shape) && columns >= kWideQ8Columns && moe::wide_q8::enabled();
+    return narrow + (wide_q8 ? moe::wide_q8::workspace_bytes(max_jobs, entries, columns) : 0);
 }
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,

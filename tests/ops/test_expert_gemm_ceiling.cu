@@ -4,6 +4,7 @@
 // a column), each timed with events after a warm-up run:
 //   today    moe_experts_narrow over the Q8_0 records in VRAM, the route a wide call takes (sm_89: the dp4a kernels;
 //            sm_70: the FP16 tensor-core block kernels, then the role-split ones)
+//   new      (not sm_70) the same call with NINFER_SM89_WIDE_TC=1: the int8 tensor-core route, the same bits
 //   dequant  every record's Q8_0 blocks to FP16 rows: what a dequantise-once route reads and writes per call
 //   hgemm    cuBLAS FP16 GEMMs of the same shapes (gate/up [1024 x 2048] by [2048 x n], down [2048 x 512] by
 //            [512 x n]), batched over the experts, FP32 accumulation and FP16 accumulation: the tensor-core ceiling
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <random>
@@ -197,6 +199,16 @@ int run() {
                 report(card, n, "today: sm_70 role-split kernels", time_ms(s, today));
                 om::hmma::enable_q8_role_split(false);
                 check(finite_bf16(outputs.p, static_cast<std::size_t>(kH) * entries), "the role-split outputs are not finite");
+            } else {
+                // NINFER_SM89_WIDE_TC=1: the int8 tensor-core route (its workspace is the narrow route's and more).
+                check(setenv("NINFER_SM89_WIDE_TC", "1", 1) == 0, "setenv NINFER_SM89_WIDE_TC");
+                Buffer wide_workspace(ops::moe_experts_narrow_workspace_bytes(kShape, max_jobs, entries, T, false));
+                const auto wide = [&] {
+                    ops::moe_experts_narrow(kShape, xt, dispatch, source, kTopK, max_jobs, wide_workspace.p, out, s);
+                };
+                report(card, n, "new: int8 tensor-core route", time_ms(s, wide));
+                check(setenv("NINFER_SM89_WIDE_TC", "0", 1) == 0, "setenv NINFER_SM89_WIDE_TC");
+                check(finite_bf16(outputs.p, static_cast<std::size_t>(kH) * entries), "the new route's outputs are not finite");
             }
         }
         // dequant, then the FP16 GEMMs over the dequantised rows (gate and up rows first, then down's).

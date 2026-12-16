@@ -24,6 +24,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/offloaded_sparse_moe/cuda/expert_decode.cuh"
+#include "ops/offloaded_sparse_moe/cuda/wide_mma.cuh"
 
 #include <algorithm>
 #include <stdexcept>
@@ -35,7 +36,6 @@ namespace {
 constexpr int kThreads      = 256;
 constexpr int kWarps        = kThreads / 32;
 constexpr int kRows         = 64; // MMA rows of a unit: four m16 tiles
-constexpr int kLeaves       = 32; // partials of the canonical row sum
 constexpr int kMaxLeafSubs  = 3;  // sub-blocks of one leaf (K = 2560: sub-blocks l, l + 32, l + 64)
 constexpr int kGateUpUnits  = kIntermediate / 32; // 20: 32 intermediates each (one A8 group of h)
 constexpr int kDownUnits    = kHidden / kRows;    // 40: 64 output rows each
@@ -54,9 +54,6 @@ constexpr int kXRowBytes    = 32 * kLeafBytes; // one token's blocks (32 leaves)
 constexpr int kHRowBytes    = kIntermediate * 4;
 constexpr int kPlanThreads  = 1024;
 constexpr int kMaxDynamicSmem  = kMaxDynamicSharedBytes;
-// The accumulator's bias: int32 0x4B400000 + S read as binary32 is 1.5 * 2^23 + S for |S| < 2^22.
-constexpr int kBias        = 0x4B400000;
-constexpr float kBiasValue = 12582912.0F;
 
 static_assert(kHidden / canon::kA8Values == 80, "gate/up leaves: 3 sub-blocks when even, 2 when odd");
 static_assert(kWarps == 8, "the warp layout is two row-tile pairs times four 16-column groups");
@@ -136,10 +133,6 @@ __global__ void quantize_x_kernel(const __nv_bfloat16* __restrict__ x, int colum
 
 // ------------------------------------------------------------------------------------- the GEMMs
 
-// Byte offset of 16-byte half h of row r in a [rows][32] int8 tile; rows 4..7 of every 8 swap their
-// halves, so the eight rows an ldmatrix phase reads fall in distinct banks.
-__device__ __forceinline__ int tile_offset(int r, int h) { return r * 32 + ((h ^ ((r >> 2) & 1)) << 4); }
-
 #if defined(NINFER_SM70)
 // sm_70 has no integer tensor cores: the emulated ldmatrix and mma cost ~4x the dp4a they wrap in
 // shuffles. Instead each thread reads its own rows and columns of a warp's m16n8 tiles (rows
@@ -181,18 +174,6 @@ template <QType F>
 inline constexpr bool kStagedSlice =
     static_cast<int>(sizeof(Tiles)) + kRows * kGateUpRowBytes<F> <= kMaxDynamicSmem;
 
-__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
-    cp_async_zfill_mem<16>(dst, src, valid ? 16 : 0);
-}
-
-#if !defined(NINFER_SM70) // the sm_70 path stages the scales with plain loads
-__device__ __forceinline__ void cp_async4(void* dst, const void* src, bool valid) {
-    cp_async_zfill_mem<4, Cache::ca>(dst, src, valid ? 4 : 0);
-}
-#endif
-
-__device__ __forceinline__ void cp_commit() { cp_commit_mem(); }
-__device__ __forceinline__ void cp_wait_all() { cp_wait_mem<0>(); }
 // Every group but the newest kXStages - 2 has landed.
 __device__ __forceinline__ void cp_wait_ahead() { cp_wait_mem<kXStages - 2>(); }
 
@@ -219,8 +200,6 @@ __device__ __forceinline__ void stage_slice(const std::uint8_t* src, std::uint8_
     for (int i = static_cast<int>(threadIdx.x) * 16; i < bytes; i += kThreads * 16) { cp_async16(dst + i, src + i, true); }
 #endif
 }
-
-__device__ __forceinline__ int leaf_of(int n) { return static_cast<int>(__brev(static_cast<unsigned>(n)) >> 27); }
 
 template <int kSubs>
 __device__ __forceinline__ int leaf_subs(int leaf) {
@@ -326,94 +305,11 @@ __device__ __forceinline__ void decode_rows(Tiles& sm, int st, int n, const std:
     }
 }
 
-// Folds leaf n's value into the stack of the canonical tree (stack[q] holds the sum of the last
-// complete subtree of 2^q leaves); the root lands in `root` after leaf 31. Every addition is one of
-// the butterfly's, on the same operands (binary32 addition commutes exactly).
-__device__ __forceinline__ void fold_leaf(int n, float v, float (&stack)[5], float& root) {
-    if ((n & 1) == 0) {
-        stack[0] = v;
-        return;
-    }
-    v = __fadd_rn(stack[0], v);
-    if ((n & 2) == 0) {
-        stack[1] = v;
-        return;
-    }
-    v = __fadd_rn(stack[1], v);
-    if ((n & 4) == 0) {
-        stack[2] = v;
-        return;
-    }
-    v = __fadd_rn(stack[2], v);
-    if ((n & 8) == 0) {
-        stack[3] = v;
-        return;
-    }
-    v = __fadd_rn(stack[3], v);
-    if ((n & 16) == 0) {
-        stack[4] = v;
-        return;
-    }
-    root = __fadd_rn(stack[4], v);
-}
-
-// fold_leaf for every output of a thread at once: leaf n's trailing ones (uniform across the CTA)
-// select one branch-free block, so the folds of all outputs schedule together.
-template <int kOutputs>
-__device__ __forceinline__ void fold_all(int n, const float (&v)[kOutputs], float (&stack)[kOutputs][5],
-                                         float (&root)[kOutputs]) {
-    switch (__ffs(~n) - 1) {
-    case 0:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) { stack[o][0] = v[o]; }
-        break;
-    case 1:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) { stack[o][1] = __fadd_rn(stack[o][0], v[o]); }
-        break;
-    case 2:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) { stack[o][2] = __fadd_rn(stack[o][1], __fadd_rn(stack[o][0], v[o])); }
-        break;
-    case 3:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) {
-            stack[o][3] = __fadd_rn(stack[o][2], __fadd_rn(stack[o][1], __fadd_rn(stack[o][0], v[o])));
-        }
-        break;
-    case 4:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) {
-            stack[o][4] =
-                __fadd_rn(stack[o][3], __fadd_rn(stack[o][2], __fadd_rn(stack[o][1], __fadd_rn(stack[o][0], v[o]))));
-        }
-        break;
-    default:
-#pragma unroll
-        for (int o = 0; o < kOutputs; ++o) {
-            root[o] = __fadd_rn(stack[o][4], __fadd_rn(stack[o][3], __fadd_rn(stack[o][2],
-                                                                                 __fadd_rn(stack[o][1], __fadd_rn(stack[o][0], v[o])))));
-        }
-        break;
-    }
-}
-
 // Whether a format's sub-blocks share one multiplier between their halves (one k32 MMA suffices).
 template <QType F>
 inline constexpr bool kOneMultiplier = F == QType::GGML_IQ2_XXS || F == QType::GGML_Q2_0 ||
                                        F == QType::GGML_IQ3_XXS || F == QType::GGML_IQ3_S ||
                                        F == QType::GGML_IQ4_XS;
-
-// A job's record: resolved by the stage kernel when the call stages its misses, else read where it
-// lives (a device frame or the mapped host bank).
-__device__ __forceinline__ const std::uint8_t* resolve_record(const MoeExpertSource& source,
-                                                              const std::uint8_t* const* job_records, int job, int expert) {
-    if (job_records != nullptr) { return job_records[job]; }
-    const int frame        = source.frames[expert];
-    const std::uint64_t fs = source.frame_stride != 0 ? source.frame_stride : source.record_stride;
-    return frame >= 0 ? source.frame_base + static_cast<std::uint64_t>(frame) * fs
-                      : source.host_records + static_cast<std::uint64_t>(expert) * source.record_stride;
-}
 
 // The down unit of a wide job: 64 output rows of the expert's down projection (K = 640, 20
 // sub-blocks of format D, Q2_0 or IQ4_NL) for every column of the job. The unit's weights are
@@ -1017,13 +913,19 @@ Workspace carve(void* base, std::int32_t max_jobs, std::int32_t entries, std::in
     return w;
 }
 
-void prepare(const std::uint16_t* x, std::int32_t columns, const MoeDispatch& dispatch, std::int32_t max_jobs,
-             std::int32_t pass_jobs, const std::int32_t* cpu_flags, const Workspace& workspace, cudaStream_t stream) {
+void plan(std::int32_t columns, const MoeDispatch& dispatch, std::int32_t max_jobs, std::int32_t pass_jobs,
+          const std::int32_t* cpu_flags, std::int32_t* skip, std::int32_t* tiles, std::int32_t* pass_tiles,
+          cudaStream_t stream) {
     const int passes = (max_jobs + pass_jobs - 1) / pass_jobs;
     const int min_columns = all_wide(columns) ? 1 : kMaxColumns + 1;
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, max_jobs, pass_jobs, passes, min_columns, cpu_flags, workspace.skip,
-                                                workspace.tiles, workspace.pass_tiles);
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, max_jobs, pass_jobs, passes, min_columns, cpu_flags, skip, tiles,
+                                                pass_tiles);
     check_launch("plan");
+}
+
+void prepare(const std::uint16_t* x, std::int32_t columns, const MoeDispatch& dispatch, std::int32_t max_jobs,
+             std::int32_t pass_jobs, const std::int32_t* cpu_flags, const Workspace& workspace, cudaStream_t stream) {
+    plan(columns, dispatch, max_jobs, pass_jobs, cpu_flags, workspace.skip, workspace.tiles, workspace.pass_tiles, stream);
     const int groups = columns * kXGroups;
     quantize_x_kernel<<<(groups + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), columns,
                                                                workspace.xq);

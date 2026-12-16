@@ -61,6 +61,14 @@ struct Geometry {
     std::uint32_t down_row_bytes;
 };
 
+// The call's wide tiles, (job, first column) of each kTileColumns slice of every job with more than kMaxColumns
+// columns (every job of an all_wide call) the CPU does not serve, in job order, with the first tile of each pass of
+// pass_jobs jobs in pass_tiles ([passes + 1]); and the narrow kernels' skip flag of every job (CPU-served or wide).
+// tiles holds max_tiles(max_jobs, entries) pairs.
+void plan(std::int32_t columns, const MoeDispatch& dispatch, std::int32_t max_jobs, std::int32_t pass_jobs,
+          const std::int32_t* cpu_flags, std::int32_t* skip, std::int32_t* tiles, std::int32_t* pass_tiles,
+          cudaStream_t stream);
+
 // Before the passes: the A8 cast of every column of x, the call's wide tiles in passes of pass_jobs
 // jobs, and the skip flags of the narrow kernels (a CPU-served job or a wide job).
 void prepare(const std::uint16_t* x, std::int32_t columns, const MoeDispatch& dispatch, std::int32_t max_jobs,
