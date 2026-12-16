@@ -13,7 +13,9 @@
 // of the candidates (two experts in three) the peer's, the others -1. The callbacks' ends ascend to the call's
 // columns, and every written end follows a ready end at least as large. Records are loaded lazily: on a fresh peer
 // whose candidates have no host address (version 3) every routed expert is fetched once through the callback, and
-// none that no column routes to. Then the refusals: a version 1
+// none that no column routes to. Calls with the whole routing first (version 5) are checked the same way, their
+// routing callback called once before any column; on a fresh peer each routed record is loaded once and displaces
+// none, piece by piece and with the routing first (the times' counts). Then the refusals: a version 1
 // configuration (which must not read the fields it does not have) opens and serves the narrow entry but not the
 // wide one; a budget below a layer's experts; a call that routes to an expert the peer does not hold; a top_k above
 // the configuration's.
@@ -125,7 +127,16 @@ struct Ends {
     bool written_early = false;
     const Layer* layer = nullptr;
     std::vector<std::int32_t> fetched;
+    int routed = 0;           // on_routed's calls
+    bool routed_late = false; // on_routed came after a ready()
 };
+
+int on_routed(void* context) {
+    auto& e = *static_cast<Ends*>(context);
+    ++e.routed;
+    if (!e.ready.empty()) { e.routed_late = true; }
+    return 0;
+}
 
 int on_fetch(void* context, std::int32_t expert, void* destination, std::uint64_t bytes) {
     auto& e = *static_cast<Ends*>(context);
@@ -162,12 +173,15 @@ struct Buffers {
 
 // One wide call of `columns` columns on `layer` (index l), checked on a sample of its columns. With `fetch_all` every
 // candidate's record address is null: the library fetches each one it must load through the callback (version 3).
+// With `routing_first` the call gives its whole routing first (version 5): the callback is called once, before any ready(),
+// and the records go up ahead of the pieces. The call's times count the records loaded and displaced (`times`).
 // Returns the experts it fetched.
 std::vector<std::int32_t> wide_call(const Library& library, NinferPeer* peer, Layer& layer, int l, int columns, Buffers& b,
                                     std::mt19937& rng, std::uint64_t& canonical_columns, std::uint64_t& tensor_columns,
-                                    bool fetch_all = false) {
+                                    bool fetch_all = false, bool routing_first = false,
+                                    NinferPeerWideTimes* times = nullptr) {
     const std::string where = std::string(format_name(layer.format)) + ", " + std::to_string(columns) + " columns" +
-                              (fetch_all ? ", every record fetched" : "");
+                              (fetch_all ? ", every record fetched" : "") + (routing_first ? ", the routing first" : "");
     std::vector<std::int32_t> candidates;
     for (int e = 0; e < kExperts; ++e) {
         if (e % 3 != 0) { candidates.push_back(e); }
@@ -211,9 +225,13 @@ std::vector<std::int32_t> wide_call(const Library& library, NinferPeer* peer, La
     call.ready      = &on_ready;
     call.written    = &on_written;
     call.fetch      = &on_fetch;
+    call.times      = times;
+    if (routing_first) { call.routed = &on_routed; }
     check(library.compute_wide(peer, &call) == 0, where + ": ninfer_peer_compute_wide: " + library.error(peer));
     check(ascends_to(ends.ready, columns) && ascends_to(ends.written, columns) && !ends.written_early,
           where + ": the callbacks' ends do not ascend to the call's columns, or a sum was announced before its columns");
+    check(routing_first ? ends.routed == 1 && !ends.routed_late : ends.routed == 0,
+          where + ": the routing callback was not called once before the columns");
 
     const auto* y = b.y.as<std::uint16_t>();
     std::vector<int> sample;
@@ -413,7 +431,36 @@ int main(int argc, char** argv) {
         std::printf("%s: wide calls of 1 to %d columns ok\n", format_name(layers[static_cast<std::size_t>(l)].format),
                     kMaxColumns);
     }
+    // The same with the whole routing first (version 5): the records go up on their own stream ahead of the pieces,
+    // the layers still taking each other's frames.
+    for (const int l : {1, 0, 1}) {
+        for (const int columns : {1, 64, kMaxColumns}) {
+            wide_call(library, peer, layers[static_cast<std::size_t>(l)], l, columns, buffers, rng, canonical, tensor,
+                      false, true);
+        }
+    }
+    std::puts("the routing first: wide calls ok");
     check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+    // The counts (version 5): on a fresh peer the first call loads each routed record once, displacing none (the cache
+    // holds more than a layer); the same call again loads nothing.
+    for (const bool routed : {false, true}) {
+        NinferPeer* fresh = nullptr;
+        check(library.open(&config, &fresh) == 0, std::string("ninfer_peer_open: ") + library.error(nullptr));
+        NinferPeerWideTimes first{}, second{};
+        const auto fetched = wide_call(library, fresh, layers[1], 1, kMaxColumns, buffers, rng, canonical, tensor, true,
+                                       routed, &first);
+        const std::string label = routed ? "the routing first" : "piece by piece";
+        check(first.loaded == fetched.size() && first.evicted == 0,
+              label + ": a fresh peer's call did not load each routed record once, displacing none");
+        // A second call on the same layer routes again: what it loads are the experts the first did not route to.
+        const auto again = wide_call(library, fresh, layers[1], 1, kMaxColumns, buffers, rng, canonical, tensor, true,
+                                     routed, &second);
+        check(second.loaded == again.size() && second.evicted == 0,
+              label + ": the second call's loads are not the records it fetched");
+        std::printf("%s: %llu records loaded on a fresh peer, %llu by the second call\n", label.c_str(),
+                    static_cast<unsigned long long>(first.loaded), static_cast<unsigned long long>(second.loaded));
+        check(library.close(fresh) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
+    }
     // Records with no host copy (version 3): a fresh peer fetches every routed expert, once, through the callback.
     {
         NinferPeer* fresh = nullptr;

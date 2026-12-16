@@ -27,6 +27,11 @@
 // Version 4 lets a wide call ask for the device time of each of its stages on the peer (NinferPeerWideTimes), read
 // from timing events on the library's streams. A version 3 caller's wide call ends before `times`.
 //
+// Version 5 lets a wide call give the whole routing first (`routed`): the library then loads every record the call
+// needs on a stream of its own, piece by piece in the order the pieces use them, while the columns still arrive and
+// the earlier pieces' experts run. Its NinferPeerWideTimes also count the records loaded and the ones they displaced.
+// A version 4 caller's call ends before `routed`, and its times before `loaded`.
+//
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
 // Each function makes the peer's device current for its duration and puts the caller's device back.
@@ -43,7 +48,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 4U
+#define NINFER_PEER_ABI_VERSION 5U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -90,9 +95,13 @@ typedef struct NinferPeerCall {
 // Version 4: a wide call's stages on the peer's clock, each summed over the call's pieces (milliseconds). Upload and
 // download are the copies of x, ids and weights in and of the sums out; load the records copied into the cache and
 // the frame table; dispatch, experts and combine (the weighted sums) the kernels. span runs from the first
-// upload's start to the last download's end: the stages overlap across pieces, so span is below their sum.
+// upload's start to the last download's end: the stages overlap across pieces, so span is below their sum. With
+// `routed` (version 5) the records are copied on a stream of their own, and load is the time the experts' stream
+// waited for them.
+// Version 5: the records the call copied into the cache, and of them those that took the frame of another record.
 typedef struct NinferPeerWideTimes {
     double upload_ms, load_ms, dispatch_ms, experts_ms, combine_ms, download_ms, span_ms;
+    uint64_t loaded, evicted;
 } NinferPeerWideTimes;
 
 // One layer of a wide prefill call (version 2). Column t's sum is
@@ -133,6 +142,10 @@ typedef struct NinferPeerWideCall {
     int (*fetch)(void* context, int32_t expert, void* destination, uint64_t bytes);
     // Version 4, optional: the library adds the call's stage times to it.
     NinferPeerWideTimes* times;
+    // Version 5, optional: called once, before the first ready(), it returns 0 once every column's ids and weights
+    // are in place (nonzero fails the call). The library then reads the whole routing at once and loads the call's
+    // records ahead of its pieces; without it, each piece's records are loaded once the piece is ready.
+    int (*routed)(void* context);
 } NinferPeerWideCall;
 
 // Allocates the peer's cache and buffers on `config->device`. *out is set only on success.

@@ -232,6 +232,7 @@ struct PeerMissService::Impl {
     cudaStream_t wide_up         = nullptr;
     cudaStream_t wide_fetch      = nullptr; // records fetched from the primary's frames
     std::vector<cudaEvent_t> wide_pieces;
+    cudaEvent_t wide_routes = nullptr; // the running call's ids and weights copied out
     // Timing (WideStats::out_ns): each piece's copy out starts at out_start[q] and ends at wide_pieces[q].
     std::vector<cudaEvent_t> out_start;
     std::vector<std::int32_t> piece_ends; // the running call's pieces (peer_wide::piece_end), the library's too
@@ -299,7 +300,7 @@ struct PeerMissService::Impl {
                 if (event != nullptr) { (void)cudaEventDestroy(event); }
             }
         }
-        for (cudaEvent_t event : {local_done[0], local_done[1], resumed[0], resumed[1]}) {
+        for (cudaEvent_t event : {wide_routes, local_done[0], local_done[1], resumed[0], resumed[1]}) {
             if (event != nullptr) { (void)cudaEventDestroy(event); }
         }
         for (cudaStream_t s : {wide_down, wide_up, wide_fetch}) {
@@ -451,6 +452,21 @@ struct PeerMissService::Impl {
         return 1;
     }
 
+    // NinferPeerWideCall::routed: the routing of every packed column is in pinned memory (run_wide copies it before
+    // the columns).
+    static int wide_routed(void* context) {
+        auto& s = *static_cast<Impl*>(context);
+        try {
+            const PrimaryScope primary(s.primary);
+            cuda_require(cudaEventSynchronize(s.wide_routes), "waiting for a wide call's routing");
+            return 0;
+        } catch (const std::exception& error) {
+            const std::lock_guard<std::mutex> lock(s.wide_mutex);
+            if (s.wide_error.empty()) { s.wide_error = error.what(); }
+        }
+        return 1;
+    }
+
     // NinferPeerWideCall::written: columns [wide_copied, end) of the sums go back into the exchange, with the primary
     // current (PrimaryScope). The library calls it only after ready() of a later end, so the copies out of these
     // columns are done: the sums never overwrite columns still being read. Nothing goes back into an abandoned call's
@@ -553,25 +569,28 @@ struct PeerMissService::Impl {
                 }
                 records.push_back(record);
             }
-            // The packed columns out, a piece at a time, each piece's event marking it in pinned memory.
+            // The routing of every packed column out first (its event marks it in pinned memory: the library reads it
+            // whole and loads the call's records ahead of the pieces), then the packed columns, a piece at a time,
+            // each piece's event marking it. The first piece's copy-out time counts the routing's.
             const std::size_t H = static_cast<std::size_t>(options.shape.hidden);
             const std::size_t K = static_cast<std::size_t>(c.top_k);
+            const auto columns  = static_cast<std::size_t>(n);
+            cuda_require(cudaEventRecord(out_start[0], wide_down), "cudaEventRecord");
+            cuda_require(cudaMemcpyAsync(wide_ids, c.split.ids, columns * K * 4, cudaMemcpyDeviceToHost, wide_down),
+                         "copying a wide call's ids out");
+            cuda_require(cudaMemcpyAsync(wide_weights, c.split.weights, columns * K * 4, cudaMemcpyDeviceToHost, wide_down),
+                         "copying a wide call's weights out");
+            cuda_require(cudaEventRecord(wide_routes, wide_down), "cudaEventRecord");
             const std::int32_t piece = piece_columns();
             std::int32_t pieces = 0;
             piece_ends.clear();
             for (std::int32_t a = 0, q = 0; a < n; a = piece_ends.back(), ++q, ++pieces) {
                 piece_ends.push_back(peer_wide::piece_end(a, n, piece));
                 const std::size_t first = static_cast<std::size_t>(a), count = static_cast<std::size_t>(piece_ends.back() - a);
-                cuda_require(cudaEventRecord(out_start[static_cast<std::size_t>(q)], wide_down), "cudaEventRecord");
+                if (q > 0) { cuda_require(cudaEventRecord(out_start[static_cast<std::size_t>(q)], wide_down), "cudaEventRecord"); }
                 cuda_require(cudaMemcpyAsync(wide_x + first * H, static_cast<const std::uint16_t*>(c.exchange.data) + first * H,
                                              count * H * 2, cudaMemcpyDeviceToHost, wide_down),
                              "copying a wide piece's x out");
-                cuda_require(cudaMemcpyAsync(wide_ids + first * K, c.split.ids + first * K, count * K * 4,
-                                             cudaMemcpyDeviceToHost, wide_down),
-                             "copying a wide piece's ids out");
-                cuda_require(cudaMemcpyAsync(wide_weights + first * K, c.split.weights + first * K, count * K * 4,
-                                             cudaMemcpyDeviceToHost, wide_down),
-                             "copying a wide piece's weights out");
                 cuda_require(cudaEventRecord(wide_pieces[static_cast<std::size_t>(q)], wide_down), "cudaEventRecord");
             }
             NinferPeerWideCall call{};
@@ -589,6 +608,7 @@ struct PeerMissService::Impl {
             call.ready      = &Impl::wide_ready_columns;
             call.written    = &Impl::wide_written_columns;
             call.fetch      = &Impl::wide_fetch_record;
+            call.routed     = &Impl::wide_routed;
             NinferPeerWideTimes times{};
             call.times      = &times;
             int result      = 0;
@@ -641,6 +661,8 @@ struct PeerMissService::Impl {
             stats.combine_ns += ns(times.combine_ms);
             stats.download_ns += ns(times.download_ms);
             stats.span_ns += ns(times.span_ms);
+            stats.loaded += times.loaded;
+            stats.evicted += times.evicted;
             slot.back_pending = back_count;
             stats.columns += static_cast<std::uint64_t>(n);
             stats.pairs += pairs;
@@ -815,6 +837,7 @@ PeerMissService::PeerMissService(std::vector<Layer> layers, Options options) : i
         cuda_require(cudaStreamCreateWithFlags(&s.wide_down, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaStreamCreateWithFlags(&s.wide_up, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaStreamCreateWithFlags(&s.wide_fetch, cudaStreamNonBlocking), "cudaStreamCreate");
+        cuda_require(cudaEventCreateWithFlags(&s.wide_routes, cudaEventDisableTiming), "cudaEventCreate");
         for (std::size_t slot = 0; slot < 2; ++slot) { // timing events: WideStats::primary_idle_ns
             cuda_require(cudaEventCreate(&s.local_done[slot]), "cudaEventCreate");
             cuda_require(cudaEventCreate(&s.resumed[slot]), "cudaEventCreate");

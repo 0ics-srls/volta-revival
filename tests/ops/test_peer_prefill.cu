@@ -314,7 +314,8 @@ PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Cal
     const auto after = service.wide_stats();
     using Stats      = om::PeerMissService::WideStats;
     for (std::uint64_t Stats::*field :
-         {&Stats::calls, &Stats::columns, &Stats::pairs, &Stats::resident_pairs, &Stats::fetched, &Stats::bytes_out,
+         {&Stats::calls, &Stats::columns, &Stats::pairs, &Stats::resident_pairs, &Stats::fetched, &Stats::loaded,
+          &Stats::evicted, &Stats::bytes_out,
           &Stats::bytes_back, &Stats::join_wait_ns, &Stats::primary_idle_ns, &Stats::split_wait_ns, &Stats::busy_ns,
           &Stats::idle_ns, &Stats::out_ns, &Stats::back_ns, &Stats::upload_ns, &Stats::load_ns, &Stats::dispatch_ns,
           &Stats::experts_ns, &Stats::combine_ns, &Stats::download_ns, &Stats::span_ns}) {
@@ -333,7 +334,7 @@ PeerRun with_peer(om::PeerMissService& service, int layer, Bank& bank, const Cal
     check(out.stats.calls == 1 && out.stats.columns == n && out.stats.pairs == pairs &&
               out.stats.resident_pairs == resident_pairs && out.stats.bytes_out == n * (kH * 2 + kTopK * 8) &&
               out.stats.bytes_back == n * kH * 2 && out.stats.idle_ns == 0 && out.stats.busy_ns > 0 &&
-              out.stats.join_wait_ns > 0,
+              out.stats.join_wait_ns > 0 && out.stats.loaded >= out.stats.fetched && out.stats.evicted <= out.stats.loaded,
           "the wide entry's counters disagree with the call");
     // With columns, every timed stage ran: the copies out and back, and the peer's upload, experts and download.
     check(n == 0 || (out.stats.out_ns > 0 && out.stats.back_ns > 0 && out.stats.upload_ns > 0 &&
@@ -438,12 +439,14 @@ int run(const char* library) {
                     if (columns == kWideColumns) {
                         const auto& w = got.stats;
                         const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
-                        std::printf("%s: %llu columns, %llu pairs (%llu resident), %llu records fetched; submit to join "
+                        std::printf("%s: %llu columns, %llu pairs (%llu resident), %llu records loaded (%llu displacing "
+                                    "one), %llu fetched; submit to join "
                                     "%.1f ms, primary idle %.1f ms, split wait %.1f ms, peer leg %.1f ms (out %.1f, back "
                                     "%.1f; upload %.1f, load %.1f, dispatch %.1f, experts %.1f, combine %.1f, download "
                                     "%.1f, span %.1f)\n",
                                     where.c_str(), static_cast<unsigned long long>(w.columns),
                                     static_cast<unsigned long long>(w.pairs), static_cast<unsigned long long>(w.resident_pairs),
+                                    static_cast<unsigned long long>(w.loaded), static_cast<unsigned long long>(w.evicted),
                                     static_cast<unsigned long long>(w.fetched), got.leg_ms, ms(w.primary_idle_ns),
                                     ms(w.split_wait_ns), ms(w.busy_ns), ms(w.out_ns), ms(w.back_ns), ms(w.upload_ns),
                                     ms(w.load_ns), ms(w.dispatch_ns), ms(w.experts_ns), ms(w.combine_ns), ms(w.download_ns),

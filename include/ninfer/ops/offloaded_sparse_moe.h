@@ -698,9 +698,11 @@ public:
     //     later, not counted across wide_mark;
     //   out_ns, back_ns: the primary's copies of the packed columns out and of the sums back, on its own clock (timing
     //     events around each piece's copies on the service's streams);
-    //   upload_ns ... span_ns: the peer's stages on its clock (NinferPeerWideTimes).
+    //   upload_ns ... span_ns: the peer's stages on its clock (NinferPeerWideTimes; load_ns the time its experts
+    //     waited for their records, which the library copies on a stream of their own ahead of the pieces);
+    //   loaded, evicted: the records copied into the peer's cache, and of them those that displaced another.
     struct WideStats {
-        std::uint64_t calls = 0, columns = 0, pairs = 0, resident_pairs = 0, fetched = 0;
+        std::uint64_t calls = 0, columns = 0, pairs = 0, resident_pairs = 0, fetched = 0, loaded = 0, evicted = 0;
         std::uint64_t bytes_out = 0, bytes_back = 0;
         std::uint64_t join_wait_ns = 0, primary_idle_ns = 0, split_wait_ns = 0, busy_ns = 0, idle_ns = 0;
         std::uint64_t out_ns = 0, back_ns = 0;

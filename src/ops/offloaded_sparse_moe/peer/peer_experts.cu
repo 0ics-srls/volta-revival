@@ -12,7 +12,8 @@
 // computes: not dispatched), ops::moe_experts_narrow at the piece's width over the same frame cache (on sm_70 the
 // FP16 tensor-core kernels from 64 columns up; Q8_0 records on the role-split kernels, enable_q8_role_split), and
 // wide_sums_kernel: each column's peer slots' weighted outputs in slot order (moe_combine's chain). Three streams
-// overlap the next piece's upload, this piece's experts and the previous piece's download.
+// overlap the next piece's upload, this piece's experts and the previous piece's download; with the whole routing
+// first (version 5) a fourth copies every piece's missing records ahead of its experts.
 
 #include "ninfer/ops/peer_experts_abi.h"
 
@@ -150,13 +151,16 @@ double elapsed_ms(const TimedEvent& from, const TimedEvent& to) {
     return static_cast<double>(ms);
 }
 
-// The wide entry's streams beside the compute stream (Peer::stream_), and the events of its two buffer sets.
+// The wide entry's streams beside the compute stream (Peer::stream_), and the events of its two buffer sets. With the
+// whole routing first (NinferPeerWideCall::routed) the records go up on `load`, each piece's marked by its event in
+// `loads` (as many as the call has pieces).
 struct WideStreams {
-    Stream in, out;
+    Stream in, out, load;
     std::array<Event, 2> landed, computed, copied;
     std::array<Event, 2> fetched; // the upload from each fetch staging buffer
     std::array<StageEvents, 2> stage; // with NinferPeerWideCall::times
     TimedEvent begin;                  // the first upload's start
+    std::vector<std::unique_ptr<Event>> loads;
 };
 
 // A piece's stage times, once its download is done.
@@ -219,7 +223,8 @@ public:
     // `c` is a whole version 2 configuration (ninfer_peer_open completes a version 1 one).
     explicit Peer(const NinferPeerConfig& c);
     void compute(const NinferPeerCall& call);
-    void compute_wide(const NinferPeerWideCall& call);
+    // `counted`: the caller's times hold the version 5 counts (loaded, evicted).
+    void compute_wide(const NinferPeerWideCall& call, bool counted);
 
 private:
     // Per call, the host builds one control block and uploads it once: the layer's frame table, the two column
@@ -228,9 +233,15 @@ private:
         std::size_t frames = 0, source_column = 0, target_column = 0, dispatches = 0, bytes = 0;
     };
 
-    std::int32_t frame_of(std::int32_t layer, std::int32_t expert, const std::uint8_t* record);
-    void load_piece(const NinferPeerWideCall& call, LayerState& layer, const std::vector<std::uint8_t>& named,
-                    const std::vector<const std::uint8_t*>& source, std::size_t first, std::size_t count, int s);
+    // The record's upload, when it misses, goes on stream `on`.
+    std::int32_t frame_of(std::int32_t layer, std::int32_t expert, const std::uint8_t* record, cudaStream_t on);
+    // The experts ids[first, first + count) route to: the held ones touched, then, with `load`, each missing one
+    // loaded on stream `on`.
+    void load_range(const NinferPeerWideCall& call, LayerState& layer, const std::vector<std::uint8_t>& named,
+                    const std::vector<const std::uint8_t*>& source, std::size_t first, std::size_t count, bool load,
+                    cudaStream_t on);
+    // The layer's frame table up to the wide block on stream_, through pinned buffer `s`.
+    void upload_frames(const LayerState& layer, int s);
     std::int32_t* control_words(std::size_t offset) const { return static_cast<std::int32_t*>(control_host_.p) + offset / 4; }
     const std::int32_t* device_words(std::size_t offset) const {
         return static_cast<const std::int32_t*>(control_device_.p) + offset / 4;
@@ -259,6 +270,7 @@ private:
     std::vector<std::int32_t> routed_; // load_piece's scratch: a piece's distinct experts
     std::vector<std::uint8_t> seen_;
     std::uint64_t fetches_ = 0; // records fetched so far (their staging buffer alternates)
+    std::uint64_t loaded_ = 0, evicted_ = 0; // records copied into the cache, and of them those that displaced one
 };
 
 Peer::Peer(const NinferPeerConfig& c) {
@@ -345,16 +357,20 @@ Peer::Peer(const NinferPeerConfig& c) {
 
 // The frame that holds the expert's record, most recently used from now on; a record not in the cache is copied
 // from `record` into the least recently used frame, whose expert leaves the cache.
-std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::uint8_t* record) {
+std::int32_t Peer::frame_of(std::int32_t layer, std::int32_t expert, const std::uint8_t* record, cudaStream_t on) {
     LayerState& l       = layers_[static_cast<std::size_t>(layer)];
     std::int32_t& frame = l.frames[static_cast<std::size_t>(expert)];
     if (frame < 0) {
         frame             = lru_.front();
         FrameOwner& owner = owner_[static_cast<std::size_t>(frame)];
-        if (owner.layer >= 0) { layers_[static_cast<std::size_t>(owner.layer)].frames[static_cast<std::size_t>(owner.expert)] = -1; }
+        if (owner.layer >= 0) {
+            layers_[static_cast<std::size_t>(owner.layer)].frames[static_cast<std::size_t>(owner.expert)] = -1;
+            ++evicted_;
+        }
         owner = FrameOwner{layer, expert};
+        ++loaded_;
         cuda_require(cudaMemcpyAsync(static_cast<std::uint8_t*>(cache_.p) + static_cast<std::uint64_t>(frame) * frame_stride_,
-                                     record, l.geometry.bytes, cudaMemcpyHostToDevice, stream_.s),
+                                     record, l.geometry.bytes, cudaMemcpyHostToDevice, on),
                      "upload of a record");
     }
     lru_.splice(lru_.end(), lru_, at_[static_cast<std::size_t>(frame)]);
@@ -392,9 +408,11 @@ void Peer::compute(const NinferPeerCall& call) {
     // Residency. The experts the call already finds in the cache are touched first, so that no frame given to one
     // of its misses is theirs (the cache holds at least the experts of one call).
     for (std::int32_t j = 0; j < call.jobs; ++j) {
-        if (layer.frames[static_cast<std::size_t>(call.expert[j])] >= 0) { (void)frame_of(call.layer, call.expert[j], call.record[j]); }
+        if (layer.frames[static_cast<std::size_t>(call.expert[j])] >= 0) {
+            (void)frame_of(call.layer, call.expert[j], call.record[j], stream_.s);
+        }
     }
-    for (std::int32_t j = 0; j < call.jobs; ++j) { (void)frame_of(call.layer, call.expert[j], call.record[j]); }
+    for (std::int32_t j = 0; j < call.jobs; ++j) { (void)frame_of(call.layer, call.expert[j], call.record[j], stream_.s); }
     std::memcpy(control_words(control_.frames), layer.frames.data(), layer.frames.size() * 4);
 
     // One dispatch per narrow call (ops::MoeDispatch's arrays, as offloaded_moe::plan_dispatch orders them): the
@@ -468,14 +486,15 @@ void Peer::compute(const NinferPeerCall& call) {
     cuda_require(cudaStreamSynchronize(stream_.s), "cudaStreamSynchronize");
 }
 
-// The experts that ids[first, first + count) route to, held by the cache before the piece's experts run on stream_:
-// the held ones touched first, then each missing one loaded from its candidate's address or fetched into a staging
-// buffer (two, each reused once its upload is done). A piece names at most a layer's experts, which the cache holds
-// at once, so no frame given to a missing one belongs to an expert of the piece; and every upload is ordered on
-// stream_ after the previous piece's kernels, so none overwrites a frame they still read. Then the layer's frame
-// table goes up through pinned buffer `s` (the piece's buffer set: piece - 2's upload is done).
-void Peer::load_piece(const NinferPeerWideCall& call, LayerState& layer, const std::vector<std::uint8_t>& named,
-                      const std::vector<const std::uint8_t*>& source, std::size_t first, std::size_t count, int s) {
+// The experts that ids[first, first + count) route to, held by the cache before their kernels run: the held ones
+// touched first (most recently used), then, with `load`, each missing one loaded on stream `on` from its candidate's
+// address or fetched into a staging buffer (two, each reused once its upload is done). The experts a range names fit
+// in the cache at once (it holds every expert of a layer), so with every one of them touched first no frame given to
+// a missing one belongs to an expert of the range. A call with the whole routing touches the call's experts first and
+// then loads piece by piece: no load of the call displaces a record of the call.
+void Peer::load_range(const NinferPeerWideCall& call, LayerState& layer, const std::vector<std::uint8_t>& named,
+                      const std::vector<const std::uint8_t*>& source, std::size_t first, std::size_t count, bool load,
+                      cudaStream_t on) {
     const std::int32_t experts = static_cast<std::int32_t>(layer.frames.size());
     routed_.clear();
     seen_.assign(static_cast<std::size_t>(experts), 0);
@@ -489,8 +508,9 @@ void Peer::load_piece(const NinferPeerWideCall& call, LayerState& layer, const s
                 "a wide call routes a column to an expert the peer does not hold and the call does not name");
     }
     for (const std::int32_t id : routed_) {
-        if (layer.frames[static_cast<std::size_t>(id)] >= 0) { (void)frame_of(call.layer, id, nullptr); }
+        if (layer.frames[static_cast<std::size_t>(id)] >= 0) { (void)frame_of(call.layer, id, nullptr, on); }
     }
+    if (!load) { return; }
     WideStreams& w = *wide_streams_;
     for (const std::int32_t id : routed_) {
         if (layer.frames[static_cast<std::size_t>(id)] >= 0) { continue; }
@@ -502,12 +522,16 @@ void Peer::load_piece(const NinferPeerWideCall& call, LayerState& layer, const s
             if (call.fetch(call.context, id, staging, layer.geometry.bytes) != 0) {
                 throw std::runtime_error("peer experts: the caller did not fetch a record of a wide call");
             }
-            (void)frame_of(call.layer, id, staging);
-            cuda_require(cudaEventRecord(w.fetched[static_cast<std::size_t>(slot)].e, stream_.s), "cudaEventRecord");
+            (void)frame_of(call.layer, id, staging, on);
+            cuda_require(cudaEventRecord(w.fetched[static_cast<std::size_t>(slot)].e, on), "cudaEventRecord");
             continue;
         }
-        (void)frame_of(call.layer, id, record);
+        (void)frame_of(call.layer, id, record, on);
     }
+}
+
+// The pinned buffer `s` is the piece's buffer set: piece - 2's upload is done.
+void Peer::upload_frames(const LayerState& layer, int s) {
     auto* frames_host = static_cast<std::int32_t*>(wide_frames_host_.p) + static_cast<std::size_t>(s) * max_experts_;
     std::copy(layer.frames.begin(), layer.frames.end(), frames_host);
     cuda_require(cudaMemcpyAsync(static_cast<std::uint8_t*>(wide_block_.p) + wide_.frames, frames_host,
@@ -515,7 +539,7 @@ void Peer::load_piece(const NinferPeerWideCall& call, LayerState& layer, const s
                  "upload of the wide frame table");
 }
 
-void Peer::compute_wide(const NinferPeerWideCall& call) {
+void Peer::compute_wide(const NinferPeerWideCall& call, bool counted) {
     require(wide_columns_ > 0, "the peer was opened without the wide entry");
     require(call.layer >= 0 && call.layer < static_cast<std::int32_t>(layers_.size()), "no such layer");
     require(call.columns >= 0, "a wide call's column count is negative");
@@ -555,6 +579,28 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
     const auto mark = [&](const TimedEvent& event, cudaStream_t on) {
         if (call.times != nullptr) { cuda_require(cudaEventRecord(event.e, on), "cudaEventRecord"); }
     };
+    const std::uint64_t loaded = loaded_, evicted = evicted_;
+    // With the whole routing (version 5), every piece's records go up first, on the load stream, in the order the
+    // pieces use them: each piece's experts wait for its event alone, so the loads run beside the columns' arrival
+    // and the earlier pieces' experts. The previous call's kernels are done (it waited for its last download), so a
+    // displaced record is read by no kernel; the frame table, final at once, goes up before the first piece's.
+    const bool whole = call.routed != nullptr;
+    if (whole) {
+        if (call.routed(call.context) != 0) {
+            throw std::runtime_error("peer experts: the caller's routing of a wide call did not arrive");
+        }
+        const auto total = static_cast<std::size_t>(call.columns) * static_cast<std::size_t>(K);
+        load_range(call, layer, named, source, 0, total, /*load=*/false, w.load.s);
+        for (std::int32_t piece = 0, a = 0; a < call.columns; ++piece) {
+            const std::int32_t b = moe::peer_wide::piece_end(a, call.columns, wide_columns_);
+            load_range(call, layer, named, source, static_cast<std::size_t>(a) * static_cast<std::size_t>(K),
+                       static_cast<std::size_t>(b - a) * static_cast<std::size_t>(K), /*load=*/true, w.load.s);
+            if (w.loads.size() <= static_cast<std::size_t>(piece)) { w.loads.push_back(std::make_unique<Event>()); }
+            cuda_require(cudaEventRecord(w.loads[static_cast<std::size_t>(piece)]->e, w.load.s), "cudaEventRecord");
+            a = b;
+        }
+        upload_frames(layer, 0);
+    }
     for (std::int32_t piece = 0, a = 0; a < call.columns; ++piece) {
         const std::int32_t b = moe::peer_wide::piece_end(a, call.columns, wide_columns_), n = b - a;
         const int s          = piece % 2;
@@ -566,7 +612,15 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
         const std::size_t count = static_cast<std::size_t>(n) * static_cast<std::size_t>(K);
         StageEvents& stage      = w.stage[static_cast<std::size_t>(s)];
         mark(stage.ld0, stream_.s);
-        load_piece(call, layer, named, source, first, count, s);
+        if (whole) {
+            cuda_require(cudaStreamWaitEvent(stream_.s, w.loads[static_cast<std::size_t>(piece)]->e, 0),
+                         "cudaStreamWaitEvent");
+        } else {
+            // Each piece's records once it is ready, on stream_ after the previous piece's kernels: no upload
+            // overwrites a frame they still read.
+            load_range(call, layer, named, source, first, count, /*load=*/true, stream_.s);
+            upload_frames(layer, s);
+        }
         mark(stage.ld1, stream_.s);
         auto* x  = base + wide_.x[s];
         auto* id = base + wide_.ids[s];
@@ -624,6 +678,10 @@ void Peer::compute_wide(const NinferPeerWideCall& call) {
     if (call.times != nullptr) {
         add_stage_times(*call.times, w.stage[static_cast<std::size_t>(last)]);
         call.times->span_ms += elapsed_ms(w.begin, w.stage[static_cast<std::size_t>(last)].d1);
+        if (counted) {
+            call.times->loaded += loaded_ - loaded;
+            call.times->evicted += evicted_ - evicted;
+        }
     }
     if (call.written != nullptr) { call.written(call.context, call.columns); }
 }
@@ -695,14 +753,15 @@ int ninfer_peer_compute_wide(NinferPeer* peer, const NinferPeerWideCall* call) {
     const int result = guarded(peer->error, [&] {
         require(call != nullptr, "ninfer_peer_compute_wide needs a call");
         // An earlier caller's call ends before the fields of later versions (version 2 before `fetch`, 3 before
-        // `times`): read only its own, the rest stays null.
+        // `times`, 4 before `routed`): read only its own, the rest stays null. Its times end before the counts.
         NinferPeerWideCall whole{};
         const std::size_t own = peer->version < 3   ? offsetof(NinferPeerWideCall, fetch)
                                 : peer->version < 4 ? offsetof(NinferPeerWideCall, times)
+                                : peer->version < 5 ? offsetof(NinferPeerWideCall, routed)
                                                     : sizeof(whole);
         std::memcpy(&whole, call, own);
         const DeviceScope scope(peer->device);
-        peer->peer->compute_wide(whole);
+        peer->peer->compute_wide(whole, peer->version >= 5);
     });
     if (result != 0) { peer->failed = true; }
     return result;
