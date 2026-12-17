@@ -28,9 +28,9 @@
 #                         x column cast to A8 once, the control words copied by it); the same results
 #   NINFER_QSA_PARALLEL_FILTER  1 (default; 0 turns it off): the sliced QSA selection filters in every slice CTA; the
 #                         same results
-#   NINFER_L2_PREFETCH_NEXT=1 or 2  while a layer waits for the peer, the next layer's mixers and router are read into
-#                         L2 on a side stream (the RTX 4090 as primary only; the V100 ignores it), joined after the
-#                         layer's combine (1) or at the next layer's fork (2); the same results; passed on as given
+#   NINFER_L2_PREFETCH_NEXT  2 (default; 1 joins after the combine instead, 0 turns it off): while a layer waits for
+#                         the peer, the next layer's mixers and router are read into L2 on a side stream, joined at
+#                         the next layer's fork (the RTX 4090 as primary only; the V100 ignores it); the same results
 #   NINFER_PEER_GATHER_ONCE=1  without NINFER_PEER_FUSED_INPUT, each x column across the link once; passed on as given
 #   NINFER_PEER_ARMED=1   the peer answers the narrow requests with its own kernels, queued ahead of each request (no
 #                         host work between a request and its answer); the same results; passed on as given
@@ -148,6 +148,12 @@ export NINFER_PEER_FUSED_INPUT="${NINFER_PEER_FUSED_INPUT:-1}"
 # 0.57, writing on 24 varied prompts 203 -> 210 t/s (30k: 237). The same results bit for bit (the V100 as primary
 # gains nothing); 0 turns it off.
 export NINFER_QSA_PARALLEL_FILTER="${NINFER_QSA_PARALLEL_FILTER:-1}"
+# While a layer waits for the peer, the next layer's mixers and router read into the RTX 4090's L2 on a low-priority
+# stream, joined at the next layer's fork (the V100 as primary ignores it: its L2 is too small). Measured 2026-12-17
+# at 469k on the 27 of 32 answers whose PLE was not stalled by the host: 13.13 ms a round (run 20261217-0516) ->
+# 12.67 (1247, mode 2), 4.20 -> 4.09 ms a token, mix 1.24 -> 0.97. The same results bit for bit; 1 joins after the
+# combine, 0 turns it off.
+export NINFER_L2_PREFETCH_NEXT="${NINFER_L2_PREFETCH_NEXT:-2}"
 export NINFER_QSA_SKIP_DENSE_HIST=1
 if [ "$arrangement" = A ]; then
   # The sm_70 routes of deploy/v100-qwen4/serve.sh: the primary is the V100.
