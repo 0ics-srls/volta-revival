@@ -552,6 +552,10 @@ struct IoLayout {
     std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, logit_columns = 0;
     std::size_t mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0;
     std::size_t draft_cells = 0, draft_rope = 0, draft_block_rope = 0, draft_anchor = 0;
+    // The drafter's catch-up after a round (mtp_catch_up): its own RoPE words, [k, 3] axis-major for up to drafts + 1
+    // kept columns. Not the call's `rope`: upload_pinned reads the pinned words when its kernel runs, and the next
+    // round stages its own `rope` without waiting, so a catch-up still queued read the next round's positions.
+    std::size_t catch_rope = 0;
     std::size_t vision_columns = 0, mtp_vision_columns = 0;
     // A plain round over several lanes: the slot of each row, each row's RoPE words (3 per row)
     // and pooled-block start (3 per row); the ids, positions and [rows, 3] RoPE words are the call's.
@@ -599,7 +603,8 @@ struct IoLayout {
             out.draft_rope       = align(out.draft_cells + 4 * drafts);
             out.draft_block_rope = align(out.draft_rope + 12 * drafts);
             out.draft_anchor     = align(out.draft_block_rope + 12 * drafts);
-            at                   = align(out.draft_anchor + 4);
+            out.catch_rope       = align(out.draft_anchor + 4);
+            at                   = align(out.catch_rope + 12 * (drafts + 1));
         }
         out.ngram = at;
         out.bytes = align(out.ngram + row_bytes * columns);
@@ -7097,15 +7102,19 @@ private:
         upload_pinned(spec_words_device() + sp.w_mtp_ids, words + sp.w_mtp_ids, 4ULL * k, s);
         const auto& io = plan_.io;
         auto* base     = static_cast<std::byte*>(io_device_.p);
+        // The committed cells' RoPE words, [k, 3] axis-major (a k-column prefix of a round's [W, 3] words is not one), in
+        // the catch-up's own pinned words: the next round stages its `rope` before this upload's kernel may have run.
+        auto* rope = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(io_host_.data()) + io.catch_rope);
+        stage_rope(L().rope, static_cast<std::uint32_t>(S), k, std::span<std::int32_t>(rope, 3ULL * k), k, 0);
+        upload_pinned(base + io.catch_rope, rope, 12ULL * k, s);
         const auto w   = static_cast<std::size_t>(k);
         replay(G().catch_graphs.at(w), G().catch_execs.at(w), G().catch_runs.at(w), [&] {
-            // The round's positions and RoPE words are the call's own (positions S..S+W-1); a
-            // k-column view of them is valid for k <= W.
+            // The round's positions are the call's own (positions S..S+W-1); a k-column view of them is valid for k <= W.
             execution::MtpCall call;
             call.residuals        = round_residuals(k);
             call.ids              = spec_word(sp.w_mtp_ids, k);
             call.positions        = Tensor(base + io.positions, DType::I32, {k});
-            call.rope_positions   = Tensor(base + io.rope, DType::I32, {k, 3});
+            call.rope_positions   = Tensor(base + io.catch_rope, DType::I32, {k, 3});
             call.block_start_rope = Tensor(base + io.block_rope, DType::I32, {3});
             call.tail             = mtp_tail_;
             call.kv_only          = true;
@@ -7189,13 +7198,6 @@ private:
             ops::ple_conv_commit(Tensor(spec_base() + sp.ple, DType::BF16, {dim(c_.residual_width()), W, 1}), commit,
                                  ple_state_, ple_slot_, s);
         }
-        // The catch-up's RoPE words: the committed cells' positions, [k, 3] axis-major over the
-        // round's (a k-column prefix of the round's [W, 3] words is not one); the next round stages
-        // its own.
-        auto* host = static_cast<std::byte*>(io_host_.data());
-        auto* rope = reinterpret_cast<std::int32_t*>(host + plan_.io.rope);
-        stage_rope(L().rope, static_cast<std::uint32_t>(S), k, std::span<std::int32_t>(rope, 3ULL * k), k, 0);
-        upload_pinned(base + plan_.io.rope, rope, 12ULL * k, s);
         forward_->decode_mark(execution::Forward::PeerStage::Commit); // NINFER_DECODE_STAGES
         mtp_catch_up(S, k);
         if (dflash2_) { dflash2_->commit(L().history, S, W, k); }

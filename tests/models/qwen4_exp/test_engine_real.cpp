@@ -1207,6 +1207,70 @@ int ngram_flag_wait_matches_split(const std::string& artifact, const std::vector
                                [] { return Program::process_ngram_flag_rounds(); }});
 }
 
+// mtp_repeat_matches (--mtp-repeat N): N Engines of the same options, one after another, each a cold Engine whose
+// first request is the same prompt: the greedy ids and the MTP rounds, drafts and acceptances must be the same every
+// time (the speculation is deterministic: its statistics are a function of the prompt). --expert-cache-mib M and
+// --mtp K as in --cpu-verify-misses-exact; --generate N.
+int mtp_repeat_matches(const std::string& artifact, const std::vector<std::string>& args) {
+    std::uint32_t runs = 0, tokens = 128, mtp = 3, max_context = 8192;
+    std::optional<std::uint64_t> cache_bytes;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--expert-cache-mib" && i + 1 < args.size()) {
+            cache_bytes = static_cast<std::uint64_t>(std::stoull(args[++i])) << 20;
+        } else if (a == "--generate" && i + 1 < args.size()) {
+            tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (a == "--mtp" && i + 1 < args.size()) {
+            mtp = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (a.find_first_not_of("0123456789") == std::string::npos && !a.empty()) {
+            runs = static_cast<std::uint32_t>(std::stoul(a));
+        } else {
+            throw std::invalid_argument("unknown option " + a + " in --mtp-repeat mode");
+        }
+    }
+    if (runs < 2) { throw std::invalid_argument("--mtp-repeat N needs N >= 2"); }
+    auto prompt = parse_tokens("@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids");
+    prompt.resize(std::min<std::size_t>(prompt.size(), 300));
+    std::vector<std::vector<TokenId>> ids;
+    std::vector<SpeculativeStats> speculation;
+    for (std::uint32_t r = 0; r < runs; ++r) {
+        const double ram_before = available_ram_gib();
+        {
+            EngineOptions options                = base_options(artifact, max_context);
+            options.flash_next.save_expert_state = false;
+            if (cache_bytes) { options.flash_next.expert_cache_bytes = cache_bytes; }
+            options.speculative.backend      = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = mtp;
+            Engine engine(options);
+            const Run run           = generate(engine, prompt, tokens);
+            const std::string label = "run " + std::to_string(r);
+            print_run(label.c_str(), run, prompt.size());
+            print_speculation(label.c_str(), run.speculative);
+            ids.push_back(run.ids);
+            speculation.push_back(run.speculative);
+        }
+        wait_for_ram(ram_before);
+    }
+    bool ok = true;
+    std::uint32_t same_as_first = 0;
+    for (std::uint32_t r = 0; r < runs; ++r) {
+        const SpeculativeStats& a = speculation[0];
+        const SpeculativeStats& b = speculation[r];
+        const bool same_stats = a.rounds == b.rounds && a.drafted_tokens == b.drafted_tokens &&
+                                a.accepted_tokens == b.accepted_tokens && a.fallback_steps == b.fallback_steps &&
+                                a.accepted_per_position == b.accepted_per_position;
+        same_as_first += same_stats ? 1 : 0;
+        ok = same(("run " + std::to_string(r)).c_str(), ids[0], ids[r]) && ok;
+        if (!same_stats) {
+            std::printf("FAIL: run %u: MTP rounds, drafts or acceptances differ from run 0\n", r);
+            ok = false;
+        }
+    }
+    std::printf("mtp repeat: %u of %u runs with run 0's MTP rounds, drafts and acceptances\n", same_as_first, runs);
+    std::printf(ok ? "qwen4_exp mtp repeat exactness passed\n" : "FAIL: qwen4_exp mtp repeat exactness\n");
+    return ok ? 0 : 1;
+}
+
 // ngram_row_cache_matches_mapped (--ngram-row-cache-exact, NINFER_NGRAM_ROW_CACHE=1): with the n-gram table mapped
 // (the test's environment sets NINFER_NGRAM_MAPPED=1, as serve.sh does), the second Engine keeps the rows of its decode
 // and verification calls in the volume's host row cache and copies them from there when a later call reads them
@@ -1730,6 +1794,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--ngram-flag-wait-exact") {
             return ngram_flag_wait_matches_split(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--mtp-repeat") {
+            return mtp_repeat_matches(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--ngram-row-cache-exact") {
             return ngram_row_cache_matches_mapped(artifact, std::vector<std::string>(args.begin() + 1, args.end()));

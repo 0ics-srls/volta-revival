@@ -239,6 +239,15 @@ ninfer_add_test_variant(ninfer_qwen4_exp_cpu_verify_misses_test
   ninfer_qwen4_exp_engine_real_test --cpu-verify-misses-exact --mtp 3 --expert-cache-mib 4096)
 set_tests_properties(ninfer_qwen4_exp_cpu_verify_misses_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact with the MTP drafter (skips otherwise): mtp_repeat_matches, the engine test's --mtp-repeat mode.
+# Six cold Engines of the same options, the same 300-token prompt: the same greedy ids and the same MTP rounds, drafts
+# and acceptances every time. Before the catch-up had its own RoPE words, the next round restaged them while the
+# catch-up's upload was still queued, so its drafter cells took the next position's RoPE when the GPU ran behind the
+# host: 1 to 4 of 6 runs drafted otherwise (the ids the same).
+ninfer_add_test_variant(ninfer_qwen4_exp_mtp_repeat_test
+  ninfer_qwen4_exp_engine_real_test --mtp-repeat 6 --mtp 3)
+set_tests_properties(ninfer_qwen4_exp_mtp_repeat_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
 # GPU, real artifact (skips otherwise): prefill_cpu_share_matches_plain, the engine test's
 # --prefill-cpu-share-exact mode. Greedy ids with --prefill-cpu-share 0.6 equal those of the GPU-only
 # prefill for a 300-token prompt (one static call: each layer hands 3 / 5 of its misses, the
