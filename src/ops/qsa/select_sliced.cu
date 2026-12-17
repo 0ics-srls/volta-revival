@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -86,9 +87,57 @@ __device__ __forceinline__ float reduce_scatter_32(float (&v)[32], int lane) {
     return v[0];
 }
 
+// One step's scores: blocks b0 .. b0 + 7 (their keys' elements lane + 32 j in key[bb][j]) against every column of the
+// tile.
+__device__ __forceinline__ void score_step(const float (&key)[kScoreStepBlocks][kLanePartials], int b0, int nc,
+                                           const int* column_blocks,
+                                           const float4 (&qs)[kScoreTileColumns][kScoreHeadSlots][32], int lane,
+                                           float scale, float* __restrict__ scores, int c0, int score_stride) {
+    for (int c = 0; c < nc; ++c) {
+        const int blocks = column_blocks[c];
+        if (b0 >= blocks) { continue; }
+        float4 q[kScoreHeadSlots];
+#pragma unroll
+        for (int h = 0; h < kScoreHeadSlots; ++h) { q[h] = qs[c][h][lane]; }
+        float v[32];
+#pragma unroll
+        for (int bb = 0; bb < kScoreStepBlocks; ++bb) {
+#pragma unroll
+            for (int h = 0; h < kScoreHeadSlots; ++h) {
+                float dot = 0.0F;
+                dot += q[h].x * key[bb][0];
+                dot += q[h].y * key[bb][1];
+                dot += q[h].z * key[bb][2];
+                dot += q[h].w * key[bb][3];
+                v[bb * kScoreHeadSlots + h] = dot;
+            }
+        }
+        const float relu  = fmaxf(reduce_scatter_32(v, lane), 0.0F);
+        const float relu1 = __shfl_down_sync(kFullMask, relu, 1);
+        const float relu2 = __shfl_down_sync(kFullMask, relu, 2);
+        const float relu3 = __shfl_down_sync(kFullMask, relu, 3);
+        const int b       = b0 + lane / kScoreHeadSlots;
+        if (lane % kScoreHeadSlots == 0 && b < blocks) {
+            float score = 0.0F;
+            score += relu;
+            score += relu1;
+            score += relu2;
+            score += relu3;
+            scores[static_cast<std::size_t>(c0 + c) * score_stride + b] = score * scale;
+        }
+    }
+}
+
+// NINFER_QSA_PARALLEL_FILTER runs the score kernel three CTAs an SM (85 registers a thread, 24 warps) instead of two
+// (89, 16 warps), on a grid of three an SM: at four columns it is bound by its dependent chains (each column's dot
+// products and the reduce-scatter's shuffles), not by DRAM, so more warps hide more of them. The same arithmetic per
+// score, whichever warp computes it.
+constexpr int kScoreCtasPerSmWide = 3;
+
 // Grid (CTAs per tile, tiles of 16 group columns). Each CTA first zeroes its share of the group's
 // selection state (histograms and arrival counters).
-__global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
+template <int CtasPerSm>
+__global__ void __launch_bounds__(kScoreThreads, CtasPerSm)
     sliced_score_kernel(const bf16* __restrict__ index_q, const bf16* __restrict__ pooled,
                     const std::int32_t* __restrict__ table, const std::int32_t* __restrict__ positions,
                     int group_begin, int group_columns, float* __restrict__ scores, int score_stride,
@@ -141,39 +190,7 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
                 for (int j = 0; j < kLanePartials; ++j) { key[bb][j] = __bfloat162float(k[lane + 32 * j]); }
             }
         }
-        for (int c = 0; c < nc; ++c) {
-            const int blocks = column_blocks[c];
-            if (b0 >= blocks) { continue; }
-            float4 q[kScoreHeadSlots];
-#pragma unroll
-            for (int h = 0; h < kScoreHeadSlots; ++h) { q[h] = qs[c][h][lane]; }
-            float v[32];
-#pragma unroll
-            for (int bb = 0; bb < kScoreStepBlocks; ++bb) {
-#pragma unroll
-                for (int h = 0; h < kScoreHeadSlots; ++h) {
-                    float dot = 0.0F;
-                    dot += q[h].x * key[bb][0];
-                    dot += q[h].y * key[bb][1];
-                    dot += q[h].z * key[bb][2];
-                    dot += q[h].w * key[bb][3];
-                    v[bb * kScoreHeadSlots + h] = dot;
-                }
-            }
-            const float relu  = fmaxf(reduce_scatter_32(v, lane), 0.0F);
-            const float relu1 = __shfl_down_sync(kFullMask, relu, 1);
-            const float relu2 = __shfl_down_sync(kFullMask, relu, 2);
-            const float relu3 = __shfl_down_sync(kFullMask, relu, 3);
-            const int b       = b0 + lane / kScoreHeadSlots;
-            if (lane % kScoreHeadSlots == 0 && b < blocks) {
-                float score = 0.0F;
-                score += relu;
-                score += relu1;
-                score += relu2;
-                score += relu3;
-                scores[static_cast<std::size_t>(c0 + c) * score_stride + b] = score * scale;
-            }
-        }
+        score_step(key, b0, nc, column_blocks, qs, lane, scale, scores, c0, score_stride);
     }
 }
 
@@ -490,6 +507,190 @@ __global__ void __launch_bounds__(kSelectThreads)
     if (threadIdx.x == 0) { counts[t] = kTopBlocks; }
 }
 
+// NINFER_QSA_PARALLEL_FILTER=1: the same selection with its filter spread over the slices. Above, the CTA of a column
+// that arrives last filters all of the column's scores alone (117,250 at 469K: 28 us of the select's 73 at four
+// columns on the RTX 4090, with the scores in L2). Here a first kernel histograms the slices (as above, without the
+// arrival), and in a second each slice CTA reads the column's histogram, finds the same threshold bin and filters its
+// own range into the column's bitmap and candidate list in global scratch; the last to arrive orders the candidates and
+// compacts. The scores are the same (the score kernel only runs more CTAs an SM: kScoreCtasPerSmWide), and the
+// selection is a function of them (exact, lower ids first), so the output is the same bit for bit. Slices begin at
+// multiples of 128 blocks, so each slice writes whole bitmap words. At 469K, four columns, RTX 4090: the select op
+// 73.4 -> 52.1 us (score kernel ~45 -> ~37, select tail 28 -> 3.0 + 9.0 in the two kernels).
+constexpr int kFilterMaxSlices   = 32;
+constexpr int kFilterSliceBlocks = 2048;
+constexpr int kFilterStateWords  = 8; // arrivals, candidates, OR of the keys (2 words), OR of their complements (2)
+
+__host__ __device__ __forceinline__ int filter_slice_begin(int n, int s, int slices) {
+    if (s >= slices) { return n; }
+    return static_cast<int>((static_cast<std::int64_t>(n) * s / slices) & ~std::int64_t{127});
+}
+
+// filter_scores over [lo, hi) with lo a multiple of 128: the bitmap words are the column's, and the candidates and
+// their count are global (the count is the column's across its slices).
+__device__ void filter_range(const float* column, int lo, int hi, int bin, unsigned* words, std::uint64_t* candidates,
+                             unsigned* count, SelectShared& sh) {
+    const int lane             = static_cast<int>(threadIdx.x) % 32;
+    unsigned long long and_key = ~0ULL, or_key = 0;
+    walk_scores(column, lo, hi, [&](int chunk, int base, float4 v, unsigned ok) {
+        const float s[4] = {v.x, v.y, v.z, v.w};
+        unsigned above = 0, inside = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if ((ok >> k) & 1U) {
+                const int b = score_bin(s[k]);
+                above |= static_cast<unsigned>(b > bin) << k;
+                inside |= static_cast<unsigned>(b == bin) << k;
+            }
+        }
+        const unsigned word = chunk_word(above, lane);
+        if ((lane & 7) == 0) { words[lo / 32 + chunk * 4 + lane / 8] = word; }
+        const int mine = __popc(inside);
+        if (__any_sync(kFullMask, mine != 0)) {
+            int inclusive = mine;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int other = __shfl_up_sync(kFullMask, inclusive, o);
+                if (lane >= o) { inclusive += other; }
+            }
+            unsigned start = 0;
+            if (lane == 31) { start = atomicAdd(count, static_cast<unsigned>(inclusive)); }
+            start    = __shfl_sync(kFullMask, start, 31);
+            int slot = static_cast<int>(start) + inclusive - mine;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if ((inside >> k) & 1U) {
+                    const std::uint64_t key = score_id_order_key(s[k], base + k);
+                    if (slot < kCandidateCapacity) { candidates[slot] = key; }
+                    ++slot;
+                    and_key &= key;
+                    or_key |= key;
+                }
+            }
+        }
+    });
+    const unsigned and_hi = masked_reduce_and(kFullMask, static_cast<unsigned>(and_key >> 32));
+    const unsigned and_lo = masked_reduce_and(kFullMask, static_cast<unsigned>(and_key));
+    const unsigned or_hi  = masked_reduce_or(kFullMask, static_cast<unsigned>(or_key >> 32));
+    const unsigned or_lo  = masked_reduce_or(kFullMask, static_cast<unsigned>(or_key));
+    if (lane == 0) {
+        atomicAnd(&sh.and_key, (static_cast<unsigned long long>(and_hi) << 32) | and_lo);
+        atomicOr(&sh.or_key, (static_cast<unsigned long long>(or_hi) << 32) | or_lo);
+    }
+}
+
+// Grid (slices, columns): each slice's score histogram added into its column's.
+__global__ void __launch_bounds__(kSelectThreads)
+    filter_histogram_kernel(const std::int32_t* __restrict__ positions, const float* __restrict__ scores,
+                            int score_stride, unsigned* __restrict__ histograms) {
+    __shared__ unsigned hist[kScoreBins];
+    const int c = static_cast<int>(blockIdx.y);
+    const int slice = static_cast<int>(blockIdx.x), slices = static_cast<int>(gridDim.x);
+    const int n = (positions[c] + 1) / kRatio;
+    if (n <= kTopBlocks) { return; }
+    for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) { hist[i] = 0; }
+    __syncthreads();
+    score_histogram(scores + static_cast<std::size_t>(c) * score_stride, filter_slice_begin(n, slice, slices),
+                    filter_slice_begin(n, slice + 1, slices), hist);
+    __syncthreads();
+    unsigned* column_hist = histograms + static_cast<std::size_t>(c) * kScoreBins;
+    for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) {
+        if (hist[i] != 0) { atomicAdd(column_hist + i, hist[i]); }
+    }
+}
+
+// Grid (slices, columns): each slice filters its range against the column's threshold bin; the last to arrive selects.
+__global__ void __launch_bounds__(kSelectThreads)
+    filter_select_kernel(const std::int32_t* __restrict__ positions, const float* __restrict__ scores, int score_stride,
+                         const unsigned* __restrict__ histograms, unsigned* __restrict__ states,
+                         unsigned* __restrict__ bitmaps, int bitmap_stride, std::uint64_t* __restrict__ candidate_lists,
+                         std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts) {
+    extern __shared__ __align__(16) unsigned char dynamic_smem[];
+    __shared__ SelectShared sh;
+    const int c = static_cast<int>(blockIdx.y);
+    const int slice = static_cast<int>(blockIdx.x), slices = static_cast<int>(gridDim.x);
+    const int n = (positions[c] + 1) / kRatio;
+    std::int32_t* out = selected + static_cast<std::size_t>(c) * kTopBlocks;
+    if (n <= kTopBlocks) {
+        if (slice == 0) {
+            for (int b = static_cast<int>(threadIdx.x); b < n; b += kSelectThreads) { out[b] = b; }
+            if (threadIdx.x == 0) { counts[c] = n; }
+        }
+        return;
+    }
+    const float* column     = scores + static_cast<std::size_t>(c) * score_stride;
+    unsigned* state         = states + static_cast<std::size_t>(c) * kFilterStateWords;
+    unsigned* words         = bitmaps + static_cast<std::size_t>(c) * bitmap_stride;
+    std::uint64_t* listed   = candidate_lists + static_cast<std::size_t>(c) * kCandidateCapacity;
+    auto* hist              = reinterpret_cast<unsigned*>(dynamic_smem);
+    const unsigned* merged  = histograms + static_cast<std::size_t>(c) * kScoreBins;
+    for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) { hist[i] = __ldcg(merged + i); }
+    if (threadIdx.x == 0) {
+        sh.and_key = ~0ULL;
+        sh.or_key  = 0;
+    }
+    __syncthreads();
+    find_score_bin(hist, kTopBlocks, sh);
+    const int bin = sh.bin, needed = kTopBlocks - sh.bin_above, in_bin = sh.bin_count;
+    filter_range(column, filter_slice_begin(n, slice, slices), filter_slice_begin(n, slice + 1, slices), bin, words,
+                 listed, state + 1, sh);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        // The complement of the AND is ORed, so the zeroed state is every column's identity.
+        if (sh.or_key != 0) { atomicOr(reinterpret_cast<unsigned long long*>(state + 2), sh.or_key); }
+        if (sh.and_key != ~0ULL) { atomicOr(reinterpret_cast<unsigned long long*>(state + 4), ~sh.and_key); }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) { sh.last = atomicAdd(state, 1U) + 1 == static_cast<unsigned>(slices); }
+    __syncthreads();
+    if (sh.last == 0) { return; }
+    __threadfence();
+
+    const std::uint64_t or_key  = __ldcg(reinterpret_cast<const unsigned long long*>(state + 2));
+    const std::uint64_t and_key = ~__ldcg(reinterpret_cast<const unsigned long long*>(state + 4));
+    const bool buffered         = in_bin <= kCandidateCapacity;
+    std::uint64_t threshold     = 0;
+    if (buffered) {
+        auto* keys = reinterpret_cast<std::uint64_t*>(dynamic_smem);
+        for (int i = static_cast<int>(threadIdx.x); i < in_bin; i += kSelectThreads) {
+            keys[i] = __ldcg(reinterpret_cast<const unsigned long long*>(listed) + i);
+        }
+        __syncthreads();
+        threshold = radix_threshold(CandidateKeys{keys, in_bin}, needed, and_key, or_key, sh);
+        for (int i = static_cast<int>(threadIdx.x); i < in_bin; i += kSelectThreads) {
+            const std::uint64_t key = keys[i];
+            if (key >= threshold) {
+                const int id = id_from_order_key(key);
+                atomicOr(words + id / 32, 1U << (id % 32));
+            }
+        }
+    } else {
+        threshold      = radix_threshold(BinKeys{column, n, bin}, needed, and_key, or_key, sh);
+        const int lane = static_cast<int>(threadIdx.x) % 32;
+        walk_scores(column, 0, n, [&](int chunk, int base, float4 v, unsigned ok) {
+            const float s[4] = {v.x, v.y, v.z, v.w};
+            unsigned chosen  = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (((ok >> k) & 1U) && score_bin(s[k]) == bin && score_id_order_key(s[k], base + k) >= threshold) {
+                    chosen |= 1U << k;
+                }
+            }
+            const unsigned word = chunk_word(chosen, lane);
+            if ((lane & 7) == 0 && word != 0) { atomicOr(words + chunk * 4 + lane / 8, word); }
+        });
+    }
+    __syncthreads();
+    // The bitmap into shared memory in one coalesced pass (compacting from L2 directly reads each word twice, at the
+    // latency of a dependent load: 1.6 us slower at 469K).
+    const int nwords = (n + 31) / 32;
+    auto* local      = reinterpret_cast<unsigned*>(dynamic_smem);
+    for (int i = static_cast<int>(threadIdx.x); i < nwords; i += kSelectThreads) { local[i] = __ldcg(words + i); }
+    __syncthreads();
+    compact_words(local, nwords, 0, out, sh);
+    if (threadIdx.x == 0) { counts[c] = kTopBlocks; }
+}
+
 int ceil_div(std::int64_t a, std::int64_t b) { return static_cast<int>((a + b - 1) / b); }
 
 std::int32_t sliced_score_stride(QsaExecutionEnvelope envelope) {
@@ -503,13 +704,43 @@ std::size_t scores_bytes(QsaExecutionEnvelope envelope, std::int32_t columns) {
                     static_cast<std::size_t>(sliced_score_stride(envelope)));
 }
 
+// NINFER_QSA_PARALLEL_FILTER: its column bitmap stride (whole 128-block chunks of the envelope's blocks, 4 words each)
+// and its scratch after the scores: histograms and states (cleared by the score kernel), bitmaps, candidate lists.
+std::int32_t filter_bitmap_stride(QsaExecutionEnvelope envelope) {
+    return 4 * ceil_div(static_cast<std::int64_t>(envelope.max_visible_keys / kRatio) + 1, 128);
+}
+
+std::size_t filter_cleared_words(std::int32_t columns) {
+    return static_cast<std::size_t>(columns) * (kScoreBins + kFilterStateWords);
+}
+
+std::atomic<int> parallel_filter_forced{-1};
+
 } // namespace
+
+bool qsa_parallel_filter() {
+    const int forced = parallel_filter_forced.load(std::memory_order_relaxed);
+    if (forced >= 0) { return forced == 1; }
+    static const bool requested = [] {
+        const char* value = std::getenv("NINFER_QSA_PARALLEL_FILTER");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return requested;
+}
+
+void qsa_parallel_filter_force(int value) { parallel_filter_forced.store(value, std::memory_order_relaxed); }
 
 bool qsa_sliced_select(std::int32_t tokens, QsaExecutionEnvelope envelope) {
     return tokens <= kQsaSlicedSelectMaxColumns && envelope.max_visible_keys >= kQsaSlicedSelectMinEnvelope;
 }
 
 std::size_t qsa_sliced_select_scratch_bytes(QsaExecutionEnvelope envelope, std::int32_t columns) {
+    if (qsa_parallel_filter()) {
+        const auto c = static_cast<std::size_t>(columns);
+        return scores_bytes(envelope, columns) + align256(sizeof(std::uint32_t) * filter_cleared_words(columns)) +
+               align256(sizeof(std::uint32_t) * c * static_cast<std::size_t>(filter_bitmap_stride(envelope))) +
+               align256(sizeof(std::uint64_t) * c * kCandidateCapacity);
+    }
     // Scores, then each column's histogram and one arrival counter.
     return scores_bytes(envelope, columns) +
            align256(sizeof(std::uint32_t) * static_cast<std::size_t>(columns) * (kScoreBins + 1));
@@ -520,6 +751,7 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, co
                               void* scratch, Tensor& selected, Tensor& counts, DeviceExecutionView execution) {
     const std::int32_t stride     = sliced_score_stride(envelope);
     const std::int32_t max_blocks = static_cast<std::int32_t>(envelope.max_visible_keys) / kRatio;
+    const bool parallel_filter    = qsa_parallel_filter();
     auto* scores     = static_cast<float*>(scratch);
     auto* histograms = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(scratch) +
                                                         scores_bytes(envelope, columns));
@@ -530,18 +762,52 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, co
     const auto* pooled = static_cast<const bf16*>(pooled_pages.data);
     const auto* table  = static_cast<const std::int32_t*>(block_table.data);
     const auto* pos    = static_cast<const std::int32_t*>(positions.data);
-    // The score CTAs clear the histograms and arrival counters the select kernel accumulates into.
-    const int clear_words = columns * (kScoreBins + 1);
+    // The score CTAs clear the histograms and arrival counters (or states) the select kernels accumulate into.
+    const int clear_words = parallel_filter ? static_cast<int>(filter_cleared_words(columns)) : columns * (kScoreBins + 1);
     const int max_steps   = ceil_div(max_blocks + 1, kScoreStepBlocks);
-    const int ctas = std::clamp(ceil_div(std::int64_t{kScoreCtasPerSm} * sms, tiles), 1,
-                                std::max(1, ceil_div(max_steps, kScoreWarps)));
+    const int per_sm = parallel_filter ? kScoreCtasPerSmWide : kScoreCtasPerSm;
+    const int ctas   = std::clamp(ceil_div(std::int64_t{per_sm} * sms, tiles), 1,
+                                  std::max(1, ceil_div(max_steps, kScoreWarps)));
     static const bool skip_dense_clear = [] {
         const char* value = std::getenv("NINFER_QSA_SKIP_DENSE_HIST");
         return value && std::string_view(value) == "1";
     }();
-    sliced_score_kernel<<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
-        index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear);
+    if (parallel_filter) {
+        sliced_score_kernel<kScoreCtasPerSmWide><<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
+            index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear);
+    } else {
+        sliced_score_kernel<kScoreCtasPerSm><<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
+            index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear);
+    }
     check_launch("sliced block scores");
+    if (parallel_filter) {
+        auto* states = arrivals; // the column states follow the histograms in the cleared region
+        auto* bitmaps = reinterpret_cast<std::uint32_t*>(
+            reinterpret_cast<unsigned char*>(histograms) + align256(sizeof(std::uint32_t) * filter_cleared_words(columns)));
+        const std::int32_t bitmap_stride = filter_bitmap_stride(envelope);
+        auto* lists = reinterpret_cast<std::uint64_t*>(
+            reinterpret_cast<unsigned char*>(bitmaps) +
+            align256(sizeof(std::uint32_t) * static_cast<std::size_t>(columns) * static_cast<std::size_t>(bitmap_stride)));
+        const int slices = std::clamp(std::min(ceil_div(max_blocks, kFilterSliceBlocks), ceil_div(std::int64_t{8} * sms, columns)),
+                                      1, kFilterMaxSlices);
+        filter_histogram_kernel<<<dim3(slices, columns), kSelectThreads, 0, execution.stream>>>(pos, scores, stride,
+                                                                                              histograms);
+        check_launch("filter histogram");
+        // Shared: the histogram, then the candidates, then the bitmap words (one at a time).
+        const std::size_t filter_smem = std::max({sizeof(unsigned) * kScoreBins, kCandidateBytes,
+                                                  sizeof(unsigned) * static_cast<std::size_t>(ceil_div(max_blocks + 1, 32))});
+        if (filter_smem > 48 * 1024) {
+            if (cudaFuncSetAttribute(filter_select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(filter_smem)) != cudaSuccess) {
+                throw std::runtime_error("qsa select: cannot reserve filter shared memory");
+            }
+        }
+        filter_select_kernel<<<dim3(slices, columns), kSelectThreads, filter_smem, execution.stream>>>(
+            pos, scores, stride, histograms, states, bitmaps, bitmap_stride, lists,
+            static_cast<std::int32_t*>(selected.data), static_cast<std::int32_t*>(counts.data));
+        check_launch("filter select");
+        return;
+    }
     const std::size_t smem =
         kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_blocks + 1, 128));
     if (smem > 48 * 1024) {

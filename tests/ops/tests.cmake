@@ -276,6 +276,11 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   set_tests_properties(ninfer_qsa_tensor_cores_test PROPERTIES
     ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
 endif()
+# The same cases with NINFER_QSA_PARALLEL_FILTER=1: the sliced selection route (up to 16 columns over more than 32K
+# keys) filtering in every slice CTA (select_sliced.cu).
+ninfer_add_test_variant(ninfer_qsa_parallel_filter_test ninfer_qsa_test)
+set_tests_properties(ninfer_qsa_parallel_filter_test PROPERTIES
+  ENVIRONMENT "NINFER_QSA_PARALLEL_FILTER=1" SKIP_RETURN_CODE 77)
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.
 ninfer_add_op_test(ninfer_attention_key_mass_test

@@ -76,6 +76,13 @@ inline constexpr std::uint32_t kQsaSlicedSelectMinEnvelope = 32769;
 
 [[nodiscard]] bool qsa_sliced_select(std::int32_t tokens, QsaExecutionEnvelope envelope);
 
+// NINFER_QSA_PARALLEL_FILTER=1 (off by default): the sliced route filters each column's scores in all of its slice
+// CTAs instead of the one that arrives last (select_sliced.cu); the same selection bit for bit, a little more scratch.
+// The scratch query and the launch read it alike. qsa_parallel_filter_force(0 or 1) overrides the environment for
+// tests comparing the two in one process (-1 restores it); call it between calls, not during one.
+[[nodiscard]] bool qsa_parallel_filter();
+void qsa_parallel_filter_force(int value);
+
 // Tiled route: score row stride (floats), complete blocks rounded up to the score tile.
 [[nodiscard]] std::int32_t qsa_score_stride(QsaExecutionEnvelope envelope);
 
