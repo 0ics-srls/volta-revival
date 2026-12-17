@@ -43,6 +43,7 @@
 // with no host work between the request and the answer.
 //
 // Version 10 adds ninfer_peer_narrow_profile: the narrow calls' stream split into its stages (NINFER_PEER_NARROW_PROFILE).
+// Version 11 splits its experts stage into gate/up and down: five sums instead of four.
 //
 // Every function returns 0 when it succeeded. ninfer_peer_error gives the text of the last failure of a peer, or,
 // with a null peer, of the calling thread's last failed ninfer_peer_open. A peer is used by one thread at a time.
@@ -60,7 +61,7 @@
 extern "C" {
 #endif
 
-#define NINFER_PEER_ABI_VERSION 10U
+#define NINFER_PEER_ABI_VERSION 11U
 // Columns of one job (offloaded_moe::kMaxColumns): a wider job takes several jobs of the same expert.
 #define NINFER_PEER_JOB_COLUMNS 8
 // Routed experts per column of a wide call, at most (ops::moe_route's top_k bound).
@@ -187,12 +188,13 @@ NINFER_PEER_API int ninfer_peer_primary(NinferPeer* peer, const int32_t* table, 
 // far are written where the pointers are not null. Not while a call runs on another thread.
 NINFER_PEER_API int ninfer_peer_narrow_timing(NinferPeer* peer, int enable, uint64_t* host_ns, uint64_t* device_ns);
 
-// Version 10: with NINFER_PEER_NARROW_PROFILE=1 in the environment when the peer opened, each narrow call's stream is
-// split by timing events into four stages, summed since the open (nanoseconds, on the peer's clock): ns[0] before (from
-// the call's entry to its first launch: the stream idle while the host builds the call), ns[1] input (x read across
-// the link from the caller's mapped memory, and the control), ns[2] experts (the expert kernels, on the peer's own
-// memory), ns[3] scatter (y written across the link). *calls counts the calls profiled; without the variable it stays
-// 0. Host counters: it calls no CUDA function. An armed answer's stages start at its take (ns[0] adds nothing).
+// Version 10 (five stages from version 11): with NINFER_PEER_NARROW_PROFILE=1 in the environment when the peer opened,
+// each narrow call's stream is split by timing events into stages, summed since the open (nanoseconds, on the peer's
+// clock): ns[0] before (from the call's entry to its first launch: the stream idle while the host builds the call),
+// ns[1] input (x read across the link from the caller's mapped memory, and the control), ns[2] gate/up and ns[3] down
+// (the expert kernels, on the peer's own memory), ns[4] scatter (y written across the link). *calls counts the calls
+// profiled; without the variable it stays 0. Host counters: it calls no CUDA function. An armed answer's stages start
+// at its take (ns[0] adds nothing).
 NINFER_PEER_API int ninfer_peer_narrow_profile(const NinferPeer* peer, uint64_t* calls, uint64_t* ns);
 
 // Version 9: the caller's narrow channel, as the primary uses it (offloaded_moe::MissRequest and its buffers). Every

@@ -8391,13 +8391,14 @@ private:
                     const std::uint64_t profiled = now.profile_calls - then.profile_calls;
                     if (profiled != 0) {
                         std::snprintf(split, sizeof(split),
-                                      "; peer stream a call (%llu profiled): before %.1f us, input %.1f us, experts %.1f "
-                                      "us, scatter %.1f us",
+                                      "; peer stream a call (%llu profiled): before %.1f us, input %.1f us, gate/up %.1f "
+                                      "us, down %.1f us, scatter %.1f us",
                                       static_cast<unsigned long long>(profiled),
                                       per(now.profile_ns[0] - then.profile_ns[0], profiled),
                                       per(now.profile_ns[1] - then.profile_ns[1], profiled),
                                       per(now.profile_ns[2] - then.profile_ns[2], profiled),
-                                      per(now.profile_ns[3] - then.profile_ns[3], profiled));
+                                      per(now.profile_ns[3] - then.profile_ns[3], profiled),
+                                      per(now.profile_ns[4] - then.profile_ns[4], profiled));
                         shape += split;
                     }
                     const std::size_t at = std::strlen(line);

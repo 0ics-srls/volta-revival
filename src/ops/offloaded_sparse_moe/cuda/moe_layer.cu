@@ -1462,6 +1462,10 @@ void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpert
     require(false, "unsupported down format");
 }
 
+// moe_experts_narrow's `gate_up_done` for the calling thread while it launches: recorded between a pass's gate/up and
+// down kernels (launch_pass_nc), null otherwise.
+thread_local cudaEvent_t t_gate_up_done = nullptr;
+
 // `registers`: GateUpVariant::Registers, which needs the precast planes (P); the down kernel is the
 // same either way.
 template <class Dm, QType F, int NC, bool P>
@@ -1496,6 +1500,9 @@ void launch_pass_nc(QType down, const bf16* x, const MoeDispatch& dispatch, cons
         gate_up_kernel<Dm, F, NC, P><<<dim3(Dm::kGateUpCtas, jobs), kThreads, gate_up_smem, stream>>>(
             x, dispatch, source, g, top_k, job_records, flags, base, h_rows, precast.q, precast.d);
         check_launch("gate/up");
+    }
+    if (t_gate_up_done != nullptr) {
+        require(cudaEventRecord(t_gate_up_done, stream) == cudaSuccess, "cudaEventRecord between gate/up and down");
     }
     launch_down_format<Dm, NC>(down, dispatch, source, g, job_records, flags, base, jobs, h_rows, outputs, stream);
 }
@@ -2699,7 +2706,7 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                         std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream,
-                        bool wait_for_cpu, MoeA8Input input, std::int32_t job_columns) {
+                        bool wait_for_cpu, MoeA8Input input, std::int32_t job_columns, cudaEvent_t gate_up_done) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
     require(job_columns >= 0, "a job's column count is negative");
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
@@ -2755,6 +2762,14 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                     std::numeric_limits<int>::max(),
                 "precast input exceeds INT_MAX groups");
     }
+    // `gate_up_done` for the passes this call launches (launch_pass_nc records it), and for none after it.
+    struct GateUpDone {
+        explicit GateUpDone(cudaEvent_t e) { t_gate_up_done = e; }
+        ~GateUpDone() { t_gate_up_done = nullptr; }
+        GateUpDone(const GateUpDone&)            = delete;
+        GateUpDone& operator=(const GateUpDone&) = delete;
+    };
+    const GateUpDone marked(gate_up_done);
     if (dsv4) {
         narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true,
                                       MoeA8Input{}, job_columns);

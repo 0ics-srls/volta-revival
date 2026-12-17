@@ -488,10 +488,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 // `job_columns`, when positive, is the most columns a job of the call has: the narrow kernels' column template (1, 4
 // or 8 columns a pass) follows it instead of x's column count, which is larger when x holds every job's columns apart
 // (the peer library's calls). The template bounds a pass, never the result: the same bits either way.
+// `gate_up_done`, when not null, is recorded on `stream` between each pass's gate/up and down kernels (profiles: the
+// peer library's NINFER_PEER_NARROW_PROFILE; a call of one pass records it once).
 void moe_experts_narrow(offloaded_moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch,
                         const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true, MoeA8Input input = {},
-                        std::int32_t job_columns = 0);
+                        std::int32_t job_columns = 0, cudaEvent_t gate_up_done = nullptr);
 
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.
@@ -718,9 +720,9 @@ public:
         std::array<std::uint64_t, kLocalColumnBuckets> local_columns_per_expert{};
         std::uint64_t plan_ns = 0, own_ns = 0, published = 0, wait_ns = 0;
         // With set_timed and NINFER_PEER_NARROW_PROFILE=1: the calls the library profiled and its stream's stages
-        // (ninfer_peer_narrow_profile: before, input across the link, experts, scatter across the link), summed.
+        // (ninfer_peer_narrow_profile: before, input across the link, gate/up, down, scatter across the link), summed.
         std::uint64_t profile_calls = 0;
-        std::array<std::uint64_t, 4> profile_ns{};
+        std::array<std::uint64_t, 5> profile_ns{};
     };
     static constexpr std::array<const char*, kLocalExpertBuckets> kLocalExpertBucketNames = {
         "0", "1", "2", "3-4", "5-8", "9-12", "13-16", "17+"};

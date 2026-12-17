@@ -244,7 +244,7 @@ struct PeerMissService::Impl {
     std::atomic<std::uint64_t> narrow_host_ns{0}, narrow_device_ns{0}; // set_timed: the library's sums
     // set_timed with NINFER_PEER_NARROW_PROFILE: the library's stage split (ninfer_peer_narrow_profile).
     std::atomic<std::uint64_t> profile_calls{0};
-    std::array<std::atomic<std::uint64_t>, 4> profile_ns{};
+    std::array<std::atomic<std::uint64_t>, 5> profile_ns{};
     std::atomic<bool> timed{false};
     // set_timed: the narrow calls' shapes (NarrowStats::Shape), counted on the service thread.
     std::array<std::atomic<std::uint64_t>, PeerMissService::kExpertBuckets> experts_per_call{};
@@ -425,7 +425,7 @@ struct PeerMissService::Impl {
             narrow_device_ns.store(device, std::memory_order_relaxed);
         }
         std::uint64_t calls = 0;
-        std::array<std::uint64_t, 4> ns{};
+        std::array<std::uint64_t, 5> ns{};
         if (library.narrow_profile(peer, &calls, ns.data()) == 0) {
             profile_calls.store(calls, std::memory_order_relaxed);
             for (std::size_t k = 0; k < ns.size(); ++k) { profile_ns[k].store(ns[k], std::memory_order_relaxed); }

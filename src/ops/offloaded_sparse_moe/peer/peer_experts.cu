@@ -606,16 +606,17 @@ private:
     // (fused_input_kernel); the gather, the precast and the control block's copy are left out.
     bool gather_once_ = false, fused_input_ = false;
     DeviceBlock x_once_, a8_;
-    // NINFER_PEER_NARROW_PROFILE=1: the narrow calls' stream split by five events (ninfer_peer_narrow_profile's stages):
+    // NINFER_PEER_NARROW_PROFILE=1: the narrow calls' stream split by six events (ninfer_peer_narrow_profile's stages):
     // before (from the call's entry to its first launch: the stream idle while the host makes the call's control),
-    // input (the control block and the gather, or the fused input: x read across the link), experts (the expert
-    // kernels: this card's memory alone), and scatter (y written across the link); summed in nanoseconds, and printed
-    // when the peer closes.
+    // input (the control block and the gather, or the fused input: x read across the link), gate/up and down (the
+    // expert kernels: this card's memory alone; events[3] is recorded between them by moe_experts_narrow), and scatter
+    // (y written across the link); summed in nanoseconds, and printed when the peer closes.
     struct NarrowProfile {
-        std::array<TimedEvent, 5> events;
-        std::array<std::uint64_t, 4> ns{};
+        std::array<TimedEvent, 6> events;
+        std::array<std::uint64_t, 5> ns{};
         std::uint64_t calls = 0;
     };
+    cudaEvent_t gate_up_done() const { return profile_ ? profile_->events[3].e : nullptr; }
     std::unique_ptr<NarrowProfile> profile_;
     // The armed entry (ninfer_peer_channel): the channel's device addresses; the frame table of every layer on the device
     // (table_, [layers][max_experts]) and its pinned copy, whose rows frame_of keeps and marks dirty, uploaded before
@@ -637,16 +638,16 @@ public:
         if (!profile_ || profile_->calls == 0) { return; }
         const double n = static_cast<double>(profile_->calls);
         std::fprintf(stderr,
-                     "peer narrow profile: %llu calls, a call: before %.1f us, control and gather %.1f us, experts %.1f us, "
-                     "scatter %.1f us\n",
+                     "peer narrow profile: %llu calls, a call: before %.1f us, control and gather %.1f us, gate/up %.1f us, "
+                     "down %.1f us, scatter %.1f us\n",
                      static_cast<unsigned long long>(profile_->calls), static_cast<double>(profile_->ns[0]) * 1e-3 / n,
                      static_cast<double>(profile_->ns[1]) * 1e-3 / n, static_cast<double>(profile_->ns[2]) * 1e-3 / n,
-                     static_cast<double>(profile_->ns[3]) * 1e-3 / n);
+                     static_cast<double>(profile_->ns[3]) * 1e-3 / n, static_cast<double>(profile_->ns[4]) * 1e-3 / n);
     }
     // ninfer_peer_narrow_profile: the calls profiled and their stages' sums (none without NINFER_PEER_NARROW_PROFILE).
     void narrow_profile(std::uint64_t* calls, std::uint64_t* ns) const {
         *calls = profile_ ? profile_->calls : 0;
-        for (std::size_t k = 0; k < 4; ++k) { ns[k] = profile_ ? profile_->ns[k] : 0; }
+        for (std::size_t k = 0; k < 5; ++k) { ns[k] = profile_ ? profile_->ns[k] : 0; }
     }
 };
 
@@ -917,6 +918,7 @@ void Peer::compute(const NinferPeerCall& call) {
         cuda_require(cudaGetLastError(), "gather of x");
     }
     profile_mark(2);
+    profile_mark(3); // moe_experts_narrow records it again between gate/up and down (a call without its pass: 0 gate/up)
 
     ops::MoeExpertSource records;
     records.format        = layer.geometry.format;
@@ -945,16 +947,16 @@ void Peer::compute(const NinferPeerCall& call) {
                                       static_cast<std::size_t>(narrow.first) * (shape_.hidden / 32)}
                 : ops::MoeA8Input{};
         ops::moe_experts_narrow(shape_, x, dispatch, records, 1, narrow.jobs, workspace_.p, out, stream_.s,
-                                /*wait_for_cpu=*/true, cast, narrow_fit_ ? narrow.widest : 0);
+                                /*wait_for_cpu=*/true, cast, narrow_fit_ ? narrow.widest : 0, gate_up_done());
     }
-    profile_mark(3);
+    profile_mark(4);
 
     // The target plane: with fused_input_ read where the host wrote it (it was not copied).
     copy_columns_kernel<<<entries, kCopyThreads, 0, stream_.s>>>(
         static_cast<const uint4*>(outputs_.p), nullptr, static_cast<uint4*>(y_mapped),
         fused_input_ ? control_mapped + control_.target_column / 4 : device_words(control_.target_column), words);
     cuda_require(cudaGetLastError(), "scatter of y");
-    profile_mark(4);
+    profile_mark(5);
     if (narrow_timed_) {
         cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord");
         narrow_host_ns_ += static_cast<std::uint64_t>(
@@ -1080,6 +1082,7 @@ const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
         ControlRanges{{0, 0}, {0, 0}}, 0, &plan->entries);
     cuda_require(cudaGetLastError(), "armed input");
     profile_mark(2);
+    profile_mark(3); // recorded again between gate/up and down, as in compute
     const LayerState& layer = layers_.front();
     ops::MoeExpertSource records;
     records.format        = layer.geometry.format;
@@ -1093,13 +1096,13 @@ const volatile std::uint64_t* Peer::arm(std::uint32_t seen) {
     const Tensor x(x_.p, DType::BF16, {shape_.hidden, armed_entries_});
     Tensor out(outputs_.p, DType::BF16, {shape_.hidden, armed_entries_});
     ops::moe_experts_narrow(shape_, x, dispatch, records, 1, armed_jobs_, workspace_.p, out, stream_.s,
-                            /*wait_for_cpu=*/true, ops::MoeA8Input{codes, scales}, kJobColumns);
-    profile_mark(3);
+                            /*wait_for_cpu=*/true, ops::MoeA8Input{codes, scales}, kJobColumns, gate_up_done());
+    profile_mark(4);
     armed_answer_kernel<<<armed_entries_, kCopyThreads, 0, stream_.s>>>(
         static_cast<const uint4*>(outputs_.p), words + control_.target_column / 4, channel_.y, shape_.hidden / 8, plan,
         channel_.done, state);
     cuda_require(cudaGetLastError(), "armed answer");
-    profile_mark(4);
+    profile_mark(5);
     if (armed_timed_) { cuda_require(cudaEventRecord((*narrow_events_)[1].e, stream_.s), "cudaEventRecord"); }
     armed_ = true;
     return reinterpret_cast<const volatile std::uint64_t*>(block + kArmedState);

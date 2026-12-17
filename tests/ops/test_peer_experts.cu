@@ -243,8 +243,10 @@ struct DrawnCall {
     std::vector<std::int32_t> expert, ncols;
     std::vector<std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS>> column;
 };
+// `long_context`: the calls at 469k (run 20261217-0037: 12.41 entries and 3.60 x columns a call, ~1.66 columns an
+// expert): one expert more 7 times in 10 (7.5 experts a call), and a round of 4 tokens 6 times in 10.
 constexpr int kDrawn = 400;
-std::vector<DrawnCall> drawn_calls(double& experts_sum, double& entries_sum) {
+std::vector<DrawnCall> drawn_calls(double& experts_sum, double& entries_sum, bool long_context = false) {
     constexpr std::array<std::pair<int, int>, 8> kExpertRange = {{{1, 1}, {2, 2}, {3, 4}, {5, 8}, {9, 12}, {13, 16}, {17, 32}, {32, 32}}};
     constexpr std::array<std::pair<int, int>, 5> kColumnRange = {{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 8}}};
     std::mt19937 draw(11);
@@ -254,14 +256,16 @@ std::vector<DrawnCall> drawn_calls(double& experts_sum, double& entries_sum) {
     experts_sum = entries_sum = 0.0;
     for (DrawnCall& d : drawn) {
         const auto [elo, ehi] = kExpertRange[static_cast<std::size_t>(experts_bucket(draw))];
-        const int experts     = std::uniform_int_distribution<int>(elo, ehi)(draw);
+        int experts           = std::uniform_int_distribution<int>(elo, ehi)(draw);
+        if (long_context && experts < kBenchExperts && std::uniform_int_distribution<int>(0, 9)(draw) < 7) { ++experts; }
         int widest = 0;
         for (int e = 0; e < experts; ++e) {
             const auto [clo, chi] = kColumnRange[static_cast<std::size_t>(columns_bucket(draw))];
             d.ncols.push_back(std::uniform_int_distribution<int>(clo, chi)(draw));
             widest = std::max(widest, d.ncols.back());
         }
-        const int tokens = std::max(std::uniform_int_distribution<int>(0, 9)(draw) < 7 ? 3 : 4, widest);
+        const int three = long_context ? 4 : 7; // rounds of 3 tokens in 10
+        const int tokens = std::max(std::uniform_int_distribution<int>(0, 9)(draw) < three ? 3 : 4, widest);
         for (int e = 0; e < experts; ++e) {
             const int start = std::uniform_int_distribution<int>(0, tokens - 1)(draw);
             std::array<std::int32_t, NINFER_PEER_JOB_COLUMNS> c{};
@@ -296,9 +300,9 @@ std::uint64_t digest_of(const std::uint16_t* y, const std::vector<std::int32_t>&
 // over the expert counts at each width splits the stream's time into a fixed part and a part per expert. Last, 400 calls
 // drawn from the server's histograms, whose call-weighted mean is the figure to set against the server's. The
 // library's narrow switches (NINFER_PEER_NARROW_FIT, NINFER_PEER_NARROW_REGISTERS, NINFER_PEER_GATHER_ONCE,
-// NINFER_PEER_FUSED_INPUT, read when a peer opens) run the same calls, and every call's outputs must equal those of the
-// run without them, bit for bit; after each set, the drawn calls once more with the library's stage split
-// (NINFER_PEER_NARROW_PROFILE).
+// NINFER_PEER_FUSED_INPUT, read when a peer opens) run the same calls, and every call's
+// outputs must equal those of the run without them, bit for bit; after each set, the calls at 469k with the library's
+// stage split (NINFER_PEER_NARROW_PROFILE).
 int bench(const Library& library) {
     // The switches, read when a peer opens; each line adds to the one before (the steps of the narrow call's cut).
     constexpr std::array<const char*, 5> kSwitches = {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_NARROW_REGISTERS",
@@ -783,7 +787,8 @@ void bench_variant(const Library& library, BenchReference& reference, bool profi
     };
     constexpr int kPasses = 5;
     double experts_sum = 0.0, entries_sum = 0.0;
-    const std::vector<DrawnCall> draws = drawn_calls(experts_sum, entries_sum);
+    // The profiled pass takes the calls at 469k (the long context's share of experts and tokens).
+    const std::vector<DrawnCall> draws = drawn_calls(experts_sum, entries_sum, profiled);
     std::vector<Drawn> drawn(draws.size());
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const DrawnCall& c = draws[i];
@@ -817,9 +822,10 @@ void bench_variant(const Library& library, BenchReference& reference, bool profi
     const double wall  = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / calls;
     check(library.narrow_timing(peer, 1, &host1, &device1) == 0, "ninfer_peer_narrow_timing failed");
     const double mean_experts = experts_sum / kDrawn;
-    std::printf("bench: the server's calls, %d drawn (%.2f experts a call, %.2f columns an expert): V100 stream %.1f us a "
+    std::printf("bench: the server's calls%s, %d drawn (%.2f experts a call, %.2f columns an expert): V100 stream %.1f us a "
                 "call, host %.1f us, call %.1f us; floor %.1f us\n",
-                kDrawn, mean_experts, entries_sum / experts_sum, static_cast<double>(device1 - device0) * 1e-3 / calls,
+                profiled ? " at 469k (profiled)" : "", kDrawn, mean_experts, entries_sum / experts_sum,
+                static_cast<double>(device1 - device0) * 1e-3 / calls,
                 static_cast<double>(host1 - host0) * 1e-3 / calls, wall,
                 static_cast<double>(bytes) * mean_experts / 900e9 * 1e6);
     check(library.close(peer) == 0, std::string("ninfer_peer_close: ") + library.error(nullptr));
