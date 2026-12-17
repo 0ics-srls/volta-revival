@@ -269,30 +269,41 @@ void verification_case(const std::string& artifact, const std::string& library) 
     same_sitting("CPU miss service", reference,
                  "peer with NINFER_PEER_NARROW_FIT, NINFER_PEER_FUSED_INPUT and NINFER_PEER_ARMED", sit(peer, prompts));
     // serve.sh's mixer and routing options (--hc-int8, --moe-fused-route, moe-precast-input, shared-expert-stream),
-    // then with NINFER_L2_PREFETCH_NEXT=1: while a layer waits for the peer the next layer's mixers and router are read
-    // into L2 on a side stream, and nothing they compute changes.
+    // then with NINFER_L2_PREFETCH_NEXT=1 and =2 (joined after the layer's combine, or at the next layer's fork):
+    // while a layer waits for the peer the next layer's mixers and router are read into L2 on a side stream, and
+    // nothing they compute changes.
     EngineOptions served                     = peer;
     served.flash_next.hc_int8                = true;
     served.flash_next.moe_fused_route        = true;
     served.flash_next.moe_precast_input      = true;
     served.flash_next.shared_expert_stream   = true;
+    std::puts("-- sitting: peer with serve.sh's mixer options");
     const Sitting served_reference           = sit(served, prompts);
-    const ScopedEnv prefetch("NINFER_L2_PREFETCH_NEXT", "1");
-    const std::uint64_t before = Forward::process_prefetches();
-    const Sitting prefetched   = sit(served, prompts);
-    const std::uint64_t made   = Forward::process_prefetches() - before;
-    same_sitting("peer with serve.sh's mixer options", served_reference, "the same with NINFER_L2_PREFETCH_NEXT",
-                 prefetched, /*reference_peer=*/true);
     // The forward prefetches only on a primary whose L2 holds a layer's weights (32 MiB or more: the RTX 4090's 72, not
     // the V100's 6).
     int l2 = 0;
     if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, 0) != cudaSuccess) { throw std::runtime_error("L2 size"); }
-    std::printf("the same with NINFER_L2_PREFETCH_NEXT: %llu prefetches (L2 %d MiB)\n",
-                static_cast<unsigned long long>(made), l2 >> 20);
-    if (l2 >= (32 << 20)) {
-        expect(made > 0, "the same with NINFER_L2_PREFETCH_NEXT: the layers waiting for the peer prefetched the next");
-    } else {
-        expect(made == 0, "the same with NINFER_L2_PREFETCH_NEXT: no prefetch on a primary whose L2 holds no layer");
+    for (const char* mode : {"1", "2"}) {
+        const ScopedEnv prefetch("NINFER_L2_PREFETCH_NEXT", mode);
+        const std::string name     = std::string("the same with NINFER_L2_PREFETCH_NEXT=") + mode;
+        std::printf("-- sitting: %s\n", name.c_str());
+        const std::uint64_t before = Forward::process_prefetches();
+        Sitting prefetched;
+        try {
+            prefetched = sit(served, prompts);
+        } catch (const std::exception& error) { // the other mode still runs
+            expect(false, name + ": " + error.what());
+            continue;
+        }
+        const std::uint64_t made   = Forward::process_prefetches() - before;
+        same_sitting("peer with serve.sh's mixer options", served_reference, name.c_str(), prefetched,
+                     /*reference_peer=*/true);
+        std::printf("%s: %llu prefetches (L2 %d MiB)\n", name.c_str(), static_cast<unsigned long long>(made), l2 >> 20);
+        if (l2 >= (32 << 20)) {
+            expect(made > 0, name + ": the layers waiting for the peer prefetched the next");
+        } else {
+            expect(made == 0, name + ": no prefetch on a primary whose L2 holds no layer");
+        }
     }
 }
 

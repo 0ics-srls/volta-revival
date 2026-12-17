@@ -998,10 +998,17 @@ private:
     // prefetch). Measured in ninfer_hc_route_decode_bench_test's model of a layer's surroundings on the RTX 4090: the
     // whole round 0.32-0.36 ms faster when the peer's answer comes 40 us after the experts, even (0.02) when it comes
     // after 5. Reads only: the same results bit for bit.
+    // NINFER_L2_PREFETCH_NEXT=2 joins the prefetch later: not after the layer's combine (where, when the wait was
+    // shorter than the prefetch, the device stream stalled for it, a stall the decode clock bills to the next layer's
+    // PLE or mix) but where the next layer forks its own, or after the call's last layer.
     std::unique_ptr<SideStream> prefetch_;
+    int prefetch_mode_ = 0; // NINFER_L2_PREFETCH_NEXT's value when prefetch_ is set, else 0
+    std::optional<SideFork> prefetch_open_; // mode 2: the fork not joined yet
     // The read of layer + 1's weights on prefetch_'s stream (moe_finish forks it before the wait and joins it after the
-    // combine, so a captured call never ends with it open).
+    // combine, or in mode 2 prefetch_close does, so a captured call never ends with it open).
     void prefetch_next(std::uint32_t layer);
+    // Mode 2: joins the open fork, if any (before the next fork, and after every loop over a call's layers).
+    void prefetch_close();
 
 public:
     // The prefetches every Forward of the process has enqueued (NINFER_L2_PREFETCH_NEXT), for tests.

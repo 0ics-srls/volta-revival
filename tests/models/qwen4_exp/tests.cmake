@@ -314,9 +314,9 @@ set_tests_properties(ninfer_qwen4_exp_lora_real_test PROPERTIES SKIP_RETURN_CODE
 # CPU miss service and with the peer, then plain decode rounds on the primary alone and with the peer under
 # NINFER_PEER_DECODE=1 (one request, then two at once): the same greedy ids and, round by round, the same logits bit
 # for bit, the peer serving experts in each case. The verifications also run with serve.sh's mixer options
-# (--hc-int8 and the rest) without and with NINFER_L2_PREFETCH_NEXT=1, bit for bit. NINFER_TEST_PEER_LIBRARY names
-# the peer library of the other architecture's build (device 1's). Without NINFER_TEST_QWEN4EXP_ARTIFACT it checks the peer service's refusals and
-# ends as skipped; with the artifact, a missing library or second GPU fails it.
+# (--hc-int8 and the rest) without and with NINFER_L2_PREFETCH_NEXT=1 and =2, bit for bit. NINFER_TEST_PEER_LIBRARY
+# names the peer library of the other architecture's build (device 1's). Without NINFER_TEST_QWEN4EXP_ARTIFACT it
+# checks the peer service's refusals and ends as skipped; with the artifact, a missing library or second GPU fails it.
 ninfer_add_test(ninfer_peer_qwen4_forward_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_forward_real.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_ops ninfer_core)

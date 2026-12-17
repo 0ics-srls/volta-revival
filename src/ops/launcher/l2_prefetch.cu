@@ -63,4 +63,10 @@ void l2_prefetch(std::span<const L2PrefetchRange> ranges, int ctas, cudaStream_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+void l2_prefetch_prepare(cudaStream_t stream) {
+    l2_prefetch_kernel<<<1, kThreads, 0, stream>>>(Ranges{}); // no words: returns at once
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 } // namespace ninfer::ops

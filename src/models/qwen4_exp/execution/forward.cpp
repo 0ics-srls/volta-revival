@@ -57,10 +57,12 @@ std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 // Layers with routed experts: every layer of a routed model, none of a dense one.
 std::size_t routed_layers(const TextConfig& c) { return c.moe ? c.num_hidden_layers : 0; }
 
-// NINFER_L2_PREFETCH_NEXT=1 (Forward::prefetch_), read when a Forward is built.
-bool l2_prefetch_next_requested() {
+// NINFER_L2_PREFETCH_NEXT (Forward::prefetch_), read when a Forward is built: 1 or 2 (when the prefetch joins), else 0.
+int l2_prefetch_next_mode() {
     const char* value = std::getenv("NINFER_L2_PREFETCH_NEXT");
-    return value != nullptr && std::string(value) == "1";
+    if (value == nullptr) { return 0; }
+    const std::string mode(value);
+    return mode == "1" ? 1 : mode == "2" ? 2 : 0;
 }
 
 // Forward::process_prefetches.
@@ -368,8 +370,12 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
     lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
-    if (l2_prefetch_next_requested() && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
-        prefetch_ = std::make_unique<SideStream>(/*greatest=*/false);
+    if (const int mode = l2_prefetch_next_mode();
+        mode != 0 && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
+        prefetch_      = std::make_unique<SideStream>(/*greatest=*/false);
+        prefetch_mode_ = mode;
+        // Its kernel loaded now, not at its first launch beside a wait for the peer (l2_prefetch_prepare).
+        ops::l2_prefetch_prepare(prefetch_->stream);
     }
     if (state_.gdn_conv.size() != config_.gdn_layers || state_.gdn_recurrent.size() != config_.gdn_layers ||
         (config_.ple && (state_.ple_slot.dtype != DType::I32 || state_.ple_slot.numel() != 1)) ||
@@ -406,8 +412,12 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
     lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
-    if (l2_prefetch_next_requested() && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
-        prefetch_ = std::make_unique<SideStream>(/*greatest=*/false);
+    if (const int mode = l2_prefetch_next_mode();
+        mode != 0 && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
+        prefetch_      = std::make_unique<SideStream>(/*greatest=*/false);
+        prefetch_mode_ = mode;
+        // Its kernel loaded now, not at its first launch beside a wait for the peer (l2_prefetch_prepare).
+        ops::l2_prefetch_prepare(prefetch_->stream);
     }
     if (mtp.has_value() != parameters_.mtp.has_value()) {
         throw std::invalid_argument("Qwen4Exp forward: the MTP drafter's parameters and state go together");
@@ -1056,6 +1066,7 @@ void Forward::layers(std::uint32_t begin, std::uint32_t end, const ForwardBatch&
             throw std::runtime_error("qwen4_exp/layers/" + std::to_string(l) + ": " + error.what());
         }
     }
+    prefetch_close();
 }
 
 void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& logits, const ForwardTap* tap) {
@@ -1963,14 +1974,27 @@ void Forward::prefetch_next(std::uint32_t layer) {
 
 std::uint64_t Forward::process_prefetches() noexcept { return prefetches_enqueued.load(std::memory_order_relaxed); }
 
+void Forward::prefetch_close() {
+    if (!prefetch_open_) { return; }
+    prefetch_open_->join();
+    prefetch_open_.reset();
+}
+
 Tensor Forward::moe_finish(MoePending& pending) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = pending.x.ne[1], H = dim(config_.hidden_size), K = pending.top_k;
-    // NINFER_L2_PREFETCH_NEXT: while this layer waits for its misses, the next layer's mixers and router into L2.
+    // NINFER_L2_PREFETCH_NEXT: while this layer waits for its misses, the next layer's mixers and router into L2. The
+    // fork is recorded here, after this layer's own experts and the shared expert's join on the stream, so the read
+    // starts once they are done (mode 1 joins it after the combine; mode 2 at the next fork, or after the loop). The
+    // read is enqueued after the wait kernel: a kernel enqueued after a full-grid kernel of another stream starts only
+    // once that one ends (measured: a 40 us wait took 53 us enqueued after the 13 us read, 42 us before it).
     std::optional<SideFork> prefetch;
+    bool prefetch_pending = false;
     if (prefetch_ != nullptr && (pending.cpu || pending.peer_leg) && T <= ops::kHcInt8MaxColumns) {
-        prefetch.emplace(*prefetch_, s);
-        prefetch_next(pending.layer);
+        prefetch_close();
+        std::optional<SideFork>& fork = prefetch_mode_ == 2 ? prefetch_open_ : prefetch;
+        fork.emplace(*prefetch_, s);
+        prefetch_pending = true;
     }
     // The CPU's outputs, before the combine reads them (the experts' workspace is still reserved: it
     // was allocated before the shared expert's tensors and the scope ends with the layer).
@@ -1979,6 +2003,8 @@ Tensor Forward::moe_finish(MoePending& pending) {
                                   pending.expert_ws.data, pending.outputs, s);
         stage_mark(PeerStage::PeerWait);
     }
+    // The peer leg's wait is this thread's: the read goes ahead of it.
+    if (prefetch_pending) { prefetch_next(pending.layer); }
     // The peer's sums: this thread waits for the peer (the device has the layer's work queued meanwhile), then the
     // stream waits for their copy into the exchange and places them in the outputs.
     if (pending.peer_leg) {
@@ -2048,6 +2074,7 @@ void Forward::run_rows_front(const ForwardRowsBatch& batch) {
             throw std::runtime_error("qwen4_exp/rows/layers/" + std::to_string(l) + ": " + error.what());
         }
     }
+    prefetch_close();
 }
 
 void Forward::run_rows_back(const ForwardRowsBatch& batch, Tensor& logits) {
@@ -2064,6 +2091,7 @@ void Forward::run_rows_back(const ForwardRowsBatch& batch, Tensor& logits) {
             throw std::runtime_error("qwen4_exp/rows/layers/" + std::to_string(l) + ": " + error.what());
         }
     }
+    prefetch_close();
     if (batch.residual_out.data != nullptr) {
         if (batch.residual_out.bytes() != residual_.bytes()) {
             throw std::invalid_argument("Qwen4Exp forward: residual_out must be BF16 [S*H, B]");
@@ -2283,6 +2311,7 @@ void Forward::run_rows_verify_front(const ForwardRowsVerifyBatch& batch) {
             throw std::runtime_error("qwen4_exp/rows_verify/layers/" + std::to_string(l) + ": " + error.what());
         }
     }
+    prefetch_close();
 }
 
 void Forward::run_rows_verify_back(const ForwardRowsVerifyBatch& batch, Tensor& logits) {
@@ -2299,6 +2328,7 @@ void Forward::run_rows_verify_back(const ForwardRowsVerifyBatch& batch, Tensor& 
             throw std::runtime_error("qwen4_exp/rows_verify/layers/" + std::to_string(l) + ": " + error.what());
         }
     }
+    prefetch_close();
     if (batch.residual_out.data != nullptr) {
         if (batch.residual_out.bytes() != residual_.bytes()) {
             throw std::invalid_argument("Qwen4Exp forward: residual_out must be BF16 [S*H, B*W]");

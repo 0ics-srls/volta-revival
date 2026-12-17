@@ -29,4 +29,10 @@ inline constexpr std::size_t kL2PrefetchMaxRanges = 16;
  */
 void l2_prefetch(std::span<const L2PrefetchRange> ranges, int ctas, cudaStream_t stream);
 
+/// Loads l2_prefetch's kernel on the current device (an empty launch, synchronized on `stream`). Under CUDA's lazy
+/// module loading a kernel's first launch loads its module under a runtime lock and waits for the kernels in flight:
+/// a first l2_prefetch launched while a kernel waits for the host (a CPU or peer miss wait) would hold the host thread
+/// that answers it until the wait times out. A caller that prefetches beside such waits prepares first.
+void l2_prefetch_prepare(cudaStream_t stream);
+
 } // namespace ninfer::ops

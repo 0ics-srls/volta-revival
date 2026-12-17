@@ -25,11 +25,12 @@
 // route log, A8 planes and the shared expert's output of every layer) must equal today's bit for bit.
 //
 // Then today's route in a model of the layer's surroundings (GDN_MB streamed through L2 between the two mixers,
-// EXPERTS_MB after the routing, then the wait for the peer's answer, due WAIT_US after the experts), without and with
-// NINFER_L2_PREFETCH_NEXT's prefetch of the next layer's mixers and router during that wait: mix and routing with the
-// marks, and the whole round without them, with nothing around the stages, with the stand-ins, and with the stand-ins
-// and a 5 us wait. Last, one mixer call cold, warm and after ops::l2_prefetch, the prefetch's own time, and a fixed
-// wait beside it (a kernel that waits a fixed time from its start runs after a full-grid kernel queued ahead of it).
+// EXPERTS_MB after the routing, then the wait for the peer's answer, due WAIT_US, 15 or 5 us after the experts),
+// without and with NINFER_L2_PREFETCH_NEXT's prefetch of the next layer's mixers and router, placed as run 20261217-0836
+// had it, as modes 1 and 2 have it now, and before the experts' read (overlapping their traffic): each stage with the
+// marks, and the whole round without them. Last, one mixer call cold, warm and after ops::l2_prefetch, the prefetch's
+// own time, and a fixed wait beside it (a kernel enqueued after a full-grid kernel of another stream starts only once
+// that one ends; enqueued before it, it does not wait).
 //
 // Knobs: NINFER_TEST_HC_BENCH_COLUMNS (T, 4), NINFER_TEST_HC_BENCH_LAYERS (40), NINFER_TEST_HC_BENCH_REPLAYS (50; 1
 // with no warm-up for a profiler), NINFER_TEST_HC_BENCH_ROUTES (a bit a route, today first: all),
@@ -498,20 +499,45 @@ int run() {
                                                      {l.router_rows.p, l.router_rows.bytes},
                                                      {l.shared_score_row.p, l.shared_score_row.bytes}}};
     };
-    DeviceBuffer model_slots(sizeof(std::uint64_t) * (2 * kStages + 1)), whole_slots(sizeof(std::uint64_t) * 5);
+    // Model stages: 0 between (the GDN read, and a join that outlasts the wait: the server's next PLE or mix), 1 mix,
+    // 2 routing, 3 the experts' read, 4 the wait.
+    constexpr int kModelStages = 5;
+    DeviceBuffer model_slots(sizeof(std::uint64_t) * (2 * kModelStages + 1)), whole_slots(sizeof(std::uint64_t) * 5);
     DeviceBuffer stamp_word(sizeof(unsigned long long));
     auto* stamp       = static_cast<unsigned long long*>(stamp_word.p);
     auto* model_clock = static_cast<std::uint64_t*>(model_slots.p);
     auto* whole_clock = static_cast<std::uint64_t*>(whole_slots.p);
-    constexpr std::array<const char*, 2> kModels = {"today", "NINFER_L2_PREFETCH_NEXT's prefetch"};
-    // A round in the surroundings (ms a round of 40 layers): mix and routing with the decode clock's marks, and the
-    // whole round (the layers with their surroundings, waits included) without them.
+    // Where the prefetch is forked, enqueued and joined:
+    //   today          none
+    //   run 0836       forked after the experts, its read enqueued ahead of the wait, joined after the wait (ef3a8e1)
+    //   mode 1         forked after the experts, its read enqueued after the wait kernel (Forward::moe_finish now),
+    //                  joined after the wait (after the combine)
+    //   mode 2         the same, joined where the next layer forks its own (NINFER_L2_PREFETCH_NEXT=2)
+    //   at the publish forked before the experts' read, joined after the wait: the read overlaps the experts' traffic
+    enum class Placement { None, Run0836, Mode1, Mode2, AtPublish };
+    constexpr std::array<const char*, 5> kModels = {"today", "run 0836", "mode 1", "mode 2", "at the publish"};
+    // A round in the surroundings (ms a round of 40 layers): the stages with the decode clock's marks, and the whole
+    // round (the layers with their surroundings, waits included) without them.
     struct ModelRound {
-        double mix_ms, routing_ms, whole_ms;
+        double between_ms, mix_ms, routing_ms, experts_ms, wait_ms, whole_ms;
     };
-    const auto model_round = [&](int gdn, int experts, int wait, bool prefetch) -> ModelRound {
+    const auto model_round = [&](int gdn, int experts, int wait, Placement placement) -> ModelRound {
+        const auto read = [&](int i) {
+            t::cuda_check(cudaStreamWaitEvent(prefetch_stream, prefetch_fork, 0), "prefetch fork wait");
+            ops::l2_prefetch(weights_of(*stack[static_cast<std::size_t>((i + 1) % layers)]), 2 * sms, prefetch_stream);
+        };
+        const auto fork = [&](cudaStream_t s, int i) {
+            t::cuda_check(cudaEventRecord(prefetch_fork, s), "prefetch fork");
+            read(i);
+        };
+        const bool after_wait = placement == Placement::Mode1 || placement == Placement::Mode2;
+        const auto join_prefetch = [&](cudaStream_t s) {
+            t::cuda_check(cudaEventRecord(prefetch_join, prefetch_stream), "prefetch join");
+            t::cuda_check(cudaStreamWaitEvent(s, prefetch_join, 0), "prefetch join wait");
+        };
         // One round of the layers in their surroundings; `mark(stage)` where the decode clock marks (0 between).
         const auto round = [&](cudaStream_t s, const std::function<void(int)>& mark) {
+            bool open = false;
             for (int i = 0; i < layers; ++i) {
                 mark(0);
                 run_layer(
@@ -520,28 +546,30 @@ int run() {
                         thrash_read(gdn, s);
                         mark(0);
                     });
+                if (placement == Placement::AtPublish) { fork(s, i); }
                 thrash_read(experts, s);
+                mark(3);
                 stamp_kernel<<<1, 1, 0, s>>>(stamp);
                 t::cuda_check(cudaGetLastError(), "stamp");
-                if (prefetch) {
+                if (placement == Placement::Run0836) { fork(s, i); }
+                if (after_wait) {
+                    if (open) { join_prefetch(s); } // mode 2: the previous layer's, at this fork
                     t::cuda_check(cudaEventRecord(prefetch_fork, s), "prefetch fork");
-                    t::cuda_check(cudaStreamWaitEvent(prefetch_stream, prefetch_fork, 0), "prefetch fork wait");
-                    const auto ranges = weights_of(*stack[static_cast<std::size_t>((i + 1) % layers)]);
-                    ops::l2_prefetch(ranges, 2 * sms, prefetch_stream);
+                    open = placement == Placement::Mode2;
                 }
                 wait_until_kernel<<<1, 1, 0, s>>>(stamp, static_cast<unsigned long long>(wait) * 1000ULL);
                 t::cuda_check(cudaGetLastError(), "wait");
-                if (prefetch) { // joined after the wait, as Forward::moe_finish joins it after the combine
-                    t::cuda_check(cudaEventRecord(prefetch_join, prefetch_stream), "prefetch join");
-                    t::cuda_check(cudaStreamWaitEvent(s, prefetch_join, 0), "prefetch join wait");
-                }
+                mark(4); // the forward's PeerWait mark: a join that outlasts the wait falls in the next stage
+                if (after_wait) { read(i); }
+                if (placement != Placement::None && placement != Placement::Mode2) { join_prefetch(s); }
             }
+            if (open) { join_prefetch(s); }
             join(s);
         };
         thrash_at = 0;
         Graph marked, whole;
         marked.capture(b.stream, [&](cudaStream_t s) {
-            round(s, [&](int stage) { ops::stage_clock(model_clock, stage, kStages, s); });
+            round(s, [&](int stage) { ops::stage_clock(model_clock, stage, kModelStages, s); });
         });
         thrash_at = 0;
         whole.capture(b.stream, [&](cudaStream_t s) {
@@ -553,17 +581,19 @@ int run() {
         const auto whole_host  = replay(whole, whole_slots);
         const double scale     = 40.0 / layers;
         const auto ms = [&](std::uint64_t ns) { return static_cast<double>(ns) / replays * scale * 1.0e-6; };
-        return {ms(marked_host[1]), ms(marked_host[2]), stage_mean_us(whole_host, 1, 2) * scale * 1.0e-3};
+        return {ms(marked_host[0]), ms(marked_host[1]), ms(marked_host[2]), ms(marked_host[3]), ms(marked_host[4]),
+                stage_mean_us(whole_host, 1, 2) * scale * 1.0e-3};
     };
-    // First with nothing between the stages but the wait (the prefetch's ceiling), then with the stand-ins, then with
-    // them and a wait too short to hide the prefetch (its cost where a layer hardly waits).
-    // A single layer has no next layer to prefetch (it would read its own weights): no model then, nor the probe.
+    // With the stand-ins and the peer's answer 40 us after the experts, then after 15 and 5 (shorter than the prefetch:
+    // its cost where a layer hardly waits). A single layer has no next layer to prefetch (it would read its own
+    // weights): no model then, nor the probe.
     struct Surroundings {
         int gdn, experts, wait;
     };
     const bool model = layers >= 2;
     const std::vector<Surroundings> places =
-        model ? std::vector<Surroundings>{{0, 0, wait_us}, {gdn_mb, experts_mb, wait_us}, {gdn_mb, experts_mb, 5}}
+        model ? std::vector<Surroundings>{{gdn_mb, experts_mb, wait_us}, {gdn_mb, experts_mb, 15},
+                                          {gdn_mb, experts_mb, 5}}
               : std::vector<Surroundings>{};
     if (!model) { std::printf("bench: the surroundings model and the probe need two layers or more\n"); }
     for (const Surroundings& at : places) {
@@ -572,13 +602,13 @@ int run() {
                     at.gdn, at.experts, at.wait);
         std::array<ModelRound, kModels.size()> rounds{};
         for (std::size_t m = 0; m < kModels.size(); ++m) {
-            rounds[m]           = model_round(at.gdn, at.experts, at.wait, m == 1);
+            rounds[m]           = model_round(at.gdn, at.experts, at.wait, static_cast<Placement>(m));
             const ModelRound& r = rounds[m];
-            const double stages = r.mix_ms + r.routing_ms;
-            std::printf("bench: %s: with the marks mix %.3f ms, routing %.3f ms, together %.3f ms a round of 40 layers "
-                        "(%.3f saved); the whole round without marks %.3f ms (%.3f saved)\n",
-                        kModels[m], r.mix_ms, r.routing_ms, stages, rounds[0].mix_ms + rounds[0].routing_ms - stages,
-                        r.whole_ms, rounds[0].whole_ms - r.whole_ms);
+            const ModelRound& o = rounds[0];
+            std::printf("bench: %-14s with the marks, change from today: between %+.3f, mix %+.3f, routing %+.3f, "
+                        "experts %+.3f, wait %+.3f ms; the whole round without marks %.3f ms (%.3f saved)\n",
+                        kModels[m], r.between_ms - o.between_ms, r.mix_ms - o.mix_ms, r.routing_ms - o.routing_ms,
+                        r.experts_ms - o.experts_ms, r.wait_ms - o.wait_ms, r.whole_ms, o.whole_ms - r.whole_ms);
         }
     }
     // One attention-side mixer call of layer 0 on its own: cold (after 256 MB read elsewhere), warm (right after the
@@ -599,8 +629,9 @@ int run() {
         mixer(b.stream);
         t::cuda_synchronize(b.stream);
         // 0 between, 1 cold, 2 warm, 3 prefetched, 4 a layer's prefetch, 5 a 30 MB read, 6 a 40 us wait, 7 the wait
-        // with the prefetch forked beside it and joined after, 8..10 the wait beside other work (below)
-        constexpr int kProbe = 11;
+        // with the prefetch forked beside it and joined after, 8..10 the wait beside other work (below), 11 the wait
+        // enqueued before the prefetch
+        constexpr int kProbe = 12;
         DeviceBuffer probe_slots(sizeof(std::uint64_t) * (2 * kProbe + 1));
         auto* probe = static_cast<std::uint64_t*>(probe_slots.p);
         thrash_at   = 0;
@@ -648,6 +679,15 @@ int run() {
             beside(8, [](cudaStream_t p) { spin_kernel<<<1, 1, 0, p>>>(13000ULL); });
             beside(9, [&](cudaStream_t p) { thrash_read(10, p); });
             beside(10, [&](cudaStream_t p) { ops::l2_prefetch(weights_of(*stack[0]), sms / 2, p); });
+            // The same fork, but the wait enqueued before the prefetch.
+            ops::stage_clock(probe, 0, kProbe, s);
+            t::cuda_check(cudaEventRecord(prefetch_fork, s), "fork");
+            spin_kernel<<<1, 1, 0, s>>>(40000ULL);
+            t::cuda_check(cudaStreamWaitEvent(prefetch_stream, prefetch_fork, 0), "fork wait");
+            ops::l2_prefetch(weights_of(*stack[0]), 2 * sms, prefetch_stream);
+            t::cuda_check(cudaEventRecord(prefetch_join, prefetch_stream), "join");
+            t::cuda_check(cudaStreamWaitEvent(s, prefetch_join, 0), "join wait");
+            ops::stage_clock(probe, 11, kProbe, s);
         });
         const auto host = replay(g, probe_slots);
         std::printf("bench: one attention-side mixer call: cold %.2f us, warm %.2f us, after ops::l2_prefetch %.2f us\n",
@@ -661,9 +701,11 @@ int run() {
                     }(),
                     stage_mean_us(host, 4, kProbe), stage_mean_us(host, 5, kProbe));
         std::printf("bench: a 40 us wait: %.2f us alone, %.2f us with the prefetch forked beside it, %.2f beside a 13 us "
-                    "wait, %.2f beside a 10 MB read, %.2f beside the prefetch on %d CTAs\n",
+                    "wait, %.2f beside a 10 MB read, %.2f beside the prefetch on %d CTAs, %.2f enqueued before the "
+                    "prefetch\n",
                     stage_mean_us(host, 6, kProbe), stage_mean_us(host, 7, kProbe), stage_mean_us(host, 8, kProbe),
-                    stage_mean_us(host, 9, kProbe), stage_mean_us(host, 10, kProbe), sms / 2);
+                    stage_mean_us(host, 9, kProbe), stage_mean_us(host, 10, kProbe), sms / 2,
+                    stage_mean_us(host, 11, kProbe));
     }
     cudaEventDestroy(prefetch_fork);
     cudaEventDestroy(prefetch_join);

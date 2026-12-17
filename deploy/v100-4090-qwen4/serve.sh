@@ -28,9 +28,9 @@
 #                         x column cast to A8 once, the control words copied by it); the same results
 #   NINFER_QSA_PARALLEL_FILTER  1 (default; 0 turns it off): the sliced QSA selection filters in every slice CTA; the
 #                         same results
-#   NINFER_L2_PREFETCH_NEXT=1  while a layer waits for the peer, the next layer's mixers and router are read into L2
-#                         on a side stream (the RTX 4090 as primary only; the V100 ignores it); the same results; passed
-#                         on as given
+#   NINFER_L2_PREFETCH_NEXT=1 or 2  while a layer waits for the peer, the next layer's mixers and router are read into
+#                         L2 on a side stream (the RTX 4090 as primary only; the V100 ignores it), joined after the
+#                         layer's combine (1) or at the next layer's fork (2); the same results; passed on as given
 #   NINFER_PEER_GATHER_ONCE=1  without NINFER_PEER_FUSED_INPUT, each x column across the link once; passed on as given
 #   NINFER_PEER_ARMED=1   the peer answers the narrow requests with its own kernels, queued ahead of each request (no
 #                         host work between a request and its answer); the same results; passed on as given
