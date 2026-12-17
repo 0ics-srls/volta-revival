@@ -26,6 +26,8 @@
 #   NINFER_PEER_NARROW_FIT, NINFER_PEER_FUSED_INPUT  1 each (default; 0 turns it off): the peer library's narrow calls
 #                         size the column template to a call's widest expert and take their input in one launch (each
 #                         x column cast to A8 once, the control words copied by it); the same results
+#   NINFER_QSA_PARALLEL_FILTER  1 (default; 0 turns it off): the sliced QSA selection filters in every slice CTA; the
+#                         same results
 #   NINFER_PEER_GATHER_ONCE=1  without NINFER_PEER_FUSED_INPUT, each x column across the link once; passed on as given
 #   NINFER_PEER_ARMED=1   the peer answers the narrow requests with its own kernels, queued ahead of each request (no
 #                         host work between a request and its answer); the same results; passed on as given
@@ -138,6 +140,11 @@ export NINFER_NGRAM_ADVISE="${NINFER_NGRAM_ADVISE:-1}"
 # 193 -> 206 t/s (30k: 229 -> 230). The same results; 0 turns either off.
 export NINFER_PEER_NARROW_FIT="${NINFER_PEER_NARROW_FIT:-1}"
 export NINFER_PEER_FUSED_INPUT="${NINFER_PEER_FUSED_INPUT:-1}"
+# The sliced QSA selection's filter in every slice CTA instead of the last to arrive, the score kernel three CTAs an
+# SM. Measured 2026-12-17 at 469k (run 20261217-0516): the round's attention 1.52 -> 1.33 ms, MTP attention 0.62 ->
+# 0.57, writing on 24 varied prompts 203 -> 210 t/s (30k: 237). The same results bit for bit (the V100 as primary
+# gains nothing); 0 turns it off.
+export NINFER_QSA_PARALLEL_FILTER="${NINFER_QSA_PARALLEL_FILTER:-1}"
 export NINFER_QSA_SKIP_DENSE_HIST=1
 if [ "$arrangement" = A ]; then
   # The sm_70 routes of deploy/v100-qwen4/serve.sh: the primary is the V100.
