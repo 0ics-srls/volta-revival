@@ -37,7 +37,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -610,7 +609,8 @@ private:
     // before (from the call's entry to its first launch: the stream idle while the host makes the call's control),
     // input (the control block and the gather, or the fused input: x read across the link), gate/up and down (the
     // expert kernels: this card's memory alone; events[3] is recorded between them by moe_experts_narrow), and scatter
-    // (y written across the link); summed in nanoseconds, and printed when the peer closes.
+    // (y written across the link); summed in nanoseconds, read by the host through ninfer_peer_narrow_profile into each
+    // request's decode report.
     struct NarrowProfile {
         std::array<TimedEvent, 6> events;
         std::array<std::uint64_t, 5> ns{};
@@ -634,16 +634,6 @@ private:
         if (profile_) { cuda_require(cudaEventRecord(profile_->events[static_cast<std::size_t>(k)].e, stream_.s), "cudaEventRecord"); }
     }
 public:
-    ~Peer() {
-        if (!profile_ || profile_->calls == 0) { return; }
-        const double n = static_cast<double>(profile_->calls);
-        std::fprintf(stderr,
-                     "peer narrow profile: %llu calls, a call: before %.1f us, control and gather %.1f us, gate/up %.1f us, "
-                     "down %.1f us, scatter %.1f us\n",
-                     static_cast<unsigned long long>(profile_->calls), static_cast<double>(profile_->ns[0]) * 1e-3 / n,
-                     static_cast<double>(profile_->ns[1]) * 1e-3 / n, static_cast<double>(profile_->ns[2]) * 1e-3 / n,
-                     static_cast<double>(profile_->ns[3]) * 1e-3 / n, static_cast<double>(profile_->ns[4]) * 1e-3 / n);
-    }
     // ninfer_peer_narrow_profile: the calls profiled and their stages' sums (none without NINFER_PEER_NARROW_PROFILE).
     void narrow_profile(std::uint64_t* calls, std::uint64_t* ns) const {
         *calls = profile_ ? profile_->calls : 0;
