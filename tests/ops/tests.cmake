@@ -281,6 +281,18 @@ endif()
 ninfer_add_test_variant(ninfer_qsa_parallel_filter_test ninfer_qsa_test)
 set_tests_properties(ninfer_qsa_parallel_filter_test PROPERTIES
   ENVIRONMENT "NINFER_QSA_PARALLEL_FILTER=1" SKIP_RETURN_CODE 77)
+# The decode round's attention stage at 469k on device 0: Qwen4-35B-A3B's ten QSA layers, each Forward::attention's
+# op sequence at the model's shapes (Q8_0 projections, the 512K Int8Group64 cache, pooled keys), replayed as graphs
+# with ops::stage_clock boundaries after each layer and after each op: today's route, then
+# NINFER_QSA_PARALLEL_FILTER=1, whose selections and layer outputs must equal today's bit for bit. The figures are in
+# the log (about 6 GB of device memory).
+ninfer_add_op_test(ninfer_qsa_decode_bench_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_decode_bench.cu"
+  LIBRARIES ninfer_ops)
+# The same with the pooled keys' norms spread over 4 octaves (the selection's work depends on how its scores crowd).
+ninfer_add_test_variant(ninfer_qsa_decode_bench_spread_test ninfer_qsa_decode_bench_test)
+set_tests_properties(ninfer_qsa_decode_bench_spread_test PROPERTIES
+  ENVIRONMENT "NINFER_TEST_QSA_BENCH_KEY_SPREAD=4" SKIP_RETURN_CODE 77)
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.
 ninfer_add_op_test(ninfer_attention_key_mass_test
