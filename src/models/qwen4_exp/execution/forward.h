@@ -880,10 +880,11 @@ private:
     void mtp_cells(const MtpChunk& chunk, const Tensor& residual);
     // The token embedding of `ids` into `x0` (ForwardOptions::hot_embedding_rows selects the planes).
     void embed(const Tensor& ids, Tensor& x0, cudaStream_t s) const;
-    // ForwardOptions::shared_expert_stream's stream (the greatest priority) and its two events.
+    // ForwardOptions::shared_expert_stream's stream (the greatest priority) and its two events; NINFER_L2_PREFETCH_NEXT's
+    // (the least priority: it reads ahead while the device stream waits, and yields to it otherwise).
     class SideStream {
     public:
-        SideStream();
+        explicit SideStream(bool greatest = true);
         ~SideStream();
         SideStream(const SideStream&)            = delete;
         SideStream& operator=(const SideStream&) = delete;
@@ -989,6 +990,24 @@ private:
     std::vector<PeerCallStages> stage_calls_;
     std::optional<ForwardMtp> mtp_;
     std::unique_ptr<SideStream> side_; // set with ForwardOptions::shared_expert_stream
+    // NINFER_L2_PREFETCH_NEXT=1 (off by default) with --hc-int8, routed experts and a device whose L2 holds a layer's
+    // prefetched weights (32 MiB or more: the RTX 4090, not the V100, where the bench measured it slower): while a
+    // decode-width call's layer waits for its misses (the peer's or the CPU's), a low-priority stream reads the next
+    // layer's two int8 mixers, their norms and its router into L2 (the last layer: the final mixer), where its mix and
+    // routing then find them (cold, they are chains of short dependent loads: 15.3 us a mixer call cold, 11.8 after the
+    // prefetch). Measured in ninfer_hc_route_decode_bench_test's model of a layer's surroundings on the RTX 4090: the
+    // whole round 0.32-0.36 ms faster when the peer's answer comes 40 us after the experts, even (0.02) when it comes
+    // after 5. Reads only: the same results bit for bit.
+    std::unique_ptr<SideStream> prefetch_;
+    // The read of layer + 1's weights on prefetch_'s stream (moe_finish forks it before the wait and joins it after the
+    // combine, so a captured call never ends with it open).
+    void prefetch_next(std::uint32_t layer);
+
+public:
+    // The prefetches every Forward of the process has enqueued (NINFER_L2_PREFETCH_NEXT), for tests.
+    [[nodiscard]] static std::uint64_t process_prefetches() noexcept;
+
+private:
     // ForwardOptions::hot_embedding_rows and its planes (0: parameters_.token_embedding).
     std::int32_t hot_embedding_rows_ = 0;
     Weight hot_embedding_, cold_embedding_;

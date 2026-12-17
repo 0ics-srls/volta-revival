@@ -10,6 +10,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gelu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/hadamard_transform.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/l2norm.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/l2_prefetch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/layer_norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/lora.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/mtp_pack.cu"

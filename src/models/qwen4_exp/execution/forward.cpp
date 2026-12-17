@@ -23,6 +23,7 @@
 #include "ninfer/ops/direction_project.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/l2_prefetch.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -38,6 +39,7 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <cstdlib>
@@ -54,6 +56,26 @@ std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 
 // Layers with routed experts: every layer of a routed model, none of a dense one.
 std::size_t routed_layers(const TextConfig& c) { return c.moe ? c.num_hidden_layers : 0; }
+
+// NINFER_L2_PREFETCH_NEXT=1 (Forward::prefetch_), read when a Forward is built.
+bool l2_prefetch_next_requested() {
+    const char* value = std::getenv("NINFER_L2_PREFETCH_NEXT");
+    return value != nullptr && std::string(value) == "1";
+}
+
+// Forward::process_prefetches.
+std::atomic<std::uint64_t> prefetches_enqueued{0};
+
+// NINFER_L2_PREFETCH_NEXT pays only where L2 keeps a layer's prefetched weights (10.1 MB at Qwen4-35B-A3B) until the
+// layer reads them: the RTX 4090's 72 MB. The V100's 6 MB lose them, and the prefetch's traffic costs the round 0.10
+// to 0.79 ms in ninfer_hc_route_decode_bench_test's model. Below this the flag is ignored.
+constexpr int kPrefetchMinL2Bytes = 32 << 20;
+
+bool l2_holds_a_layer(int device) {
+    int bytes = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device));
+    return bytes >= kPrefetchMinL2Bytes;
+}
 
 // ForwardOptions::moe_gate_up_registers as the routed experts' gate/up kernel.
 ops::GateUpVariant gate_up_variant(bool registers) {
@@ -285,12 +307,13 @@ ops::QsaIndexerGeometry qsa_geometry(const TextConfig& c) {
             .unit_offset_norm = true};
 }
 
-Forward::SideStream::SideStream() {
+Forward::SideStream::SideStream(bool greatest_priority) {
     try {
-        // The greatest priority: the side kernels' blocks are scheduled ahead of the routed experts'.
+        // The shared expert's, the greatest priority: its blocks are scheduled ahead of the routed experts'. The
+        // prefetch's, the least: it reads ahead while the device stream waits and yields to it otherwise.
         int least = 0, greatest = 0;
         CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-        CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest_priority ? greatest : least));
         CUDA_CHECK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
     } catch (...) {
@@ -345,6 +368,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
     lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
+    if (l2_prefetch_next_requested() && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
+        prefetch_ = std::make_unique<SideStream>(/*greatest=*/false);
+    }
     if (state_.gdn_conv.size() != config_.gdn_layers || state_.gdn_recurrent.size() != config_.gdn_layers ||
         (config_.ple && (state_.ple_slot.dtype != DType::I32 || state_.ple_slot.numel() != 1)) ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
@@ -380,6 +406,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
     lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
+    if (l2_prefetch_next_requested() && hc_int8_ != nullptr && config_.moe && l2_holds_a_layer(device_.device)) {
+        prefetch_ = std::make_unique<SideStream>(/*greatest=*/false);
+    }
     if (mtp.has_value() != parameters_.mtp.has_value()) {
         throw std::invalid_argument("Qwen4Exp forward: the MTP drafter's parameters and state go together");
     }
@@ -1904,9 +1933,45 @@ void Forward::moe_start(MoePending& pending, const MoeParameters& p, const Tenso
     stage_mark(PeerStage::Shared);
 }
 
+void Forward::prefetch_next(std::uint32_t layer) {
+    std::array<ops::L2PrefetchRange, 12> ranges{};
+    std::size_t n     = 0;
+    const auto mixer = [&](const HyperConnectionParameters& p) {
+        const HcInt8Mixer& copies = hc_int8_->at(p);
+        for (const ops::HcInt8Weights* w : {&copies.down, &copies.up}) {
+            ranges[n++] = {w->codes, ops::hc_int8_code_bytes(w->n, w->k)};
+            ranges[n++] = {w->scales, ops::hc_int8_scale_bytes(w->n, w->k)};
+        }
+        ranges[n++] = {p.norm.data, p.norm.bytes()};
+    };
+    const std::size_t next = static_cast<std::size_t>(layer) + 1;
+    if (next < parameters_.layers.size()) {
+        const BlockParameters& block = parameters_.layers[next];
+        mixer(block.attn_hc);
+        if (block.moe) {
+            mixer(block.mlp_hc);
+            ranges[n++] = {block.moe->router.data, block.moe->router.bytes()};
+            ranges[n++] = {block.moe->shared_score.data, block.moe->shared_score.bytes()};
+        }
+    } else {
+        mixer(parameters_.final_mixer);
+    }
+    ops::l2_prefetch(std::span<const ops::L2PrefetchRange>(ranges.data(), n),
+                     2 * device_.execution_view().multiprocessor_count, prefetch_->stream);
+    prefetches_enqueued.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Forward::process_prefetches() noexcept { return prefetches_enqueued.load(std::memory_order_relaxed); }
+
 Tensor Forward::moe_finish(MoePending& pending) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = pending.x.ne[1], H = dim(config_.hidden_size), K = pending.top_k;
+    // NINFER_L2_PREFETCH_NEXT: while this layer waits for its misses, the next layer's mixers and router into L2.
+    std::optional<SideFork> prefetch;
+    if (prefetch_ != nullptr && (pending.cpu || pending.peer_leg) && T <= ops::kHcInt8MaxColumns) {
+        prefetch.emplace(*prefetch_, s);
+        prefetch_next(pending.layer);
+    }
     // The CPU's outputs, before the combine reads them (the experts' workspace is still reserved: it
     // was allocated before the shared expert's tensors and the scope ends with the layer).
     if (pending.cpu) {
@@ -1933,6 +1998,7 @@ Tensor Forward::moe_finish(MoePending& pending) {
         ops::moe_combine(pending.outputs, pending.routing, pending.shared, y, s);
     }
     stage_mark(PeerStage::Combine);
+    if (prefetch) { prefetch->join(); }
     return y;
 }
 
