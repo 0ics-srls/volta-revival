@@ -104,12 +104,31 @@ public:
     [[nodiscard]] std::uint64_t ram_blocks_loaded() const noexcept;
     [[nodiscard]] std::uint64_t ram_blocks_wanted() const noexcept { return ram_wanted_ + lent_blocks_; }
 
+    // A mapped volume (map_whole) with this on: the rows a narrow call (kNarrowRows rows or fewer: decode and
+    // verification) copies from the mapping are also kept in the host row cache, which a mapped volume otherwise
+    // leaves empty, so a later call copies them from RAM whatever the page cache has dropped since. The page cache
+    // spends a 4 KiB page on each such row (a 21.8 GB table of 72-byte rows, ~20 GiB of RAM left to it beside the
+    // pinned experts and context cache, and a prefill that sweeps nearly every block through it); the row cache
+    // spends the row's bytes. Wider calls (prefill) do not fill it, so they cannot sweep it either. The same bytes.
+    void keep_narrow_rows(bool on) noexcept { keep_narrow_ = on; }
+    static constexpr std::size_t kNarrowRows = 4096;
+    // Process-wide, for tests: rows keep_narrow_rows put in a mapped volume's row cache, and rows a mapped volume's
+    // row cache served.
+    [[nodiscard]] static std::uint64_t process_kept_rows() noexcept;
+    [[nodiscard]] static std::uint64_t process_kept_hits() noexcept;
+
     // Row traffic since the volume was opened: rows requested, rows served by the host cache, 4 KiB
     // blocks read for rows, the wall time of the calls' volume reads, and keep-alive reads.
     struct Counters {
-        // ram: rows copied from the RAM-held blocks (hold_in_ram).
+        // ram: rows copied from the RAM-held blocks (hold_in_ram) or from the mapping (map_whole).
         std::uint64_t rows = 0, hits = 0, reads = 0, read_ns = 0, keepalive_reads = 0, ram = 0;
+        // A mapped volume's copies (each call's advice and copies from the mapping, wall time); the copies that
+        // waited for the drive (a row over kWaitedNs: a page the page cache no longer held) and their time; and the
+        // calling thread's major and minor page faults during them (getrusage; a fault on a page the advice already
+        // has in flight counts as minor, so the waited rows are the measure, the faults the corroboration).
+        std::uint64_t mapped_ns = 0, waited = 0, waited_ns = 0, major_faults = 0, minor_faults = 0;
     };
+    static constexpr std::uint64_t kWaitedNs = 10'000;
     [[nodiscard]] Counters counters() const noexcept;
 
     // Bytes of the host row cache a volume of this geometry allocates.
@@ -169,6 +188,7 @@ private:
     std::uint64_t ram_wanted_ = 0;
     std::atomic<std::uint64_t> ram_loaded_{0};
     mutable std::atomic<bool> reading_{false};
+    bool keep_narrow_ = false; // keep_narrow_rows
     std::atomic<bool> ram_stop_{false};
     std::thread ram_thread_;
     std::mutex ram_mutex_;     // ram_running_, borrowed_

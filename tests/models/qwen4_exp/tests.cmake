@@ -269,6 +269,16 @@ ninfer_add_test_variant(ninfer_qwen4_exp_ngram_flag_wait_mtp_test
   ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_ngram_flag_wait_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact with the MTP drafter (skips otherwise): ngram_row_cache_matches_mapped, the engine test's
+# --ngram-row-cache-exact mode. With the n-gram table mapped as serve.sh maps it, NINFER_NGRAM_ROW_CACHE=1 keeps the
+# rows of decode and verification calls in the host row cache: the same prompt twice gives the greedy ids, MTP
+# rounds, drafts and acceptances of the Engine that copies every row from the mapping, and the second request's rows
+# come from the cache.
+ninfer_add_test_variant(ninfer_qwen4_exp_ngram_row_cache_test
+  ninfer_qwen4_exp_engine_real_test --ngram-row-cache-exact --mtp 3 --prompt-lengths 300,300)
+set_tests_properties(ninfer_qwen4_exp_ngram_row_cache_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_NGRAM_MAPPED=1")
+
 # GPU, real artifact with the MTP drafter (skips otherwise): gdn_async_commit_matches_serial, the
 # engine test's --gdn-async-commit-exact mode. Greedy ids with --gdn-async-commit (a continuing
 # verification commit folds its GDN columns on a side stream; the next round's front waits for it)

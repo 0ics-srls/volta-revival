@@ -1272,6 +1272,12 @@ public:
                 // NINFER_NGRAM_ADVISE=1: each round's verification rows are asked of the kernel as its drafts arrive.
                 advise_rows_ = detail::env_whole("NINFER_NGRAM_ADVISE", 0, 1, 0) == 1;
                 if (advise_rows_) { diagnostic("NINFER_NGRAM_ADVISE: verification rows are read ahead as drafts arrive"); }
+                // NINFER_NGRAM_ROW_CACHE=1: decode and verification rows stay in the host row cache once copied.
+                if (detail::env_whole("NINFER_NGRAM_ROW_CACHE", 0, 1, 0) == 1) {
+                    volume_->keep_narrow_rows(true);
+                    diagnostic("NINFER_NGRAM_ROW_CACHE: decode and verification rows are kept in the host row cache (" +
+                               std::to_string(NgramVolume::cache_bytes(c_.ple->table) >> 20) + " MiB)");
+                }
             } else {
                 // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
                 volume_->hold_in_ram(options_.ngram_ram_bytes);
@@ -8442,12 +8448,28 @@ private:
                               calls(Forward::PeerStage::MtpCells), calls(Forward::PeerStage::Mtp));
                 clock += figure;
             }
-            char text[4096];
+            // A mapped table's decode rows: those the row cache served, the time of the copies from the mapping, the
+            // copies that waited for the drive (the page cache had dropped their page) and the faults during them.
+            std::string rows_mapped;
+            if (volume_ && volume_->mapped()) {
+                const NgramVolume::Counters& z = L().ngram_at_decode;
+                char figure[320];
+                std::snprintf(figure, sizeof(figure),
+                              "; decode rows %llu, %llu from the row cache, mapped copies %.3f s, %llu waited for the "
+                              "drive (%.3f s), %llu major and %llu minor faults",
+                              static_cast<unsigned long long>(n.rows - z.rows),
+                              static_cast<unsigned long long>(n.hits - z.hits), seconds(n.mapped_ns - z.mapped_ns),
+                              static_cast<unsigned long long>(n.waited - z.waited), seconds(n.waited_ns - z.waited_ns),
+                              static_cast<unsigned long long>(n.major_faults - z.major_faults),
+                              static_cast<unsigned long long>(n.minor_faults - z.minor_faults));
+                rows_mapped = figure;
+            }
+            char text[6144];
             std::snprintf(text, sizeof(text),
                           "request: %u prompt + %u generated tokens; prefill %.2f s, decode %.2f s (%.2f tok/s); expert "
                           "cache %u frames, %.1f%% of %llu routed experts hit, %llu promotions; decode %.1f%% of %llu hit, "
                           "%llu promotions; since start %.1f%%; n-gram rows %llu (%llu cached, %llu from RAM (%.0f%% of the blocks held), %llu block reads, %.2f s; "
-                          "decode %llu block reads, %.2f s); VRAM free %zu MiB%s%s",
+                          "decode %llu block reads, %.2f s%s); VRAM free %zu MiB%s%s",
                           L().prompt_tokens, generated, seconds(L().prefill_ns), seconds(L().decode_ns),
                           L().decode_ns ? (generated > 1 ? (generated - 1) / seconds(L().decode_ns) : 0.0) : 0.0,
                           expert_frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
@@ -8465,7 +8487,8 @@ private:
                               : 0.0,
                           static_cast<unsigned long long>(n.reads - m.reads), seconds(n.read_ns - m.read_ns),
                           static_cast<unsigned long long>(n.reads - L().ngram_at_decode.reads),
-                          seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20, peer, clock.c_str());
+                          seconds(n.read_ns - L().ngram_at_decode.read_ns), rows_mapped.c_str(), free_vram >> 20, peer,
+                          clock.c_str());
             diagnostic(text);
             if (stream_ && leases_ != 0) {
                 const auto& st = stream_->stats();

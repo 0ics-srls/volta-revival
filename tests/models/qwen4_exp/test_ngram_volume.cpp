@@ -7,7 +7,9 @@
 // (counters), more than 64 distinct blocks wrap the ring, a second call hits the host cache, two
 // rows of one cache slot both return their own bytes, a row past the table throws, and a volume of
 // the wrong size, version or row format is refused at open. A call of thousands of distinct blocks
-// (a prefill chunk) takes the multi-threaded route: the same oracle, counters and cache.
+// (a prefill chunk) takes the multi-threaded route: the same oracle, counters and cache. A mapped volume's
+// decode-sized calls of cold rows (the page cache dropped) wait for the drive and are counted; with keep_narrow_rows
+// they come from the row cache after a wide call, none from the mapping.
 //
 // ngram_window_rows (program/ngram_rows.h) against ids derived by hand: the EOS-padded window of
 // each column laid out here and handed to NgramHash::row_ids directly. And the prefetch
@@ -18,8 +20,15 @@
 #include "models/qwen4_exp/program/ngram_rows.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -137,6 +146,29 @@ bool refused(const std::filesystem::path& path, const q4::NgramTableConfig& tabl
     std::filesystem::remove(copy, ignored);
     return threw;
 }
+
+#if defined(__linux__)
+// Drops the volume file's pages from the page cache (written back first), as a prefill's sweep through a table larger
+// than the page cache drops a decode's pages; whether none of `blocks` is resident afterwards (mincore on a mapping of
+// its own). No mapping of the file may be alive: the kernel keeps a page that page tables map.
+bool drop_page_cache(const std::filesystem::path& path, const q4::NgramTableConfig& table,
+                     const std::set<std::uint32_t>& blocks) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { return false; }
+    const bool dropped = ::fdatasync(fd) == 0 && ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    void* at           = ::mmap(nullptr, table.file_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    (void)::close(fd);
+    if (at == MAP_FAILED) { return false; }
+    bool cold = dropped;
+    for (const std::uint32_t block : blocks) {
+        unsigned char resident = 0;
+        auto* page = static_cast<unsigned char*>(at) + table.header_bytes + std::uint64_t{block} * table.block_bytes;
+        cold = cold && ::mincore(page, table.block_bytes, &resident) == 0 && (resident & 1U) == 0;
+    }
+    (void)::munmap(at, table.file_bytes);
+    return cold;
+}
+#endif
 
 // A small hash: EOS 7, 3-grams, two heads per n-gram (four heads), every row id below kRows.
 q4::NgramHash make_hash() {
@@ -414,6 +446,112 @@ int main() {
                 volume.map_whole();
             } catch (const std::logic_error&) { threw = true; }
             check(threw, "map_whole after hold_in_ram throws");
+        }
+        {
+            // A cold read of a mapped volume, and keep_narrow_rows (NINFER_NGRAM_ROW_CACHE). Decode-sized calls (40
+            // rounds of 64 rows: four columns of 16 heads) of rows whose pages the page cache does not hold wait for
+            // the drive, and the copies that waited are counted; again, from the page cache, they do not wait. With
+            // keep_narrow_rows the rows a narrow call copied stay in the row cache: after a wide call (a prefill's,
+            // which keeps nothing) the same rounds copy every row from RAM and none from the mapping, so whatever the
+            // page cache dropped meanwhile none can wait or fault. The same bytes throughout.
+            using Clock = std::chrono::steady_clock;
+            std::mt19937 rng(20261217);
+            const auto slot_of = [](std::uint32_t row) { return (row * 2654435761U) >> 12U; };
+            constexpr std::size_t kRounds = 40, kRoundRows = 64;
+            std::set<std::uint32_t> blocks, slots;
+            std::vector<std::vector<std::uint32_t>> rounds(kRounds);
+            for (auto& round : rounds) {
+                // Each row in a block and a row-cache slot of its own: every row a cold read, none evicting another.
+                while (round.size() < kRoundRows) {
+                    const auto r = static_cast<std::uint32_t>(rng() % kRows);
+                    if (blocks.count(r / kRowsPerBlock) == 0 && slots.count(slot_of(r)) == 0) {
+                        blocks.insert(r / kRowsPerBlock);
+                        slots.insert(slot_of(r));
+                        round.push_back(r);
+                    }
+                }
+            }
+            std::vector<std::uint32_t> wide;
+            while (wide.size() < q4::NgramVolume::kNarrowRows + 1000) {
+                const auto r = static_cast<std::uint32_t>(rng() % kRows);
+                if (slots.count(slot_of(r)) == 0) { wide.push_back(r); }
+            }
+            struct Pass {
+                double ms = 0;
+                q4::NgramVolume::Counters delta;
+                bool same = true;
+            };
+            const auto pass = [&](const q4::NgramVolume& volume) {
+                Pass p;
+                const auto before = volume.counters();
+                const auto start  = Clock::now();
+                for (const auto& round : rounds) { p.same = rows_match(round, read(volume, round)) && p.same; }
+                p.ms                 = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                const auto after     = volume.counters();
+                p.delta.hits         = after.hits - before.hits;
+                p.delta.ram          = after.ram - before.ram;
+                p.delta.waited       = after.waited - before.waited;
+                p.delta.waited_ns    = after.waited_ns - before.waited_ns;
+                p.delta.major_faults = after.major_faults - before.major_faults;
+                p.delta.mapped_ns    = after.mapped_ns - before.mapped_ns;
+                return p;
+            };
+            const auto print = [&](const char* what, const Pass& p) {
+                std::printf("%s: %.3f ms a round (mapped copies %.3f ms), %llu of %zu rows waited for the drive "
+                            "(%.3f ms a round), %llu major faults, %llu rows from the row cache\n",
+                            what, p.ms / kRounds, static_cast<double>(p.delta.mapped_ns) * 1e-6 / kRounds,
+                            static_cast<unsigned long long>(p.delta.waited), kRounds * kRoundRows,
+                            static_cast<double>(p.delta.waited_ns) * 1e-6 / kRounds,
+                            static_cast<unsigned long long>(p.delta.major_faults),
+                            static_cast<unsigned long long>(p.delta.hits));
+            };
+            const std::uint64_t rows_total = kRounds * kRoundRows;
+
+            // Copied from the mapping, as today: cold, then from the page cache.
+            check(drop_page_cache(path, table, blocks), "the page cache dropped the rounds' blocks (cold reads)");
+            {
+                q4::NgramVolume volume(path, table);
+                volume.map_whole();
+                const std::uint64_t kept_before = q4::NgramVolume::process_kept_rows();
+                const Pass cold = pass(volume);
+                print("mapped, cold", cold);
+                const Pass warm = pass(volume);
+                print("mapped, from the page cache", warm);
+                check(cold.same && warm.same, "cold and page-cache rows equal the oracle");
+                check(cold.delta.ram == rows_total && cold.delta.hits == 0, "every cold row is copied from the mapping");
+                check(cold.delta.waited > 0, "cold rows wait for the drive (" + std::to_string(cold.delta.waited) + ")");
+                check(warm.delta.ram == rows_total && warm.delta.hits == 0,
+                      "without keep_narrow_rows the rows are copied from the mapping again");
+                check(warm.delta.waited < cold.delta.waited, "rows in the page cache wait less than cold ones");
+                check(q4::NgramVolume::process_kept_rows() == kept_before && !volume.cached(rounds[0]),
+                      "without keep_narrow_rows a mapped volume keeps no row");
+            }
+
+            // keep_narrow_rows: cold once, then a wide call, then every row from RAM.
+            check(drop_page_cache(path, table, blocks), "the page cache dropped the rounds' blocks again");
+            {
+                q4::NgramVolume volume(path, table);
+                volume.map_whole();
+                volume.keep_narrow_rows(true);
+                const std::uint64_t kept_before = q4::NgramVolume::process_kept_rows();
+                const std::uint64_t hits_before = q4::NgramVolume::process_kept_hits();
+                const Pass cold = pass(volume);
+                print("mapped + row cache, cold", cold);
+                check(cold.same, "rows kept while copied from the mapping equal the oracle");
+                check(cold.delta.waited > 0, "the first read of the kept rows waits for the drive");
+                check(q4::NgramVolume::process_kept_rows() - kept_before == rows_total, "every narrow call's row is kept");
+                const std::uint64_t kept_wide = q4::NgramVolume::process_kept_rows();
+                check(rows_match(wide, read(volume, wide)), "a wide call's rows equal the oracle");
+                check(q4::NgramVolume::process_kept_rows() == kept_wide, "a wide call keeps no row");
+                const Pass kept = pass(volume);
+                print("mapped + row cache, after a wide call", kept);
+                check(kept.same, "rows from the row cache equal the oracle");
+                check(kept.delta.hits == rows_total && kept.delta.ram == 0,
+                      "after a wide call every row comes from the row cache, none from the mapping");
+                check(kept.delta.waited == 0 && kept.delta.major_faults == 0, "no row waits or faults");
+                check(q4::NgramVolume::process_kept_hits() - hits_before == rows_total, "the process counts the kept hits");
+                check(kept.delta.mapped_ns < cold.delta.mapped_ns, "the kept rounds take less time than the cold ones");
+            }
         }
 #endif
 

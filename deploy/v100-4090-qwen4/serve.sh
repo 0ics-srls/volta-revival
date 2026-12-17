@@ -69,6 +69,10 @@
 #                         (the server reads it; set NINFER_NGRAM_RAM_MIB=0 with it)
 #   NINFER_NGRAM_ADVISE   1 (default) with it, each decode round asks the kernel to read its verification rows ahead as
 #                         the drafts arrive (madvise), so the round copies them from the page cache; 0 turns it off
+#   NINFER_NGRAM_ROW_CACHE=1  with it, decode and verification rows stay in the host row cache once copied (2^20
+#                         rows, 72 MiB; NINFER_NGRAM_CACHE_BITS 16..28 sizes it), so a page the page cache dropped
+#                         since (a prefill sweeps the table through it) is not read from the drive again; the same
+#                         results; passed on as given
 #   NINFER_HOST_CONTEXT_MIB  pinned RAM for conversation checkpoints (default 4096); a checkpoint of a
 #                         470,000-token conversation is 5.6 GiB, so parked conversations of that size need more
 #   NINFER_CPU_WORKERS    CPU threads of the server (default 16)

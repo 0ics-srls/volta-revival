@@ -129,6 +129,13 @@
 //   ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact [--mtp K] [--max-context N]
 //       [--generate N] [TOKENS...]
 //
+// The host row cache for a mapped n-gram table (ngram_row_cache_matches_mapped below, NINFER_NGRAM_ROW_CACHE=1, run
+// with NINFER_NGRAM_MAPPED=1): the same greedy ids, rounds, drafts and acceptances as copying every row from the
+// mapping, and rows kept and served from the cache. The same arguments as --moe-precast-exact.
+//
+//   NINFER_NGRAM_MAPPED=1 ninfer_qwen4_exp_engine_real_test --ngram-row-cache-exact [--mtp K]
+//       [--prompt-lengths N,N] [--max-context N] [--generate N] [TOKENS...]
+//
 // MTP for constrained requests (mtp_constrained_matches_plain below): a greedy JSON-schema request
 // with --mtp-constrained (K drafts, default 3) gives the ids of plain constrained decoding.
 //
@@ -153,6 +160,7 @@
 #include "core/vram_budget.h"
 #include "models/qwen4_exp/execution/expert_stream.h"
 #include "models/qwen4_exp/program/expert_residency.h"
+#include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/program.h"
 #include "ninfer/engine.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -1199,6 +1207,27 @@ int ngram_flag_wait_matches_split(const std::string& artifact, const std::vector
                                [] { return Program::process_ngram_flag_rounds(); }});
 }
 
+// ngram_row_cache_matches_mapped (--ngram-row-cache-exact, NINFER_NGRAM_ROW_CACHE=1): with the n-gram table mapped
+// (the test's environment sets NINFER_NGRAM_MAPPED=1, as serve.sh does), the second Engine keeps the rows of its decode
+// and verification calls in the volume's host row cache and copies them from there when a later call reads them
+// again. The greedy ids (and with --mtp the rounds, drafts and acceptances) equal those of the Engine that copies every
+// row from the mapping; rows must have been kept and served from the cache (give the same prompt twice: the second
+// request decodes the same text, so it reads the first one's rows again).
+int ngram_row_cache_matches_mapped(const std::string& artifact, const std::vector<std::string>& args) {
+    using ninfer::models::qwen4_exp::NgramVolume;
+    const char* mapped = std::getenv("NINFER_NGRAM_MAPPED");
+    if (mapped == nullptr || std::string(mapped) != "1") {
+        throw std::invalid_argument("--ngram-row-cache-exact runs with NINFER_NGRAM_MAPPED=1");
+    }
+    ::unsetenv("NINFER_NGRAM_ROW_CACHE"); // the reference Engine copies every row from the mapping
+    return option_matches_off(artifact, args,
+                              {"mapped table", "mapped table + row cache", "ngram row cache",
+                               // Read when the option's Engine builds its Program.
+                               [](EngineOptions&) { ::setenv("NINFER_NGRAM_ROW_CACHE", "1", 1); },
+                               [] { return NgramVolume::process_kept_rows(); }, nullptr,
+                               [] { return NgramVolume::process_kept_hits(); }});
+}
+
 // partial_ram_residency_matches_full (--partial-ram-exact, FlashNextOptions::partial_ram_residency):
 // with only the experts the VRAM cache does not hold in RAM (the hottest read straight into frames,
 // held only there; promotions from RAM slots; an evicted VRAM-only expert written back first) the
@@ -1701,6 +1730,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--ngram-flag-wait-exact") {
             return ngram_flag_wait_matches_split(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--ngram-row-cache-exact") {
+            return ngram_row_cache_matches_mapped(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--partial-ram-exact") {
             return partial_ram_residency_matches_full(artifact, std::vector<std::string>(args.begin() + 1, args.end()));

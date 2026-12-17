@@ -19,6 +19,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -37,7 +38,27 @@ T read_le(const std::byte* p) {
     return value;
 }
 
+std::atomic<std::uint64_t> g_kept_rows{0}; // NgramVolume::process_kept_rows
+std::atomic<std::uint64_t> g_kept_hits{0}; // NgramVolume::process_kept_hits
+
+// The calling thread's page faults so far (zero where the platform has no per-thread count).
+struct Faults {
+    std::uint64_t major = 0, minor = 0;
+};
+Faults thread_faults() noexcept {
+#if defined(__linux__)
+    rusage usage{};
+    if (::getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return {static_cast<std::uint64_t>(usage.ru_majflt), static_cast<std::uint64_t>(usage.ru_minflt)};
+    }
+#endif
+    return {};
+}
+
 } // namespace
+
+std::uint64_t NgramVolume::process_kept_rows() noexcept { return g_kept_rows.load(std::memory_order_relaxed); }
+std::uint64_t NgramVolume::process_kept_hits() noexcept { return g_kept_hits.load(std::memory_order_relaxed); }
 
 unsigned NgramVolume::cache_bits() noexcept {
     static const unsigned bits = [] {
@@ -126,6 +147,14 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     const std::uint64_t lent_blocks =
         lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
     misses_.clear();
+    // A mapped volume's copies are timed one row at a time (a row's page may have to come from the drive) and the
+    // thread's faults counted; with keep_narrow_rows a narrow call's rows also go to the row cache.
+    const bool mapped        = map_ != nullptr;
+    const bool keep          = mapped && keep_narrow_ && rows.size() <= kNarrowRows;
+    const std::int64_t from  = mapped ? now_ns() : 0;
+    const Faults faults_from = mapped ? thread_faults() : Faults{};
+    const std::uint64_t hits_from = counters_.hits;
+    std::uint64_t kept            = 0;
     // The blocks this call copies from the mapping, asked of the kernel before the first copy: the cold ones are then
     // read together, not one page fault after another.
     advise(rows);
@@ -137,8 +166,24 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             std::memcpy(out.data() + i * row_bytes, cache_.data() + slot * row_bytes, row_bytes);
             ++counters_.hits;
         } else if (block < ram_blocks) {
-            std::memcpy(out.data() + i * row_bytes,
-                        held_ + block * table_.block_bytes + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
+            std::byte* const to = out.data() + i * row_bytes;
+            const std::byte* const at = held_ + block * table_.block_bytes + (rows[i] % table_.rows_per_block) * row_bytes;
+            if (mapped) {
+                const std::int64_t start = now_ns();
+                std::memcpy(to, at, row_bytes);
+                const auto took = static_cast<std::uint64_t>(now_ns() - start);
+                if (took > kWaitedNs) {
+                    ++counters_.waited;
+                    counters_.waited_ns += took;
+                }
+                if (keep) {
+                    tags_[slot] = rows[i];
+                    std::memcpy(cache_.data() + slot * row_bytes, to, row_bytes);
+                    ++kept;
+                }
+            } else {
+                std::memcpy(to, at, row_bytes);
+            }
             ++counters_.ram;
         } else {
             const LentRam* region  = nullptr;
@@ -153,6 +198,15 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             }
             misses_.push_back((block << 32U) | i);
         }
+    }
+    if (mapped) {
+        const Faults faults_to = thread_faults();
+        counters_.mapped_ns += static_cast<std::uint64_t>(now_ns() - from);
+        counters_.major_faults += faults_to.major - faults_from.major;
+        counters_.minor_faults += faults_to.minor - faults_from.minor;
+        // A mapped volume's row cache holds only what keep_narrow_rows put there.
+        g_kept_rows.fetch_add(kept, std::memory_order_relaxed);
+        g_kept_hits.fetch_add(counters_.hits - hits_from, std::memory_order_relaxed);
     }
     counters_.rows += rows.size();
     if (misses_.empty()) { return; }
