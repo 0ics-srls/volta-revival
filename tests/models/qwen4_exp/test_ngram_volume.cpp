@@ -552,6 +552,77 @@ int main() {
                 check(q4::NgramVolume::process_kept_hits() - hits_before == rows_total, "the process counts the kept hits");
                 check(kept.delta.mapped_ns < cold.delta.mapped_ns, "the kept rounds take less time than the cold ones");
             }
+
+            // resident_bytes, a volume without its row cache (NINFER_LEAN_RESERVES), and warm (NINFER_NGRAM_WARM).
+            // After the drop little of the table is resident; a cold pass brings at least its blocks in; a volume
+            // built without the row cache serves the same bytes, caches nothing and refuses keep_narrow_rows; warm
+            // brings the whole table in, in the background.
+            check(drop_page_cache(path, table, blocks), "the page cache dropped the rounds' blocks a third time");
+            {
+                q4::NgramVolume volume(path, table, /*row_cache=*/false);
+                check(!volume.has_row_cache(), "a volume built without its row cache has none");
+                check(volume.resident_bytes() == 0, "an unmapped volume reports no resident bytes");
+                volume.map_whole();
+                const std::uint64_t whole = volume.mapped_bytes();
+                check(whole == table.file_bytes, "the mapping covers the volume file");
+                auto start              = Clock::now();
+                const std::uint64_t low = volume.resident_bytes();
+                const double count_ms   = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                std::printf("resident after the drop: %llu of %llu KiB (counted in %.3f ms)\n",
+                            static_cast<unsigned long long>(low >> 10), static_cast<unsigned long long>(whole >> 10),
+                            count_ms);
+                check(low < blocks.size() * std::uint64_t{kBlockBytes}, "after the drop the rounds' blocks are not resident");
+                const Pass cold = pass(volume);
+                print("mapped, no row cache, cold", cold);
+                check(cold.same, "rows of a volume without its row cache equal the oracle");
+                check(cold.delta.hits == 0 && cold.delta.ram == rows_total, "every row is copied from the mapping");
+                check(!volume.cached(rounds[0]), "a volume without its row cache caches nothing");
+                const std::uint64_t after = volume.resident_bytes();
+                check(after >= low + blocks.size() * std::uint64_t{kBlockBytes} - kBlockBytes,
+                      "a cold pass makes its blocks resident (" + std::to_string(after >> 10) + " KiB)");
+                bool threw = false;
+                try {
+                    volume.keep_narrow_rows(true);
+                } catch (const std::logic_error&) { threw = true; }
+                check(threw, "keep_narrow_rows needs the row cache");
+                check(volume.warm_seconds() < 0.0, "no warm time before warm");
+                start = Clock::now();
+                volume.warm();
+                threw = false;
+                try {
+                    volume.warm();
+                } catch (const std::logic_error&) { threw = true; }
+                check(threw, "warm is called once");
+                const auto deadline = Clock::now() + std::chrono::seconds(60);
+                while ((volume.warm_seconds() < 0.0 || volume.resident_bytes() < whole) && Clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                const double warm_s = std::chrono::duration<double>(Clock::now() - start).count();
+                std::printf("warm: read done in %.3f s, %llu of %llu KiB resident after %.3f s\n", volume.warm_seconds(),
+                            static_cast<unsigned long long>(volume.resident_bytes() >> 10),
+                            static_cast<unsigned long long>(whole >> 10), warm_s);
+                check(volume.warm_seconds() >= 0.0, "the warm thread finishes");
+                check(volume.resident_bytes() == whole, "warm makes the whole table resident");
+                const Pass warm = pass(volume);
+                print("mapped, no row cache, after warm", warm);
+                check(warm.same && warm.delta.waited == 0, "after warm no row waits for the drive");
+            }
+            {
+                // A volume destroyed while it warms stops between chunks.
+                check(drop_page_cache(path, table, blocks), "the page cache dropped the volume before the stop");
+                q4::NgramVolume volume(path, table, false);
+                volume.map_whole();
+                volume.warm();
+            }
+            {
+                // warm before map_whole is refused.
+                q4::NgramVolume volume(path, table, false);
+                bool threw = false;
+                try {
+                    volume.warm();
+                } catch (const std::logic_error&) { threw = true; }
+                check(threw, "warm needs the mapping");
+            }
         }
 #endif
 

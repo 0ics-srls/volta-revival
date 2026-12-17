@@ -69,9 +69,10 @@ unsigned NgramVolume::cache_bits() noexcept {
     return bits;
 }
 
-NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table)
-    : file_(path), table_(table), tags_(std::size_t{1} << cache_bits(), 0xFFFFFFFFU),
-      cache_((std::size_t{1} << cache_bits()) * table.row_bytes), path_(path) {
+NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, bool row_cache)
+    : file_(path), table_(table), tags_(row_cache ? std::size_t{1} << cache_bits() : 0, 0xFFFFFFFFU),
+      cache_(row_cache ? (std::size_t{1} << cache_bits()) * table.row_bytes : 0), path_(path) {
+    row_cache_ = row_cache;
     if (table.block_bytes < 4096 || table.block_bytes % 4096 != 0 || table.header_bytes % 4096 != 0) {
         throw std::runtime_error(path.string() + ": n-gram blocks and header must be whole 4 KiB pages");
     }
@@ -98,6 +99,8 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
 }
 
 NgramVolume::~NgramVolume() {
+    warm_stop_.store(true, std::memory_order_relaxed);
+    if (warm_thread_.joinable()) { warm_thread_.join(); }
     return_borrowed();
     {
         const std::lock_guard lock(keepalive_mutex_);
@@ -120,7 +123,7 @@ void NgramVolume::advise(std::span<const std::uint32_t> rows) const noexcept {
     if (map_ == nullptr) { return; }
     std::uint64_t asked = table_.blocks;
     for (const std::uint32_t row : rows) {
-        if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
+        if (row >= table_.rows || (row_cache_ && tags_[slot_of(row)] == row)) { continue; }
         const std::uint64_t block = row / table_.rows_per_block;
         if (block == asked) { continue; }
         asked = block;
@@ -162,7 +165,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
         const std::size_t slot = slot_of(rows[i]);
         const std::uint64_t block = rows[i] / table_.rows_per_block;
-        if (tags_[slot] == rows[i]) {
+        if (row_cache_ && tags_[slot] == rows[i]) {
             std::memcpy(out.data() + i * row_bytes, cache_.data() + slot * row_bytes, row_bytes);
             ++counters_.hits;
         } else if (block < ram_blocks) {
@@ -259,6 +262,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             if (error) { std::rethrow_exception(error); }
         }
         for (const std::uint64_t miss : misses_) {
+            if (!row_cache_) { break; }
             const auto i           = static_cast<std::size_t>(miss & 0xFFFFFFFFULL);
             const std::size_t slot = slot_of(rows[i]);
             tags_[slot]            = rows[i];
@@ -272,6 +276,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
                                          const std::byte* row =
                                              block.data() + (rows[i] % table_.rows_per_block) * row_bytes;
                                          std::memcpy(out.data() + i * row_bytes, row, row_bytes);
+                                         if (!row_cache_) { continue; }
                                          const std::size_t slot = slot_of(rows[i]);
                                          tags_[slot]            = rows[i];
                                          std::memcpy(cache_.data() + slot * row_bytes, row, row_bytes);
@@ -286,9 +291,59 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
 
 bool NgramVolume::cached(std::span<const std::uint32_t> rows) const noexcept {
     for (const std::uint32_t row : rows) {
-        if (row >= table_.rows || tags_[slot_of(row)] != row) { return false; }
+        if (row >= table_.rows || !row_cache_ || tags_[slot_of(row)] != row) { return false; }
     }
     return true;
+}
+
+void NgramVolume::keep_narrow_rows(bool on) {
+    if (on && !row_cache_) { throw std::logic_error("n-gram volume: keep_narrow_rows needs the row cache"); }
+    keep_narrow_ = on;
+}
+
+std::uint64_t NgramVolume::resident_bytes() const {
+#if defined(__linux__)
+    if (map_ == nullptr) { return 0; }
+    constexpr std::size_t kPage = 4096;
+    residency_.resize((map_bytes_ + kPage - 1) / kPage);
+    if (::mincore(map_, map_bytes_, residency_.data()) != 0) { return 0; }
+    std::uint64_t pages = 0;
+    for (const unsigned char page : residency_) { pages += page & 1U; }
+    return std::min<std::uint64_t>(pages * kPage, map_bytes_);
+#else
+    return 0;
+#endif
+}
+
+void NgramVolume::warm() {
+    if (map_ == nullptr || warm_thread_.joinable()) {
+        throw std::logic_error("n-gram volume: warm is called once, after map_whole");
+    }
+    warm_thread_ = std::thread([this] {
+        const std::int64_t start = now_ns();
+#if defined(__linux__)
+        // Read, not advised: the kernel caps a MADV_WILLNEED or POSIX_FADV_WILLNEED call at the readahead window
+        // (force_page_cache_ra: max(io_pages, ra_pages), ~1 MiB on the server's drive), so advice over 64 MiB read
+        // ~1 MiB. Buffered reads of a descriptor of its own fill the same page cache the mapping is served from.
+        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            std::vector<std::byte> buffer(kWarmChunk);
+            for (std::size_t at = 0; at < map_bytes_ && !warm_stop_.load(std::memory_order_relaxed); at += kWarmChunk) {
+                const ::ssize_t got =
+                    ::pread(fd, buffer.data(), std::min(kWarmChunk, map_bytes_ - at), static_cast<::off_t>(at));
+                if (got <= 0) { break; }
+            }
+            (void)::close(fd);
+        }
+#endif
+        warm_ns_.store(now_ns() - start, std::memory_order_release);
+    });
+}
+
+double NgramVolume::warm_seconds() const noexcept {
+    const std::int64_t ns = warm_ns_.load(std::memory_order_acquire);
+    return ns < 0 ? -1.0 : static_cast<double>(ns) * 1e-9;
 }
 
 std::size_t NgramVolume::uncached(std::span<const std::uint32_t> rows) const noexcept {
@@ -297,7 +352,7 @@ std::size_t NgramVolume::uncached(std::span<const std::uint32_t> rows) const noe
         lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
     std::size_t missing            = 0;
     for (const std::uint32_t row : rows) {
-        if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
+        if (row >= table_.rows || (row_cache_ && tags_[slot_of(row)] == row)) { continue; }
         const std::uint64_t block = row / table_.rows_per_block;
         if (block < ram_blocks) { continue; }
         const LentRam* region  = nullptr;

@@ -43,8 +43,10 @@ namespace ninfer::models::qwen4_exp {
 
 class NgramVolume {
 public:
-    // Validates the header against the artifact's table geometry, row format and volume id.
-    NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table);
+    // Validates the header against the artifact's table geometry, row format and volume id. Without `row_cache` the
+    // host row cache is not allocated (cache_bytes saved): only for a volume that will be mapped (map_whole), whose
+    // rows the cache serves only with keep_narrow_rows; a volume that reads its blocks itself needs it.
+    NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, bool row_cache = true);
     ~NgramVolume();
     NgramVolume(const NgramVolume&)            = delete;
     NgramVolume& operator=(const NgramVolume&) = delete;
@@ -110,8 +112,23 @@ public:
     // spends a 4 KiB page on each such row (a 21.8 GB table of 72-byte rows, ~20 GiB of RAM left to it beside the
     // pinned experts and context cache, and a prefill that sweeps nearly every block through it); the row cache
     // spends the row's bytes. Wider calls (prefill) do not fill it, so they cannot sweep it either. The same bytes.
-    void keep_narrow_rows(bool on) noexcept { keep_narrow_ = on; }
+    // Throws std::logic_error when turned on for a volume built without its row cache.
+    void keep_narrow_rows(bool on);
     static constexpr std::size_t kNarrowRows = 4096;
+    [[nodiscard]] bool has_row_cache() const noexcept { return row_cache_; }
+
+    // A mapped volume: the bytes of the mapping the page cache holds now (mincore over the whole mapping; ~5.3M pages
+    // for a 21.8 GB table, one call), and the mapping's size. 0 when not mapped or when mincore fails.
+    [[nodiscard]] std::uint64_t resident_bytes() const;
+    [[nodiscard]] std::uint64_t mapped_bytes() const noexcept { return map_bytes_; }
+    // A mapped volume: reads the whole table into the page cache on a thread of its own (buffered sequential reads
+    // of kWarmChunk on a descriptor of its own; MADV_WILLNEED would read only a readahead window a call), so the call
+    // returns at once and the thread takes the drive's sequential read of the table. Nothing is pinned: the kernel
+    // keeps the pages while memory is free. Once per volume, after map_whole; the destructor stops it between chunks.
+    void warm();
+    static constexpr std::size_t kWarmChunk = 8U << 20;
+    // Seconds the warm thread took to read the whole table; negative while it runs or when warm was not called.
+    [[nodiscard]] double warm_seconds() const noexcept;
     // Process-wide, for tests: rows keep_narrow_rows put in a mapped volume's row cache, and rows a mapped volume's
     // row cache served.
     [[nodiscard]] static std::uint64_t process_kept_rows() noexcept;
@@ -189,6 +206,11 @@ private:
     std::atomic<std::uint64_t> ram_loaded_{0};
     mutable std::atomic<bool> reading_{false};
     bool keep_narrow_ = false; // keep_narrow_rows
+    bool row_cache_   = true;  // tags_ and cache_ allocated
+    mutable std::vector<unsigned char> residency_; // resident_bytes' mincore vector
+    std::thread warm_thread_;
+    std::atomic<bool> warm_stop_{false};
+    std::atomic<std::int64_t> warm_ns_{-1};
     std::atomic<bool> ram_stop_{false};
     std::thread ram_thread_;
     std::mutex ram_mutex_;     // ram_running_, borrowed_

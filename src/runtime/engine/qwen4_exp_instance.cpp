@@ -662,7 +662,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         flag.ngram_flag_wait = next.ngram_flag_wait;
         demand.later_pinned += models::qwen4_exp::plan_ngram_flag_wait(flag).pinned;
     }
-    demand.pageable     = (config.ple ? models::qwen4_exp::NgramVolume::cache_bytes(config.ple->table) : 0) +
+    // The n-gram volume's host row cache, unless NINFER_LEAN_RESERVES=1 leaves it out (a mapped table that never reads it).
+    demand.pageable = (config.ple && models::qwen4_exp::ngram_row_cache_needed()
+                           ? models::qwen4_exp::NgramVolume::cache_bytes(config.ple->table)
+                           : 0) +
                       cpu_misses_pageable;
     // Decoded media: the frontend's cache up to its budget, and in flight at most one prompt's patches
     // (one prompt per lane; a prompt's vision tokens are bounded by the context).
@@ -721,7 +724,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // experts (the warm start's ranking) in VRAM. The state is read here once and handed to the
         // Program, which seeds its counts from it.
         const std::uint32_t keys = config.num_hidden_layers * config.moe->experts; // plan_load refused a dense model
+        // NINFER_LEAN_RESERVES=1: the reserves sized from the measured peaks (memory_plan.h).
+        const bool lean = models::qwen4_exp::lean_reserves_enabled();
         models::qwen4_exp::PartialRamDemand need;
+        if (lean) { need.spares_per_layer = models::qwen4_exp::kLeanPartialSparesPerLayer; }
         need.experts     = config.moe->experts;
         need.strides     = plan.expert_record_strides();
         need.frame_bytes = device_plan.expert_record_stride;
@@ -777,15 +783,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 const std::int32_t wc = models::qwen4_exp::configured_wide_chunk();
                 // ~160 KiB/token measured workspace + DMA ring. Keep the ring pad lean: the live
                 // lend path already sizes the ring from measured stream width.
-                const std::uint64_t est_work = static_cast<std::uint64_t>(wc) * (180ULL << 10);
-                lend_frames = static_cast<std::uint32_t>((est_work + need.frame_bytes - 1) / need.frame_bytes) + 280U;
+                const std::uint64_t per_token = lean ? models::qwen4_exp::kLeanLendBytesPerToken : (180ULL << 10);
+                const std::uint32_t pad       = lean ? models::qwen4_exp::kLeanLendPadFrames : 280U;
+                const std::uint64_t est_work  = static_cast<std::uint64_t>(wc) * per_token;
+                lend_frames = static_cast<std::uint32_t>((est_work + need.frame_bytes - 1) / need.frame_bytes) + pad;
             }
             const std::uint32_t reserve_frames = kv_shrink_frames + lend_frames;
             auto slot_need   = need;
             slot_need.frames = need.frames > reserve_frames ? need.frames - reserve_frames : 0U;
             // Dual-resident reclaimable copies already act as write-back headroom; one spare/layer
-            // is enough for the cold 1M lend on a host that also pins Official.
-            if (wide_lend) { slot_need.spares_per_layer += 1U; }
+            // is enough for the cold 1M lend on a host that also pins Official. Lean: the spares stay at its count.
+            if (wide_lend && !lean) { slot_need.spares_per_layer += 1U; }
             const auto slot_plan = models::qwen4_exp::plan_partial_ram(slot_need);
             demand.expert_banks               = slot_plan.bytes;
             program_options.partial_slots     = slot_plan.slots;
@@ -794,7 +802,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             // admission does not depend on starving the startup cache.
             program_options.partial_vram_keys = partial_plan.vram_keys;
             report("partial RAM residency (" + std::string(elastic_kv ? "elastic KV" : "static KV") +
-                   std::string(wide_lend ? " + wide lend" : "") + "): " +
+                   std::string(wide_lend ? " + wide lend" : "") +
+                   (lean ? ", lean reserves: lend " + std::to_string(lend_frames) + " frames, " +
+                               std::to_string(slot_need.spares_per_layer) + " spares a layer"
+                         : std::string()) +
+                   "): " +
                    std::to_string(partial_plan.vram_keys.size()) + " of " + std::to_string(keys) +
                    " experts held in startup VRAM (" + std::to_string(need.frames) +
                    " frames), RAM slots sized for " + std::to_string(mib(slot_plan.bytes)) + " MiB (" +

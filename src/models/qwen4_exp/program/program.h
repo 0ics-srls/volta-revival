@@ -656,6 +656,14 @@ struct ProgramOptions {
 // Reads NINFER_PARTIAL_WIDE_LEND=1: allows wide prefill to temporarily lend frames (workspace + DMA
 // ring) from --partial-ram-residency with VRAM->RAM write-back and return them immediately for decode.
 [[nodiscard]] bool partial_wide_lend_enabled() noexcept;
+// Reads NINFER_LEAN_RESERVES=1: the RAM reserves sized from what the server was measured to use, not the worst case
+// (memory_plan.h: the wide lend's RAM slots at kLeanLendBytesPerToken a column of a wide call plus kLeanLendPadFrames,
+// kLeanPartialSparesPerLayer spare slots a layer), and no n-gram row cache where nothing would use it
+// (ngram_row_cache_needed).
+[[nodiscard]] bool lean_reserves_enabled() noexcept;
+// Whether the n-gram volume allocates its host row cache: always, except with NINFER_LEAN_RESERVES=1 for a mapped
+// table (NINFER_NGRAM_MAPPED=1) without NINFER_NGRAM_ROW_CACHE=1, which never reads it. Read when asked.
+[[nodiscard]] bool ngram_row_cache_needed() noexcept;
 // Reads NINFER_FULL_CACHE_WIDE_MIN (default 8192; 0 off): the prompt tokens from which a cache holding
 // every expert still lends frames for wide prefill calls.
 [[nodiscard]] std::int32_t full_cache_wide_min() noexcept;

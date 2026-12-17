@@ -1256,7 +1256,8 @@ public:
         }
         if (c_.ple) {
             // The PLE layer's n-gram volume (a model without a PLE layer reads none).
-            volume_.emplace(options_.ngram_volume, c_.ple->table);
+            // NINFER_LEAN_RESERVES=1 leaves out the row cache a mapped table without NINFER_NGRAM_ROW_CACHE never reads.
+            volume_.emplace(options_.ngram_volume, c_.ple->table, ngram_row_cache_needed());
             hash_.emplace(c_.ple->ngram, 0);
             // A read after ngram_keepalive_ms of idleness within a minute of a request keeps the
             // volume's drive awake (a zero period leaves the keep-alive off).
@@ -1738,6 +1739,17 @@ public:
         device_.synchronize();
         report_startup();
         if (options_.context_cache_bytes != 0 || options_.context_nvme_bytes != 0) { setup_context_cache(); }
+        // NINFER_NGRAM_WARM=1 with a mapped table: once the model is loaded (the weights' reads off the drive), the
+        // whole table is read into the page cache on a thread of the volume's, so the first answers do not fault their
+        // rows in one at a time.
+        if (volume_ && volume_->mapped() && detail::env_whole("NINFER_NGRAM_WARM", 0, 1, 0) == 1) {
+            const std::uint64_t resident = volume_->resident_bytes();
+            volume_->warm();
+            ngram_warm_ = true;
+            diagnostic("NINFER_NGRAM_WARM: the n-gram table's " + std::to_string(volume_->mapped_bytes() >> 20) +
+                       " MiB being read into the page cache in the background (" + std::to_string(resident >> 20) +
+                       " MiB resident at the start)");
+        }
     }
 
     ~ProgramImpl() noexcept {
@@ -8463,6 +8475,21 @@ private:
                               static_cast<unsigned long long>(n.major_faults - z.major_faults),
                               static_cast<unsigned long long>(n.minor_faults - z.minor_faults));
                 rows_mapped = figure;
+                // The table's pages the page cache holds now, and with NINFER_NGRAM_WARM=1 the warm thread's state.
+                const std::uint64_t resident = volume_->resident_bytes(), whole = volume_->mapped_bytes();
+                std::snprintf(figure, sizeof(figure), "; table resident %llu of %llu MiB (%.1f%%)",
+                              static_cast<unsigned long long>(resident >> 20), static_cast<unsigned long long>(whole >> 20),
+                              whole != 0 ? 100.0 * static_cast<double>(resident) / static_cast<double>(whole) : 0.0);
+                rows_mapped += figure;
+                if (ngram_warm_) {
+                    const double warm = volume_->warm_seconds();
+                    if (warm < 0.0) {
+                        rows_mapped += ", warm read still running";
+                    } else {
+                        std::snprintf(figure, sizeof(figure), ", warm read done in %.1f s", warm);
+                        rows_mapped += figure;
+                    }
+                }
             }
             char text[6144];
             std::snprintf(text, sizeof(text),
@@ -8788,6 +8815,7 @@ private:
     std::vector<std::int32_t> ngram_window_; // ngram_window_rows' token window, kept between calls
     std::vector<std::byte> prefetch_sink_; // the anchor prefetch's rows, read only to fill the volume's cache
     bool advise_rows_ = false;                   // NINFER_NGRAM_ADVISE=1 on a mapped table (advise_rows)
+    bool ngram_warm_  = false;                   // NINFER_NGRAM_WARM=1: the volume warms the mapped table
     std::vector<std::uint32_t> advise_row_ids_; // advise_rows' scratch
     Clock::time_point expert_state_saved_{};
     std::uint64_t expert_state_routed_ = 0;
@@ -9001,6 +9029,20 @@ bool partial_wide_lend_enabled() noexcept {
         return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return on;
+}
+
+bool lean_reserves_enabled() noexcept {
+    static const bool on = [] {
+        const char* value = std::getenv("NINFER_LEAN_RESERVES");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return on;
+}
+
+bool ngram_row_cache_needed() noexcept {
+    if (!lean_reserves_enabled() || !detail::ngram_mapped_requested()) { return true; }
+    const char* value = std::getenv("NINFER_NGRAM_ROW_CACHE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
 std::int32_t configured_wide_chunk() noexcept {

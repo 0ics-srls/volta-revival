@@ -73,6 +73,14 @@
 #                         rows, 72 MiB; NINFER_NGRAM_CACHE_BITS 16..28 sizes it), so a page the page cache dropped
 #                         since (a prefill sweeps the table through it) is not read from the drive again; the same
 #                         results; passed on as given
+#   NINFER_NGRAM_WARM=1   with it, once the model is loaded the whole table is read into the page cache in the
+#                         background (buffered sequential reads, ~50 s at the drive's 440 MB/s; nothing pinned); the
+#                         request line reports how much of it is resident; passed on as given
+#   NINFER_LEAN_RESERVES=1  the RAM slots of --partial-ram-residency sized from what was measured, not the worst case:
+#                         the wide lend at 96 KiB a column plus 64 frames (measured peak 74 KiB), 5 spare slots a
+#                         layer; and no n-gram row cache for a mapped table without NINFER_NGRAM_ROW_CACHE; the
+#                         same results (a lend the slots cannot hold is refused: that prompt prefills through the
+#                         static route); passed on as given
 #   NINFER_HOST_CONTEXT_MIB  pinned RAM for conversation checkpoints (default 4096); a checkpoint of a
 #                         470,000-token conversation is 5.6 GiB, so parked conversations of that size need more
 #   NINFER_CPU_WORKERS    CPU threads of the server (default 16)

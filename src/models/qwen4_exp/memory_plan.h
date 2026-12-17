@@ -254,6 +254,13 @@ inline constexpr std::uint64_t kNgramRamMargin = 2 * kLedgerGiB;
 // one per column, at most 8). Correctness never depends on them: an eviction without a free slot
 // reclaims a copy, or waits for a later round.
 inline constexpr std::uint32_t kPartialSparesPerLayer = 16;
+// NINFER_LEAN_RESERVES=1 (program.h lean_reserves_enabled): 5 spares a layer, the promotions of a round being at most
+// one a layer at the server's decode promotion interval (64 tokens); and the wide lend's RAM slots sized from its
+// measured peak (run 20261217-1417: workspace peak 1216 MiB for calls of 16,384 columns, 74 KiB a column) at 96 KiB a
+// column plus 64 frames, instead of 180 KiB plus 280 frames.
+inline constexpr std::uint32_t kLeanPartialSparesPerLayer = 5;
+inline constexpr std::uint64_t kLeanLendBytesPerToken    = 96ULL << 10;
+inline constexpr std::uint32_t kLeanLendPadFrames        = 64;
 // The frames the load leaves unfilled: the Program sizes the cache once the dense weights are loaded,
 // and a cache smaller than the startup check predicted must still hold every VRAM-only expert. The
 // unfilled frames serve as cache frames whose experts keep RAM copies.

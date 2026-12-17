@@ -278,6 +278,12 @@ ninfer_add_test_variant(ninfer_qwen4_exp_ngram_row_cache_test
   ninfer_qwen4_exp_engine_real_test --ngram-row-cache-exact --mtp 3 --prompt-lengths 300,300)
 set_tests_properties(ninfer_qwen4_exp_ngram_row_cache_test PROPERTIES SKIP_RETURN_CODE 77
   ENVIRONMENT "NINFER_NGRAM_MAPPED=1")
+# The same with NINFER_LEAN_RESERVES=1 (the reference Engine's volume has no row cache) and NINFER_NGRAM_WARM=1 (each
+# Engine asks the whole table into the page cache at startup): the same ids, rounds, drafts and acceptances.
+ninfer_add_test_variant(ninfer_qwen4_exp_ngram_row_cache_lean_test
+  ninfer_qwen4_exp_engine_real_test --ngram-row-cache-exact --mtp 3 --prompt-lengths 300,300)
+set_tests_properties(ninfer_qwen4_exp_ngram_row_cache_lean_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_NGRAM_MAPPED=1;NINFER_LEAN_RESERVES=1;NINFER_NGRAM_WARM=1")
 
 # GPU, real artifact with the MTP drafter (skips otherwise): gdn_async_commit_matches_serial, the
 # engine test's --gdn-async-commit-exact mode. Greedy ids with --gdn-async-commit (a continuing
@@ -349,6 +355,11 @@ set_tests_properties(ninfer_peer_qwen4_prefill_test PROPERTIES SKIP_RETURN_CODE 
 ninfer_add_test_variant(ninfer_peer_qwen4_refused_lend_test ninfer_peer_qwen4_forward_test --refused-lend)
 set_tests_properties(ninfer_peer_qwen4_refused_lend_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
   ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0")
+# The same with the lean reserves (NINFER_LEAN_RESERVES=1): RAM slots for the wide lend sized at 96 KiB a column plus
+# 64 frames and 5 spares a layer. The refused and the granted lends give the same answers as before.
+ninfer_add_test_variant(ninfer_peer_qwen4_refused_lend_lean_test ninfer_peer_qwen4_forward_test --refused-lend)
+set_tests_properties(ninfer_peer_qwen4_refused_lend_lean_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
+  ENVIRONMENT "CUDA_MODULE_LOADING=EAGER;NINFER_PARTIAL_ELASTIC_KV=1;NINFER_PARTIAL_WIDE_LEND=1;NINFER_WIDE_CHUNK=8192;NINFER_NGRAM_COLD_RAMP=0;NINFER_LEAN_RESERVES=1")
 # The peer leg's bench (--bench): a 17,000-token prompt, then a 33,000-token one, with NINFER_PEER_PREFILL=1 in
 # serve.sh's calls of 16,384 columns, on a 12 GiB expert cache, at resident shares 0, 50 and 100; its figures are the
 # request lines' peer prefill clauses in the log. The second runs the same in interleaved halves
