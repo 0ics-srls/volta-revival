@@ -44,6 +44,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/weight.h"
 #include "ops/linear/ggml/ggml_tensor_core_sm70.h"
+#include "ops/decode_bench_common.h"
 #include "ops/op_tester.h"
 #include "ops/qsa/launch.h"
 
@@ -78,6 +79,13 @@ using ninfer::QType;
 using ninfer::Tensor;
 using ninfer::Weight;
 using ninfer::WorkspaceArena;
+using ninfer::test::decode_bench::bf16_values;
+using ninfer::test::decode_bench::env_int;
+using ninfer::test::decode_bench::filled;
+using ninfer::test::decode_bench::Graph;
+using ninfer::test::decode_bench::q8_bytes;
+using ninfer::test::decode_bench::q8_weight;
+using ninfer::test::decode_bench::stage_mean_us;
 
 // Qwen4-35B-A3B's attention and indexer.
 constexpr int kHidden = 2048, kHeads = 16, kKvHeads = 2, kD = 256, kRotary = 64;
@@ -97,14 +105,6 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-int env_int(const char* name, int fallback, int lo, int hi) {
-    const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0') { return fallback; }
-    const int n = std::atoi(value);
-    if (n < lo || n > hi) { throw std::invalid_argument(std::string(name) + " out of range"); }
-    return n;
-}
-
 ops::QsaIndexerGeometry geometry() {
     return {.index_heads      = kIndexHeads,
             .index_head_dim   = kDi,
@@ -116,73 +116,7 @@ ops::QsaIndexerGeometry geometry() {
             .unit_offset_norm = false};
 }
 
-// Random bytes, made once and copied over every buffer (the bench needs distinct addresses, not distinct values).
-const std::vector<std::uint8_t>& noise() {
-    static const std::vector<std::uint8_t> bytes = [] {
-        std::vector<std::uint8_t> out(32ULL << 20);
-        std::mt19937 rng(20261217U);
-        for (std::size_t i = 0; i < out.size(); i += 4) {
-            const std::uint32_t word = rng();
-            std::memcpy(out.data() + i, &word, 4);
-        }
-        return out;
-    }();
-    return bytes;
-}
-
-// `bytes` of a repeating pattern: the noise, or the noise with each `stride`-byte record's first two bytes set to
-// `head` (a GGML Q8_0 block's FP16 scale), or every 16-bit word set to `head` when stride is 2.
-DeviceBuffer filled(std::size_t bytes, std::size_t stride = 0, std::uint16_t head = 0) {
-    DeviceBuffer d(bytes);
-    const auto& src = noise();
-    // A whole number of records a chunk, so the pattern stays in step across chunks.
-    std::vector<std::uint8_t> chunk(std::min(bytes, stride == 0 ? src.size() : src.size() / stride * stride));
-    std::memcpy(chunk.data(), src.data(), chunk.size());
-    if (stride != 0) {
-        for (std::size_t i = 0; i + 2 <= chunk.size(); i += stride) { std::memcpy(chunk.data() + i, &head, 2); }
-    }
-    for (std::size_t offset = 0; offset < bytes; offset += chunk.size()) {
-        d.copy_from_host(chunk.data(), std::min(chunk.size(), bytes - offset), offset);
-    }
-    return d;
-}
-
-// BF16 values in [-1, 1): random sign and mantissa over exponents 2^-4 .. 2^-1. With `spread` > 0 every run of 128
-// values (one pooled key) is scaled by its own 2^-s, s uniform in [0, spread]: the keys' norms then differ by up to
-// 2^spread, so their scores spread over that many octaves instead of crowding a few.
-DeviceBuffer bf16_values(std::size_t count, std::uint32_t seed, int spread = 0) {
-    std::vector<std::uint16_t> host(count);
-    std::mt19937 rng(seed);
-    std::uint32_t shift = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (spread > 0 && i % 128 == 0) { shift = rng() % static_cast<std::uint32_t>(spread + 1); }
-        const std::uint32_t r = rng();
-        host[i] = static_cast<std::uint16_t>((r & 0x8000U) | ((0x7BU + ((r >> 8) & 3U) - shift) << 7) | (r & 0x7FU));
-    }
-    DeviceBuffer d(count * 2);
-    d.copy_from_host(host.data(), count * 2);
-    return d;
-}
-
-Weight q8_weight(int n, int k, const void* blocks) {
-    const ninfer::GgmlBlock block = ninfer::ggml_block(QType::GGML_Q8_0);
-    Weight w;
-    w.payload       = blocks;
-    w.payload_bytes = static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k / block.values) * block.bytes;
-    w.qtype         = QType::GGML_Q8_0;
-    w.layout        = ninfer::QuantLayout::GgmlBlocks;
-    w.ndim          = 2;
-    w.n = w.shape[0] = w.padded_shape[0] = n;
-    w.k = w.shape[1] = w.padded_shape[1] = k;
-    w.qdata                              = blocks;
-    w.group                              = static_cast<std::int32_t>(block.values);
-    w.group_size                         = block.values;
-    return w;
-}
-
-std::size_t q8_bytes(int n, int k) { return static_cast<std::size_t>(n) * static_cast<std::size_t>(k / 32) * 34; }
-
-// One attention layer's parameters and state.
+// One attention layer's parameters and state (the pooled keys' spread: decode_bench::bf16_values).
 struct Layer {
     DeviceBuffer query_gate_blocks, key_blocks, value_blocks, output_blocks;
     DeviceBuffer index_query_rows, index_key_rows;
@@ -405,26 +339,6 @@ void report_threshold_bins(const Layer& l, const Temporaries& m, const std::vect
     }
 }
 
-struct Graph {
-    cudaGraph_t graph    = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    ~Graph() {
-        if (exec != nullptr) { cudaGraphExecDestroy(exec); }
-        if (graph != nullptr) { cudaGraphDestroy(graph); }
-    }
-    void capture(cudaStream_t s, const std::function<void(cudaStream_t)>& body) {
-        t::cuda_check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
-        body(s);
-        t::cuda_check(cudaStreamEndCapture(s, &graph), "end capture");
-        t::cuda_check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
-    }
-    [[nodiscard]] std::size_t nodes() const {
-        std::size_t n = 0;
-        t::cuda_check(cudaGraphGetNodes(graph, nullptr, &n), "nodes");
-        return n;
-    }
-};
-
 int run() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -534,10 +448,7 @@ int run() {
         slots.copy_to_host(host.data(), slots.bytes);
         return host;
     };
-    const auto mean_us = [](const std::vector<std::uint64_t>& h, int stage, int stages) {
-        const std::uint64_t n = h[static_cast<std::size_t>(stages + stage)];
-        return n == 0 ? 0.0 : static_cast<double>(h[static_cast<std::size_t>(stage)]) / static_cast<double>(n) * 1.0e-3;
-    };
+    const auto mean_us = stage_mean_us;
 
     // One measurement of the route the process takes now: the layer's time (returned with the select's) and the table.
     const auto measure = [&]() -> std::pair<double, double> {
@@ -556,7 +467,7 @@ int run() {
             auto scope = work.scope();
             Graph g;
             g.capture(stream, [&](cudaStream_t s) { run_op(op, *stack[0], call, tmp[0], s); });
-            kernels[static_cast<std::size_t>(op)] = g.nodes();
+            kernels[static_cast<std::size_t>(op)] = g.kernels();
         }
         Graph per_op, per_layer;
         per_op.capture(stream, [&](cudaStream_t s) {

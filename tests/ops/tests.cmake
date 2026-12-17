@@ -293,6 +293,20 @@ ninfer_add_op_test(ninfer_qsa_decode_bench_test
 ninfer_add_test_variant(ninfer_qsa_decode_bench_spread_test ninfer_qsa_decode_bench_test)
 set_tests_properties(ninfer_qsa_decode_bench_spread_test PROPERTIES
   ENVIRONMENT "NINFER_TEST_QSA_BENCH_KEY_SPREAD=4" SKIP_RETURN_CODE 77)
+# The decode round's mix and routing stages on device 0: Qwen4-35B-A3B's forty layers at four columns (the int8 mixers,
+# the BF16 router, the fused routing with its A8 cast, the shared expert on a side stream), today's route and
+# --hc-fused-read's, replayed as graphs with and without the decode clock's stage marks; every route's outputs must
+# equal today's bit for bit. Then a model of the layer's surroundings (GDN and expert reads, the wait for the peer)
+# without and with NINFER_L2_PREFETCH_NEXT's prefetch, and a probe of one mixer call cold, warm and prefetched. The
+# figures are in the log.
+ninfer_add_op_test(ninfer_hc_route_decode_bench_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hc_route_decode_bench.cu"
+  LIBRARIES ninfer_ops)
+# The same with one layer replayed: its ~13 MB of weights stay in L2 (the stages' time with their weights hot; no
+# surroundings model).
+ninfer_add_test_variant(ninfer_hc_route_decode_bench_hot_test ninfer_hc_route_decode_bench_test)
+set_tests_properties(ninfer_hc_route_decode_bench_hot_test PROPERTIES
+  ENVIRONMENT "NINFER_TEST_HC_BENCH_LAYERS=1" SKIP_RETURN_CODE 77)
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.
 ninfer_add_op_test(ninfer_attention_key_mass_test
