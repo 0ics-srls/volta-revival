@@ -304,6 +304,14 @@ std::uint64_t digest_of(const std::uint16_t* y, const std::vector<std::int32_t>&
 // outputs must equal those of the run without them, bit for bit; after each set, the calls at 469k with the library's
 // stage split (NINFER_PEER_NARROW_PROFILE).
 int bench(const Library& library) {
+    // NINFER_TEST_PEER_BENCH_AT_469K=1 (for a profiler, the component's `profila`): only the calls at 469k, with
+    // serve.sh's switches, timed and not compared.
+    if (const char* only = std::getenv("NINFER_TEST_PEER_BENCH_AT_469K"); only != nullptr && std::strcmp(only, "1") == 0) {
+        check(setenv("NINFER_PEER_NARROW_FIT", "1", 1) == 0 && setenv("NINFER_PEER_FUSED_INPUT", "1", 1) == 0, "setenv");
+        BenchReference unused;
+        bench_variant(library, unused, true);
+        return 0;
+    }
     // The switches, read when a peer opens; each line adds to the one before (the steps of the narrow call's cut).
     constexpr std::array<const char*, 5> kSwitches = {"NINFER_PEER_NARROW_FIT", "NINFER_PEER_NARROW_REGISTERS",
                                                       "NINFER_PEER_GATHER_ONCE", "NINFER_PEER_FUSED_INPUT",
