@@ -25,3 +25,5 @@ endforeach()
 
 # After every test above exists: label each one cpu or gpu (see the file for what that means).
 include(cmake/TestGpuClasses.cmake)
+# And the tests of what runs in service, labelled servizio for the gate before a tag (see the file).
+include(cmake/TestServiceLabels.cmake)
