@@ -359,6 +359,13 @@ bool decode_stages_requested() { return env_whole("NINFER_DECODE_STAGES", 0, 1, 
 // when the peer's cache must make room it evicts first the records this GPU holds, never asked of it in decode. Where
 // the peer keeps its records changes, not what it computes. Off (the default): least recently used.
 bool peer_evict_held_requested() { return env_whole("NINFER_PEER_EVICT_HELD", 0, 1, 0) == 1; }
+// NINFER_PREFILL_EXECUTION_GAP=n: a prefill call ends at the typed rewrite's execution frontier only n
+// tokens or more after the last one it ended at (prefill_splits). Every assistant turn has one to three,
+// so a conversation of hundreds of turns otherwise reads its prompt again in calls of a few hundred
+// tokens: 1,100 t/s at 450k against 3,100 at 216k (18/12). 0, the default, ends a call at every one.
+std::uint32_t prefill_execution_gap() {
+    return static_cast<std::uint32_t>(env_whole("NINFER_PREFILL_EXECUTION_GAP", 0, 1'048'576, 0));
+}
 // --peer-device: NINFER_PEER_PCIE_DIVISOR=n keeps misses / n of each verification or decode layer call on the
 // primary (which then reads them over PCIe); 0, the default, keeps none.
 int peer_pcie_divisor() {
@@ -2429,7 +2436,7 @@ public:
         std::vector<std::uint32_t> capture_frontiers;
         capture_frontiers.reserve(groups.size());
         for (const auto& group : groups) { capture_frontiers.push_back(group.frontier); }
-        base->splits = prefill_splits(capture_frontiers, execution, n);
+        base->splits = prefill_splits(capture_frontiers, execution, n, prefill_execution_gap());
 
         // What a source restoring before an image leaves to encode (inspect_source's pricing).
         for (const auto& item : data.vision_items) {

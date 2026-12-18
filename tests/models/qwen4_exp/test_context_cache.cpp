@@ -290,6 +290,27 @@ void test_prefill_splits() {
     std::printf("ok: prefill splits include execution frontiers\n");
 }
 
+// With a minimum gap, an execution frontier closer than it to the last one kept is skipped (a
+// conversation of hundreds of assistant turns otherwise prefills in calls of a few hundred tokens);
+// the rule reads only the frontiers before it, so a resumed and a cold run still split alike, and
+// every capture frontier stays a split.
+void test_prefill_splits_with_a_minimum_gap() {
+    const std::uint32_t execution[] = {300, 900, 8500, 9000, 17000, 17100, 30000};
+    const std::uint32_t captures[]  = {9050, 25000};
+    require(prefill_splits({}, execution, 40000, 8192) == std::vector<std::uint32_t>({8500, 17000, 30000}),
+            "execution frontiers closer than the gap to the last kept are skipped");
+    require(prefill_splits(captures, execution, 40000, 8192) ==
+                std::vector<std::uint32_t>({8500, 9050, 17000, 25000, 30000}),
+            "capture frontiers stay splits and do not move the execution rule");
+    require(prefill_splits(captures, execution, 40000, 0) == prefill_splits(captures, execution, 40000),
+            "a gap of 0 keeps every execution frontier");
+    const std::uint32_t prefix[] = {300, 900, 8500, 9000};
+    const auto whole             = prefill_splits({}, execution, 40000, 8192);
+    const auto first             = prefill_splits({}, prefix, 40000, 8192);
+    require(std::equal(first.begin(), first.end(), whole.begin()), "a prompt's prefix splits as the prompt does");
+    std::printf("ok: prefill splits skip execution frontiers closer than the minimum gap\n");
+}
+
 // A source before an image is priced with the image's encode; one past it is not (the suffix
 // intersection rule, the same set plan_lane_vision encodes).
 void test_prefill_work_media() {
@@ -702,6 +723,7 @@ int main() {
         test_prefix_and_recovery_loss();
         test_capture_ownership();
         test_prefill_splits();
+        test_prefill_splits_with_a_minimum_gap();
         test_prefill_work_media();
         test_ledger_fit();
         test_free_callback();

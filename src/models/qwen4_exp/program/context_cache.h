@@ -177,10 +177,14 @@ struct MediaCost {
 
 // The prefill calls' forced boundaries inside a prompt of `prompt_tokens`: the capture groups'
 // frontiers and the typed rewrite's execution frontiers (where a resumed and a cold run must start
-// a call to agree), ascending and unique, each in (0, prompt_tokens).
+// a call to agree), ascending and unique, each in (0, prompt_tokens). With `min_execution_gap`, an
+// execution frontier closer than it to the last execution frontier kept is skipped (from the start,
+// so the rule reads only the frontiers before it and a resumed and a cold run still agree); capture
+// frontiers are always kept. 0 keeps every execution frontier.
 [[nodiscard]] std::vector<std::uint32_t> prefill_splits(std::span<const std::uint32_t> capture_frontiers,
                                                         std::span<const std::uint32_t> execution_frontiers,
-                                                        std::uint32_t prompt_tokens);
+                                                        std::uint32_t prompt_tokens,
+                                                        std::uint32_t min_execution_gap = 0);
 
 // The prefill work of prompt positions [begin, end) in calls of `chunk` tokens from `begin`, with
 // the media items any of whose spans intersect it (they are encoded again; the Qwen3.5 Program's

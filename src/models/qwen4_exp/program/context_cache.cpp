@@ -278,13 +278,16 @@ void HostTier::copy_async(std::span<const SlabCopy> copies, std::size_t buffer, 
 
 std::vector<std::uint32_t> prefill_splits(std::span<const std::uint32_t> capture_frontiers,
                                           std::span<const std::uint32_t> execution_frontiers,
-                                          std::uint32_t prompt_tokens) {
+                                          std::uint32_t prompt_tokens, std::uint32_t min_execution_gap) {
     std::vector<std::uint32_t> out;
     out.reserve(capture_frontiers.size() + execution_frontiers.size());
-    for (const auto* list : {&capture_frontiers, &execution_frontiers}) {
-        for (const std::uint32_t frontier : *list) {
-            if (frontier != 0 && frontier < prompt_tokens) { out.push_back(frontier); }
-        }
+    for (const std::uint32_t frontier : capture_frontiers) {
+        if (frontier != 0 && frontier < prompt_tokens) { out.push_back(frontier); }
+    }
+    for (std::uint32_t last_kept = 0; const std::uint32_t frontier : execution_frontiers) {
+        if (frontier == 0 || frontier >= prompt_tokens || frontier - last_kept < min_execution_gap) { continue; }
+        out.push_back(frontier);
+        last_kept = frontier;
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
