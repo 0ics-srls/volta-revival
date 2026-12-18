@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+# 0ics: the release image of the V100 + RTX 4090 pairing (branch v100-4090), built by .github/workflows/rilascio-0ics.yml
+# from a tag `v<version>-0ics.N`. Arrangement B of deploy/v100-4090-qwen4/serve.sh: the RTX 4090 runs the model
+# (ninfer-serve built for sm_89) and the V100 is the peer (libninfer_peer_experts.so built for sm_70). CUDA 12.8: the
+# V100 has no CUDA 13. nvcc needs no GPU, so the runner compiles both.
+#
+# Run (ubuntu-ai): docker run --gpus all --network host --memory-swappiness 0 -v <models>:/modelli:ro
+#   -e NINFER_MODEL=/modelli/<name>.ninfer -e NINFER_NGRAM_VOLUME=/modelli/<name>.ngram -e NINFER_ALLOW_SWAP=1 ... <image>
+# The default command is serve.sh B one-session; every NINFER_* variable of serve.sh is passed with -e.
+
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        cmake \
+        g++ \
+        libavcodec-dev \
+        libavformat-dev \
+        libavutil-dev \
+        libcurl4-openssl-dev \
+        libswscale-dev \
+        libzstd-dev \
+        ninja-build \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+# Jobs: the runner has 4 cores and 16 GB; one nvcc of this tree takes several GB.
+ARG JOBS=3
+RUN cmake -S . -B /build-89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 \
+        -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF \
+    && cmake --build /build-89 --parallel "$JOBS" --target ninfer-serve \
+    && cmake -S . -B /build-70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
+        -DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets \
+        -DNINFER_BUILD_APPS=OFF -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF \
+    && cmake --build /build-70 --parallel "$JOBS" --target ninfer_peer_experts \
+    && mkdir -p /opt/ninfer/bin-89 /opt/ninfer/bin-70 /opt/ninfer/scripts \
+    && cp "$(find /build-89 -name ninfer-serve -type f -perm -u+x | head -1)" /opt/ninfer/bin-89/ \
+    && cp "$(find /build-70 -name libninfer_peer_experts.so -type f | head -1)" /opt/ninfer/bin-70/ \
+    && cp -a deploy /opt/ninfer/ \
+    && cp -a scripts/profiles /opt/ninfer/scripts/
+
+# The commit (the workflow passes it; .git is not in the build context).
+ARG REVISION=unknown
+RUN echo "$REVISION" > /opt/ninfer/REVISION
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        ca-certificates \
+        libavcodec60 \
+        libavformat60 \
+        libavutil58 \
+        libcurl4t64 \
+        libswscale7 \
+        libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The runtime image's forward-compatibility libraries fail on GeForce cards (see Dockerfile).
+RUN rm -rf /usr/local/cuda-12.8/compat /usr/local/cuda-12/compat /usr/local/cuda/compat
+
+COPY --from=build /opt/ninfer /opt/ninfer
+
+ENV NINFER_SERVER=/opt/ninfer/bin-89/ninfer-serve \
+    NINFER_PEER_LIBRARY=/opt/ninfer/bin-70/libninfer_peer_experts.so
+
+WORKDIR /opt/ninfer
+STOPSIGNAL SIGTERM
+CMD ["/opt/ninfer/deploy/v100-4090-qwen4/serve.sh", "B", "one-session"]
