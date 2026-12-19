@@ -46,7 +46,7 @@ xgrammar::Grammar arguments(const Contract::Tool& tool) {
     }
 }
 
-xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body) {
+xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body, bool adjacent) {
     std::optional<xgrammar::Grammar> json;
     if (body) json = text::build_json_grammar(*body);
     if (json && contract.tools.empty()) return *json;
@@ -66,8 +66,11 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
              builder.AddByteString("</function>\n</tool_call>")}));
     }
     const auto call_body = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
-    const auto next_call = builder.AddSequence(
-        {builder.AddByteString("\n<tool_call>"), builder.AddRuleRef(call_body)});
+    // Qwen4 writes the next call right after the last (adjacent_tool_calls_requested); Qwen3.x a newline apart.
+    const auto next_open = adjacent ? builder.AddChoices({builder.AddByteString("\n<tool_call>"),
+                                                          builder.AddByteString("<tool_call>")})
+                                    : builder.AddByteString("\n<tool_call>");
+    const auto next_call = builder.AddSequence({next_open, builder.AddRuleRef(call_body)});
     const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
                                          : builder.AddEmptyStr();
     const auto first = builder.AddRuleWithHint(
@@ -86,9 +89,11 @@ std::unique_ptr<text::GrammarSession>
 compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
                      std::string_view reasoning_close, std::string_view continuation,
                      const std::optional<OutputConstraint>& body) {
+    const bool adjacent = contract.parallel && adjacent_tool_calls_requested();
     Json identity{{"qwen_tools", Json::array()},
                   {"required", contract.required},
                   {"parallel", contract.parallel}};
+    if (adjacent) identity["adjacent"] = true;
     if (body && !body->choices.empty())
         throw RequestError(RequestErrorKind::InvalidJsonSchema,
                            "JSON constraints do not accept literal alternatives");
@@ -103,6 +108,6 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
         identity["qwen_tools"].push_back(std::move(entry));
     }
     return compiler.compile_model(
-        identity.dump(), [&] { return build(contract, body); }, reasoning_close, continuation);
+        identity.dump(), [&] { return build(contract, body, adjacent); }, reasoning_close, continuation);
 }
 } // namespace ninfer::models::qwen3_5::frontend

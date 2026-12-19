@@ -4,6 +4,7 @@
 #include "text/grammar.h"
 
 #include <nlohmann/json.hpp>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -446,8 +447,33 @@ void fenced_calls(ninfer::text::GrammarCompiler& compiled) {
     }
 }
 
+// Qwen4's template writes consecutive calls back to back (`</tool_call><tool_call>`, no newline between): the
+// form the model learned. With NINFER_ADJACENT_TOOL_CALLS=1 the grammar admits it and the decoder reads every call,
+// constrained or not; a single-call choice still refuses the second.
+void adjacent_calls(ninfer::text::GrammarCompiler& compiled) {
+    setenv("NINFER_ADJACENT_TOOL_CALLS", "1", 1);
+    ninfer::ToolChoice required;
+    required.mode       = ninfer::ToolChoiceMode::Required;
+    const auto strict   = contract(schema({{"type", "integer"}}), true, required);
+    const auto loose    = contract(schema({{"type", "integer"}}), false);
+    const std::string two = call("2") + call("3");
+    require(accepts(compiled, *strict, two), "the grammar refused two calls written back to back");
+    require(accepts(compiled, *strict, call("2") + "\n" + call("3")), "the grammar refused two calls a newline apart");
+    for (const auto& bound : {strict, loose}) {
+        const auto terminal = decode_streamed(bound, two);
+        require(terminal.tool_calls.size() == 2 &&
+                    Json::parse(terminal.tool_calls[1].arguments_json) == Json{{"x", 3}},
+                "two calls written back to back did not decode as two calls");
+    }
+    required.parallel = false;
+    const auto single = contract(schema({{"type", "integer"}}), true, required);
+    require(!accepts(compiled, *single, two), "a single-call choice admitted a second call written back to back");
+    unsetenv("NINFER_ADJACENT_TOOL_CALLS");
+}
+
 void run() {
     auto compiled = compiler();
+    adjacent_calls(compiled);
     basic_contracts(compiled);
     selected_contracts(compiled);
     thinking_cannot_end_with_eos(compiled);

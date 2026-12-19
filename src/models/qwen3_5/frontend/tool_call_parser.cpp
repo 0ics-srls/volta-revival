@@ -779,11 +779,13 @@ public:
     enum class Status { Complete, Incomplete, Invalid };
 
     ConstrainedToolRegionParser(std::string_view input, const Contract& contract)
-        : input_(input), contract_(contract) {}
+        : input_(input), contract_(contract), adjacent_(contract.parallel && adjacent_tool_calls_requested()) {}
 
     Status parse(std::vector<GeneratedToolCall>& calls, ToolCallParseDiagnostics& diagnostics) {
         while (position_ < input_.size()) {
-            if (!calls.empty() && !take("\n")) return status_;
+            // The grammar's separator: a newline, or none where it admits calls back to back.
+            const bool glued = adjacent_ && input_[position_] == '<';
+            if (!calls.empty() && !glued && !take("\n")) return status_;
             RawToolCall raw;
             if (!take("<tool_call>\n<function=")) return status_;
             const auto end = input_.find('>', position_);
@@ -914,6 +916,7 @@ private:
 
     std::string_view input_;
     const Contract& contract_;
+    bool adjacent_ = false;
     std::size_t position_ = 0;
     Status status_        = Status::Incomplete;
 };

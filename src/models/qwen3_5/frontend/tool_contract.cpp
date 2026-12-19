@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -296,5 +298,10 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
         }
     }
     return selected;
+}
+
+bool adjacent_tool_calls_requested() noexcept {
+    const char* v = std::getenv("NINFER_ADJACENT_TOOL_CALLS");
+    return v != nullptr && std::strcmp(v, "1") == 0;
 }
 } // namespace ninfer::models::qwen3_5::frontend

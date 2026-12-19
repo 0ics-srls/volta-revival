@@ -62,4 +62,9 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons);
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
                           const ToolChoice& choice);
 
+// NINFER_ADJACENT_TOOL_CALLS=1: a call may follow the one before it with no newline between, as Qwen4's template
+// writes them (`</tool_call><tool_call>`); without it the grammar and the constrained decoder want the newline of
+// the Qwen3.x templates, and a model that writes its calls back to back can only end its turn after the first.
+[[nodiscard]] bool adjacent_tool_calls_requested() noexcept;
+
 } // namespace ninfer::models::qwen3_5::frontend
