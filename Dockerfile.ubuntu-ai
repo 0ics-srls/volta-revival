@@ -8,44 +8,8 @@
 #   -e NINFER_MODEL=/modelli/<name>.ninfer -e NINFER_NGRAM_VOLUME=/modelli/<name>.ngram -e NINFER_ALLOW_SWAP=1 ... <image>
 # The default command is serve.sh B one-session; every NINFER_* variable of serve.sh is passed with -e.
 
-FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
-
-ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends \
-        cmake \
-        g++ \
-        libavcodec-dev \
-        libavformat-dev \
-        libavutil-dev \
-        libcurl4-openssl-dev \
-        libswscale-dev \
-        libzstd-dev \
-        ninja-build \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /src
-COPY . .
-
-# Jobs: the runner has 4 cores and 16 GB; one nvcc of this tree takes several GB.
-ARG JOBS=3
-RUN cmake -S . -B /build-89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 \
-        -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF \
-    && cmake --build /build-89 --parallel "$JOBS" --target ninfer-serve \
-    && cmake -S . -B /build-70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
-        -DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets \
-        -DNINFER_BUILD_APPS=OFF -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF \
-    && cmake --build /build-70 --parallel "$JOBS" --target ninfer_peer_experts \
-    && mkdir -p /opt/ninfer/bin-89 /opt/ninfer/bin-70 /opt/ninfer/scripts \
-    && cp "$(find /build-89 -name ninfer-serve -type f -perm -u+x | head -1)" /opt/ninfer/bin-89/ \
-    && cp "$(find /build-70 -name libninfer_peer_experts.so -type f | head -1)" /opt/ninfer/bin-70/ \
-    && cp -a deploy /opt/ninfer/ \
-    && cp -a scripts/profiles /opt/ninfer/scripts/
-
-# The commit (the workflow passes it; .git is not in the build context).
-ARG REVISION=unknown
-RUN echo "$REVISION" > /opt/ninfer/REVISION
+# The binaries are compiled before this build, by scripts/0ics/compila-rilascio.sh with ccache (the workflow keeps the
+# cache between tags): the context is that script's output folder, holding ninfer/ (bin-89, bin-70, deploy, scripts).
 
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
@@ -64,7 +28,11 @@ RUN apt-get update \
 # The runtime image's forward-compatibility libraries fail on GeForce cards (see Dockerfile).
 RUN rm -rf /usr/local/cuda-12.8/compat /usr/local/cuda-12/compat /usr/local/cuda/compat
 
-COPY --from=build /opt/ninfer /opt/ninfer
+COPY ninfer /opt/ninfer
+
+# The commit (the workflow passes it; .git is not in the build context).
+ARG REVISION=unknown
+RUN echo "$REVISION" > /opt/ninfer/REVISION
 
 ENV NINFER_SERVER=/opt/ninfer/bin-89/ninfer-serve \
     NINFER_PEER_LIBRARY=/opt/ninfer/bin-70/libninfer_peer_experts.so

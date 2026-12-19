@@ -1,6 +1,6 @@
 # 0ics: the release image of the V100 + RTX 4090 pairing (branch v100-4090), only from a tag `v<version>-0ics.N` on that
-# branch. Dockerfile.ubuntu-ai compiles ninfer-serve for sm_89 and the peer library for sm_70 (CUDA 12.8; nvcc needs no
-# GPU) and keeps only /opt/ninfer on the CUDA runtime image. The GPU tests run on ubuntu-ai before the tag
+# branch. scripts/0ics/compila-rilascio.sh compiles ninfer-serve for sm_89 and the peer library for sm_70 (CUDA 12.8; nvcc
+# needs no GPU) with ccache kept between tags, and Dockerfile.ubuntu-ai puts them on the CUDA runtime image. The GPU tests run on ubuntu-ai before the tag
 # (server/costruzione/esegui volta-revival prove, in the ubuntu-ai repo). Published as
 # ghcr.io/0ics-srls/volta-revival-0ics:<tag>; ubuntu-ai only pulls it.
 name: rilascio-0ics
@@ -38,6 +38,19 @@ jobs:
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
+      # ccache between tags: a tag recompiles only what changed (a cold build of both architectures is ~70 min).
+      # The key is unique per run, so every run saves its cache; restore-keys takes the latest one.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-cuda12.8-${{ github.run_id }}
+          restore-keys: ccache-cuda12.8-
+      - name: Compila (ccache)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/uscita"
+          docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP/ccache:/ccache" -v "$RUNNER_TEMP/uscita:/uscita" \
+            nvidia/cuda:12.8.1-devel-ubuntu24.04 bash /src/scripts/0ics/compila-rilascio.sh /uscita 3
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/uscita"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -48,6 +61,6 @@ jobs:
           docker build --progress=plain -f Dockerfile.ubuntu-ai --build-arg "REVISION=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=https://github.com/0ics-srls/volta-revival" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t "$IMMAGINE:$GITHUB_REF_NAME" .
+            -t "$IMMAGINE:$GITHUB_REF_NAME" "$RUNNER_TEMP/uscita"
           docker run --rm --entrypoint ls "$IMMAGINE:$GITHUB_REF_NAME" -l /opt/ninfer/bin-89 /opt/ninfer/bin-70
           docker push -q "$IMMAGINE:$GITHUB_REF_NAME"
