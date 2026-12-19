@@ -273,6 +273,7 @@ struct Run {
     GenerationTimings timings;
     SpeculativeStats speculative;
     std::uint32_t reused = 0; // prompt tokens the context cache supplied
+    std::uint64_t main_kv_h2d = 0; // Main KV bytes the Engine copied Host->VRAM for this request
     double wall = 0;
     // With a split: the time from the first generated token to token `split` and to the last one.
     std::uint32_t split = 0;
@@ -364,6 +365,7 @@ Run generate_cached(Engine& engine, const std::vector<TokenId>& prompt, std::uin
     out.timings     = result.timings;
     out.speculative = result.speculative;
     out.reused      = result.reused_prompt_tokens;
+    out.main_kv_h2d = result.first_output_timing ? result.first_output_timing->context_transfers[1][1].bytes : 0;
     out.wall        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return out;
 }
@@ -1633,6 +1635,11 @@ int cache_check(const std::string& artifact, const std::vector<std::string>& arg
     std::vector<bool> exact;
     const double ram_before = available_ram_gib();
     bool ok                 = true;
+    // NINFER_PARK_LANE=1 (the park variant): a finished conversation stays in VRAM, so a request that continues it
+    // copies at most one page of Main KV Host->VRAM (the source's partial last page is never in the mirror).
+    const char* park_env = std::getenv("NINFER_PARK_LANE");
+    const bool park      = park_env != nullptr && std::string(park_env) == "1";
+    std::vector<std::pair<std::string, std::uint64_t>> one_page; // label, Main KV bytes copied Host->VRAM
     if (evict) {
         // Eviction under a small Host tier (--host-mib 512: about three 4K-token checkpoints with
         // their endpoints): four distinct 4,096-token prompts, twice round. Every request must match
@@ -1692,18 +1699,29 @@ int cache_check(const std::string& artifact, const std::vector<std::string>& arg
             return r;
         };
         const Run a = run("a: P (cold, captures)", P, 0, true);
-        (void)run("b: P again (exact hit)", P, static_cast<std::uint32_t>(P.size()), true);
+        const Run b = run("b: P again (exact hit)", P, static_cast<std::uint32_t>(P.size()), true);
+        one_page.emplace_back("b", b.main_kv_h2d);
         const Run c = run("c: P + S (resume at P)", PS, static_cast<std::uint32_t>(P.size()), true);
+        one_page.emplace_back("c", c.main_kv_h2d);
         const std::vector<TokenId> Q = concat({&PS, &c.ids, &tail});
-        (void)run("d: P + S + c + T (resume from c's endpoint)", Q, static_cast<std::uint32_t>(PS.size() + c.ids.size() - 1),
-                  false);
+        const Run d = run("d: P + S + c + T (resume from c's endpoint)", Q,
+                          static_cast<std::uint32_t>(PS.size() + c.ids.size() - 1), false);
+        one_page.emplace_back("d", d.main_kv_h2d);
         (void)run("e1: A (5,120 tokens)", A, 0, true);
         (void)run("e2: A + S (resume at 5,120)", AS, static_cast<std::uint32_t>(A.size()), false);
         // A cancelled request's continuation is abandoned by the Engine (its checkpoints, captured
         // before the cancel, are released), so the same prompt starts from the root again.
         const Run f = run("f1: P + S cancelled after 4 tokens", PS, 0, false, 4);
         std::printf("f1: %zu tokens before the cancel took effect\n", f.ids.size());
-        (void)run("f2: P + S after the cancelled request", PS, 0, true);
+        const Run f2 = run("f2: P + S after the cancelled request", PS, 0, true);
+        if (park) {
+            // The conversation f2 left parked continues: its pages are still in VRAM. f2's ids are c's (same prompt),
+            // so the continuation ends with S, not T, or it would be d's prompt and an exact hit on d's endpoint.
+            const std::vector<TokenId> F3 = concat({&PS, &f2.ids, &suffix});
+            const Run f3 = run("f3: P + S + f2 + S (resume from f2's endpoint)", F3,
+                               static_cast<std::uint32_t>(PS.size() + f2.ids.size() - 1), false);
+            one_page.emplace_back("f3", f3.main_kv_h2d);
+        }
         (void)a;
         const MemorySummary memory = engine.memory_summary();
         std::printf("Host tier: %.0f of %.0f MiB occupied, %.0f reserved, %u checkpoints, %.0f MiB of KV pages\n",
@@ -1715,6 +1733,55 @@ int cache_check(const std::string& artifact, const std::vector<std::string>& arg
             memory.host_context_occupied_bytes > memory.host_context_capacity_bytes) {
             std::printf("FAIL: the Host tier's accounting is inconsistent between requests\n");
             ok = false;
+        }
+    }
+    if (park) {
+        // Two long conversations in a KV pool that holds one: the second takes the parked first's pages, continues
+        // from its own parked pages, and the first, evicted, resumes from its Host copy (all its pages).
+        constexpr std::size_t kPageTokens = 64;
+        const auto rotated = [&](std::size_t k) {
+            std::vector<TokenId> x;
+            for (std::size_t i = 0; i < 4'096; ++i) { x.push_back(long_prompt[(i + k * 1'024) % long_prompt.size()]); }
+            return x;
+        };
+        const std::vector<TokenId> L1 = rotated(1), L2 = rotated(2);
+        const std::vector<TokenId> L1S = concat({&L1, &suffix}), L2S = concat({&L2, &suffix});
+        const auto extent = static_cast<std::uint32_t>(std::max(L1S.size(), L2S.size()) + tokens);
+        wait_for_ram(ram_before);
+        EngineOptions small = options(true);
+        small.max_context   = extent;
+        small.kv_capacity   = KvCapacityPolicy::explicit_capacity(extent);
+        Engine engine(small);
+        const auto run = [&](const char* label, const std::vector<TokenId>& prompt, std::uint32_t reuse) {
+            Run r = generate_cached(engine, prompt, tokens);
+            print_run(label, r, prompt.size());
+            std::printf("%s: reused %u of %zu prompt tokens (expected %u), %llu Main KV bytes Host->VRAM\n", label,
+                        r.reused, prompt.size(), reuse, static_cast<unsigned long long>(r.main_kv_h2d));
+            prompts.push_back(prompt);
+            labels.push_back(label);
+            cached.push_back(r);
+            expected.push_back(reuse);
+            exact.push_back(true);
+            return r;
+        };
+        (void)run("L1 (cold, parks)", L1, 0);
+        (void)run("L2 (cold, takes L1's pages)", L2, 0);
+        const Run l2s = run("L2 + S (resume at L2, parked)", L2S, static_cast<std::uint32_t>(L2.size()));
+        one_page.emplace_back("L2 + S", l2s.main_kv_h2d);
+        const Run l1s = run("L1 + S (resume at L1, evicted)", L1S, static_cast<std::uint32_t>(L1.size()));
+        // L1 + S copies every page of its source from Host: that fixes the bytes of one page.
+        const std::uint64_t source_pages = (l1s.reused + kPageTokens - 1) / kPageTokens;
+        const std::uint64_t page         = source_pages != 0 ? l1s.main_kv_h2d / source_pages : 0;
+        if (page == 0) {
+            std::printf("FAIL: L1 + S copied no Main KV from Host, so its parked pages were never evicted\n");
+            ok = false;
+        }
+        for (const auto& [label, bytes] : one_page) {
+            if (page != 0 && bytes > page) {
+                std::printf("FAIL: %s copied %llu Main KV bytes Host->VRAM, more than one page (%llu)\n", label.c_str(),
+                            static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(page));
+                ok = false;
+            }
         }
     }
     wait_for_ram(ram_before);

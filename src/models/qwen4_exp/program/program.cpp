@@ -305,6 +305,12 @@ bool ngram_mapped_requested() noexcept {
     const char* v = std::getenv("NINFER_NGRAM_MAPPED");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
+// NINFER_PARK_LANE=1 keeps a finished conversation's KV pages in VRAM (ParkedLanes) until a binding needs the room: the
+// request that continues it resumes from them and copies only what they do not hold. Read when a Program is built.
+bool park_lane_requested() noexcept {
+    const char* v = std::getenv("NINFER_PARK_LANE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 // NINFER_NVME_WRITE_BACK=1 puts the NVMe tier in write-back (NvmeTier::Options::write_back): a capture stays in RAM
 // frames and reaches the disk only when RAM has to let it go, so no turn waits for the disk to save it. Read when a
 // Program is built.
@@ -1250,6 +1256,9 @@ public:
         // The Host pages equal to the device's leading full KV pages: one reference each, so a
         // capture copies only what follows them.
         std::vector<std::uint32_t> mirror;
+        // The leading logical pages taken from a parked conversation at binding: already equal to the source's
+        // slabs, so the restore does not copy them.
+        std::uint32_t kept_pages = 0;
         // The capture groups in (reused, prompt], the next one and whether it is offered; slabs
         // reserved for it (for the prompt's last group also the endpoint's) at reserved_frontier;
         // the deepest frontier this request captured; the reserved prefill unit's last position.
@@ -1775,6 +1784,7 @@ public:
         try {
             reap_page_drains(true); // a drain reads the KV pool until it is done
         } catch (...) {}
+        for (const auto& lane : parked_.release_all()) { unpark(lane); } // their slabs go back before the store does
         join_ngram_prefetch(false);
         if (volume_) { volume_->return_borrowed(); } // the residency's slots outlive no use of them
         settle_gdn_fold(); // the synchronization below then covers the fold in flight
@@ -2509,18 +2519,22 @@ public:
                                (kept.frontier == desired || (point == *handle && kept.frontier >= desired));
             if (input || kept.role == runtime::CheckpointRole::LongAnchor) { out.private_points.push_back(point); }
         }
-        const std::size_t pages = record.pages.size();
+        // The leading pages a parked conversation still holds in VRAM are not copied.
+        const std::size_t resident = park_ ? parked_.resident_prefix(record.pages) : 0;
+        const std::size_t pages    = record.pages.size() - resident;
         out.transfers.push_back(runtime::ContextTransferRequirement{
             .resource  = runtime::ContextResourceClass::State,
             .direction = runtime::ContextTransferDirection::HostToDevice,
             .units     = 1,
             .work      = {.payload_bytes = image_bytes_, .copy_operations = 1}});
-        out.transfers.push_back(runtime::ContextTransferRequirement{
-            .resource   = runtime::ContextResourceClass::MainKV,
-            .direction  = runtime::ContextTransferDirection::HostToDevice,
-            .units      = pages * page_kv_bytes_,
-            .page_count = static_cast<std::uint32_t>(pages),
-            .work       = {.payload_bytes = pages * page_kv_bytes_, .copy_operations = 1}});
+        if (pages != 0) {
+            out.transfers.push_back(runtime::ContextTransferRequirement{
+                .resource   = runtime::ContextResourceClass::MainKV,
+                .direction  = runtime::ContextTransferDirection::HostToDevice,
+                .units      = pages * page_kv_bytes_,
+                .page_count = static_cast<std::uint32_t>(pages),
+                .work       = {.payload_bytes = pages * page_kv_bytes_, .copy_operations = 1}});
+        }
         return out;
     }
 
@@ -2555,16 +2569,39 @@ public:
         // The request's whole extent is taken from the pool and backed now, so its units never meet
         // a shortage: its pages are the lowest free ones (a lane alone gets pages [0, n)).
         const std::uint32_t need_pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        // A parked conversation that holds the source's leading pages gives them to this lane: they lead its pages and
+        // are not copied; the rest of it leaves VRAM, and only the missing pages are taken from the pool.
+        std::vector<std::uint32_t> kept;
+        if (actual && park_) {
+            const auto& source_pages = cache_->at(*candidate.checkpoint).pages;
+            const std::uint32_t resident = parked_.resident_prefix(source_pages);
+            if (auto claimed = parked_.claim(source_pages)) {
+                const auto split = claimed->pages.begin() + static_cast<std::ptrdiff_t>(std::min(resident, need_pages));
+                kept.assign(claimed->pages.begin(), split);
+                for (const std::uint32_t page : kept) { page_used_[page] = 1; }
+                // The kept pages' slabs are the source's own (the pinned source holds them): all of these go.
+                unpark(ParkedLane{.pages = std::vector<std::uint32_t>(split, claimed->pages.end()),
+                                  .slabs = std::move(claimed->slabs)});
+            }
+        }
         std::vector<std::uint32_t> pages;
-        if (!take_pages(need_pages, pages, out)) { return out; }
+        if (!take_pages(need_pages - static_cast<std::uint32_t>(kept.size()), pages, out)) {
+            for (const std::uint32_t page : kept) { page_used_[page] = 0; }
+            return out;
+        }
+        if (!kept.empty()) {
+            pages.insert(pages.begin(), kept.begin(), kept.end());
+            write_block_table(cur_, pages);
+        }
         drop_lane_cache();
         {
             const std::uint64_t epoch = L().epoch;
             L()                       = Lane{};
             L().epoch                 = epoch;
         }
-        L().pages    = std::move(pages);
-        L().phase    = Phase::Binding;
+        L().pages      = std::move(pages);
+        L().kept_pages = static_cast<std::uint32_t>(kept.size());
+        L().phase      = Phase::Binding;
         L().epoch    = ++epoch_;
         L().base     = plan.impl_;
         L().extent   = extent;
@@ -3396,7 +3433,7 @@ public:
             out.speculative = speculative_stats();
             out.checkpoint  = capture_endpoint();
             report_request();
-            release_lane();
+            release_lane(out.checkpoint.has_value());
             apply_vram_target(true);
             maintain_expert_state();
             out.status = runtime::ConsumeStatus::Consumed;
@@ -3883,6 +3920,11 @@ private:
         for (std::uint32_t page = 0; page < plan_.pool_pages && pages.size() < count; ++page) {
             if (!page_used_[page]) { pages.push_back(page); }
         }
+        if (pages.size() < count && !parked_.empty()) {
+            // A parked conversation gives its pages back first: its copy is in the Host tier.
+            unpark(*parked_.evict_oldest());
+            return take_pages(count, pages, out);
+        }
         if (pages.size() < count && !page_drains_.empty()) {
             // Pages a finished request's checkpoint still drains from: its write ends on its own.
             reap_page_drains(true);
@@ -3898,7 +3940,7 @@ private:
         for (std::uint32_t page = 0; page < plan_.pool_pages; ++page) {
             if (page_used_[page]) { top = page + 1; }
         }
-        top = std::max(top, pages.back() + 1);
+        if (!pages.empty()) { top = std::max(top, pages.back() + 1); } // none when a parked conversation gave them all
         // A growth moves the expert frames: no lent frame may be out (another lane's image handoff
         // stays lent for its whole prompt, so this binding waits for it).
         const bool grows = plan_.vmm && top > backed_pages_;
@@ -3922,6 +3964,12 @@ private:
                 // The drains' pages hold the pool up: once they are written it can shrink back, or grow less.
                 pages.clear();
                 reap_page_drains(true);
+                return take_pages(count, pages, out);
+            }
+            if (!parked_.empty()) {
+                // So do the parked conversations' pages: the oldest leaves VRAM (its copy is in the Host tier).
+                pages.clear();
+                unpark(*parked_.evict_oldest());
                 return take_pages(count, pages, out);
             }
             if (!others) { throw; }
@@ -3967,7 +4015,9 @@ private:
         L().epoch                 = epoch;
     }
 
-    void release_lane() noexcept {
+    // finished: from finish() after a request that published its continuation; with NINFER_PARK_LANE=1 its leading
+    // mirrored pages stay in VRAM for the next turn (park_lane).
+    void release_lane(bool finished = false) noexcept {
         flush_deferred_pages();
         settle_page_copy();
         const bool wide = has_wide_lease() && lease_owner_ == cur_;
@@ -3985,6 +4035,7 @@ private:
         join_ngram_prefetch(false);
         if (next_lane_ == cur_) { next_begin_ = -1; }
         unpin_binding();
+        if (finished && park_ && cache_) { park_lane(); }
         drop_lane_cache();
         reset_lane();
         if (tx_ == Tx::Bind && tx_lane_ == cur_) { tx_ = Tx::None; }
@@ -3992,6 +4043,35 @@ private:
             if (!page_drains_.empty()) { reap_page_drains(false); }
         } catch (...) {}
         update_write_gate();
+    }
+
+    // The current lane's leading mirrored pages (up to the first a drain still reads) go to parked_ with their mirror
+    // slabs and its references, marked kPageParked; the rest of the lane is released by the caller as before.
+    void park_lane() noexcept {
+        std::size_t kept = std::min(L().mirror.size(), L().pages.size());
+        for (std::size_t i = 0; i < kept; ++i) {
+            if (drain_holds_[L().pages[i]] != 0) {
+                kept = i;
+                break;
+            }
+        }
+        if (kept == 0) { return; }
+        try {
+            parked_.park(std::vector<std::uint32_t>(L().pages.begin(), L().pages.begin() + static_cast<std::ptrdiff_t>(kept)),
+                         std::vector<std::uint32_t>(L().mirror.begin(), L().mirror.begin() + static_cast<std::ptrdiff_t>(kept)));
+        } catch (const std::bad_alloc&) {
+            diagnostic("context cache: no memory to park a finished conversation; its pages go back to the pool");
+            return;
+        }
+        for (std::size_t i = 0; i < kept; ++i) { page_used_[L().pages[i]] = kPageParked; }
+        L().pages.erase(L().pages.begin(), L().pages.begin() + static_cast<std::ptrdiff_t>(kept));
+        L().mirror.erase(L().mirror.begin(), L().mirror.begin() + static_cast<std::ptrdiff_t>(kept));
+    }
+
+    // A parked conversation leaves VRAM: its pages go back to the pool (or wait for a drain), its slabs are released.
+    void unpark(const ParkedLane& lane) noexcept {
+        for (const std::uint32_t page : lane.pages) { page_used_[page] = drain_holds_[page] != 0 ? kPageDraining : 0; }
+        if (cache_) { cache_->release(lane.slabs); }
     }
 
     // ---------------------------------------------------------------- context cache: lane state
@@ -4279,6 +4359,8 @@ private:
     }
 
     static constexpr std::uint8_t kPageDraining = 2;
+    // A finished conversation's page kept in VRAM for its next turn (parked_): not free until unpark().
+    static constexpr std::uint8_t kPageParked = 3;
     // The pool pages the NVMe tier's drains may hold at once (start_page_drain): each holds VRAM the expert
     // cache would use, for as long as the disk takes (two 500K-token checkpoints left 7.5 GB held, the cache
     // fell from 10,239 to 6,277 frames and the next requests decoded at 28 to 49 tok/s). 1 GiB made the
@@ -4483,8 +4565,10 @@ private:
         // Pages whose slabs are still draining to the NVMe tier are copied from the pool pages the drain reads
         // (they do not change until it is done), device to device; the tier would wait for the drain.
         std::uint32_t from_pool = 0;
+        // The leading pages a parked conversation gave this lane already hold the source's bytes.
+        const std::uint32_t kept = L().kept_pages;
         if (draining_slab_page_.empty()) {
-            add_page_copies(source.pages, 0);
+            add_page_copies(std::span<const std::uint32_t>(source.pages).subspan(kept), kept);
         } else {
             settle_lane_drains();
             const auto pool_page = [&](std::uint32_t slab) -> std::int64_t {
@@ -4493,7 +4577,7 @@ private:
             };
             const auto n = static_cast<std::uint32_t>(source.pages.size());
             if (n > L().pages.size()) { throw std::logic_error("Qwen3.8-Flash-Next: a checkpoint's pages exceed the lane's extent"); }
-            for (std::uint32_t i = 0; i < n;) {
+            for (std::uint32_t i = kept; i < n;) {
                 const std::int64_t first = pool_page(source.pages[i]);
                 std::uint32_t j = i + 1;
                 if (first < 0) {
@@ -4548,18 +4632,21 @@ private:
             cache_->retain(source.pages[page]);
             L().mirror.push_back(source.pages[page]);
         }
-        const std::uint64_t kv_bytes = source.pages.size() * page_kv_bytes_;
+        const auto copied_pages      = static_cast<std::uint32_t>(source.pages.size() - kept);
+        const std::uint64_t kv_bytes = copied_pages * page_kv_bytes_;
         out.transfers.push_back({.resource   = runtime::ContextResourceClass::State,
                                  .direction  = runtime::ContextTransferDirection::HostToDevice,
                                  .units      = 1,
                                  .work       = {.payload_bytes = image_bytes_, .copy_operations = 1},
                                  .elapsed_ns = ns});
-        out.transfers.push_back({.resource   = runtime::ContextResourceClass::MainKV,
-                                 .direction  = runtime::ContextTransferDirection::HostToDevice,
-                                 .units      = kv_bytes,
-                                 .page_count = static_cast<std::uint32_t>(source.pages.size()),
-                                 .work       = {.payload_bytes = kv_bytes, .copy_operations = 1},
-                                 .elapsed_ns = ns});
+        if (copied_pages != 0) {
+            out.transfers.push_back({.resource   = runtime::ContextResourceClass::MainKV,
+                                     .direction  = runtime::ContextTransferDirection::HostToDevice,
+                                     .units      = kv_bytes,
+                                     .page_count = copied_pages,
+                                     .work       = {.payload_bytes = kv_bytes, .copy_operations = 1},
+                                     .elapsed_ns = ns});
+        }
         ++out.operations.state_restores;
         ++restores_;
         restore_ns_ += ns;
@@ -4576,9 +4663,11 @@ private:
             split = text;
         }
         settle_source(out);
+        char kept_text[48] = "";
+        if (kept != 0) { std::snprintf(kept_text, sizeof(kept_text), "%u pages kept in VRAM, ", kept); }
         char line[300];
-        std::snprintf(line, sizeof(line), "context cache: resumed at %u of %u prompt tokens (%.0f MiB restored in %.1f ms%s)",
-                      frontier, L().prompt_tokens, static_cast<double>(image_bytes_ + kv_bytes) / (1 << 20),
+        std::snprintf(line, sizeof(line), "context cache: resumed at %u of %u prompt tokens (%s%.0f MiB restored in %.1f ms%s)",
+                      frontier, L().prompt_tokens, kept_text, static_cast<double>(image_bytes_ + kv_bytes) / (1 << 20),
                       static_cast<double>(ns) * 1e-6, split.c_str());
         diagnostic(line);
     }
@@ -8800,8 +8889,12 @@ private:
     // The forward's state views (slot axis last), the drafter's tails, each pool page's use.
     execution::ForwardRowsState state_;
     Tensor mtp_tails_;
-    // Per pool page: 0 free, 1 a lane's, 2 a released lane's page a drain still reads (kPageDraining).
+    // Per pool page: 0 free, 1 a lane's, 2 a released lane's page a drain still reads (kPageDraining), 3 a finished
+    // conversation's page kept for its next turn (kPageParked).
     std::vector<std::uint8_t> page_used_;
+    // The finished conversations whose pages are kPageParked, with the mirror slabs they hold (NINFER_PARK_LANE=1).
+    ParkedLanes parked_;
+    bool park_ = park_lane_requested();
     // The drains of captures too large for the NVMe tier's RAM frames (start_page_drain), oldest first,
     // and per pool page how many of them read it.
     struct PageDrain {

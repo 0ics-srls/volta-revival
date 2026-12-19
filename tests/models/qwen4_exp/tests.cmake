@@ -168,6 +168,14 @@ ninfer_add_test_variant(ninfer_qwen4_exp_engine_cache_real_test
   ninfer_qwen4_exp_engine_real_test --cache)
 set_tests_properties(ninfer_qwen4_exp_engine_cache_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact (skips otherwise): the same --cache checks with NINFER_PARK_LANE=1. A finished conversation stays
+# parked in VRAM: a request that continues it copies at most one page of Main KV Host->VRAM, with the cold run's tokens,
+# and a second long conversation in a pool that holds one evicts the parked first.
+ninfer_add_test_variant(ninfer_qwen4_exp_engine_park_real_test
+  ninfer_qwen4_exp_engine_real_test --cache)
+set_tests_properties(ninfer_qwen4_exp_engine_park_real_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_PARK_LANE=1")
+
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP
 # rounds, a grammar mask per verified position) gives the ids of --no-mtp-constrained's plain rounds.
