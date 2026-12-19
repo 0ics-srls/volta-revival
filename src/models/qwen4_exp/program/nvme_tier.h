@@ -19,6 +19,11 @@
 // held its request, and every other, for 8 to 77 s. Every later copy, read or write of a slab still
 // draining waits for it; a drain whose write fails leaves its slabs unreadable (a read throws, which
 // the caller turns into a miss) until they are written again.
+//
+// With Options::write_back a capture's frames stay in RAM: the writer writes the oldest of them only
+// when the free and clean frames fall below Options::low_water, when something waits for them (a
+// frame to reuse, a flush, a read of the file), or at stop. A turn of a conversation then writes
+// nothing to the disk while RAM holds its checkpoints; the disk takes what RAM has to let go.
 
 #include "core/scratch_file.h"
 #include "models/qwen4_exp/program/context_cache.h"
@@ -51,6 +56,10 @@ public:
 // A ScratchFile of `bytes` at `path` (created; removed when closed or the process ends).
 [[nodiscard]] std::unique_ptr<TierFile> open_scratch_tier_file(const std::filesystem::path& path, std::uint64_t bytes);
 
+// The frames a tier keeps free or clean ahead of a capture, so the request's endpoint (a state image of
+// `image_slabs` and a partial page) and the next prompt's capture find frames at once.
+[[nodiscard]] std::uint32_t frame_reserve(std::uint32_t image_slabs, std::uint32_t frames) noexcept;
+
 class NvmeTier final : public CheckpointTier {
 public:
     struct Options {
@@ -59,6 +68,10 @@ public:
         std::uint32_t frames    = 0; // pinned RAM frames (one slab each); 0: none
         std::uint32_t bounce_slabs = 0; // slabs per half of the pinned bounce buffer (at least 1)
         std::uint32_t drain_slabs  = 0; // slabs per half of the drain's own bounce buffer (0: bounce_slabs)
+        // Write-back: a capture's frames are written only to make room (free + clean frames below low_water),
+        // when something waits for them, or by flush; false writes them at once (write-through).
+        bool write_back         = false;
+        std::uint32_t low_water = 0; // with write_back: the free + clean frames the writer keeps available
     };
 
     struct Stats {
@@ -160,6 +173,13 @@ private:
     // Background writes go ahead unless the tier is quiet or a restore is reading the file, or when
     // something waits for them.
     [[nodiscard]] bool may_write() const noexcept { return stop_ || urgent_ != 0 || (!quiet_ && reading_ == 0); }
+    // Under mutex_: the frames a capture can take now without a write (free or clean).
+    [[nodiscard]] std::size_t available() const noexcept { return free_frames_.size() + clean_.size(); }
+    // Under mutex_: whether the writer writes queue_ now (write-through: when it holds anything; write-back:
+    // only to make room, or when something waits for it).
+    [[nodiscard]] bool queue_due() const noexcept {
+        return !queue_.empty() && (!options_.write_back || stop_ || urgent_ != 0 || available() < options_.low_water);
+    }
     // A restore or host read of the file in progress: the background writes pause for it (RAII).
     struct Reading {
         NvmeTier& tier;

@@ -110,6 +110,10 @@ std::unique_ptr<TierFile> open_scratch_tier_file(const std::filesystem::path& pa
     return std::make_unique<ScratchTierFile>(path, bytes);
 }
 
+std::uint32_t frame_reserve(std::uint32_t image_slabs, std::uint32_t frames) noexcept {
+    return std::max(2U * (image_slabs + 2U), frames / 8U);
+}
+
 NvmeTier::NvmeTier(Options options, std::shared_ptr<TierFile> file) : options_(options), file_(std::move(file)) {
     if (!file_ || options_.slabs == 0 || options_.slab_bytes == 0 || options_.slab_bytes % ScratchFile::kAlignment != 0 ||
         options_.bounce_slabs == 0) {
@@ -271,6 +275,8 @@ std::int64_t NvmeTier::acquire(std::unique_lock<std::mutex>& lock, std::uint32_t
     fr.free_after_write = false;
     ++fr.generation;
     frame_of_[slab] = f;
+    // Write-back: one frame fewer to take; the writer checks the low water again.
+    if (options_.write_back) { wake_.notify_one(); }
     return f;
 }
 
@@ -817,15 +823,20 @@ void NvmeTier::flush() {
 void NvmeTier::writer_loop() noexcept {
     std::unique_lock lock(mutex_);
     for (;;) {
-        // A capture's own frames are written at once, as they always were; a large capture's staged frames
-        // (bulk) only when nothing is running, or something waits for them.
-        wake_.wait(lock, [&] { return stop_ || !queue_.empty() || (!bulk_queue_.empty() && may_write()); });
+        // A capture's own frames are written at once (write-through) or, in write-back, only to make room or
+        // when something waits for them; a large capture's staged frames (bulk) only when nothing is running,
+        // or something waits for them.
+        wake_.wait(lock, [&] { return stop_ || queue_due() || (!bulk_queue_.empty() && may_write()); });
         if (stop_) { return; }
         std::vector<std::uint32_t> taken;
         std::vector<TierFile::Request> requests;
-        const bool bulk = queue_.empty();
+        const bool bulk = !queue_due();
         auto& from      = bulk ? bulk_queue_ : queue_;
-        while (!from.empty() && taken.size() < kWriteBatch) {
+        // Write-back makes room only up to the low water, oldest first; a waiter or write-through takes a batch.
+        const std::size_t want = bulk || !options_.write_back || urgent_ != 0 || available() >= options_.low_water
+                                     ? kWriteBatch
+                                     : std::min<std::size_t>(kWriteBatch, options_.low_water - available());
+        while (!from.empty() && taken.size() < want) {
             const auto [f, generation] = from.front();
             from.pop_front();
             Frame& fr = frames_[f];

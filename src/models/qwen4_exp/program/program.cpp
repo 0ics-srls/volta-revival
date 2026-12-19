@@ -305,6 +305,13 @@ bool ngram_mapped_requested() noexcept {
     const char* v = std::getenv("NINFER_NGRAM_MAPPED");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
+// NINFER_NVME_WRITE_BACK=1 puts the NVMe tier in write-back (NvmeTier::Options::write_back): a capture stays in RAM
+// frames and reaches the disk only when RAM has to let it go, so no turn waits for the disk to save it. Read when a
+// Program is built.
+bool nvme_write_back_requested() noexcept {
+    const char* v = std::getenv("NINFER_NVME_WRITE_BACK");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 // --peer-device: NINFER_PEER_PREFILL=1 has the peer compute, in each wide prefill call, the routed experts the
 // primary neither holds nor streams (PeerMissService's wide entry, execution::ForwardExperts::peer_prefill). Read
 // when a Program is planned and when it is built, like NINFER_PEER_DECODE.
@@ -4144,7 +4151,7 @@ private:
                 // holds VRAM the expert cache would use. Only what neither takes is written to the file here.
                 copies_.clear(); // the pages are split three ways below
                 const std::uint32_t ready   = nvme_->frames_ready();
-                const std::uint32_t reserve = std::max(2U * (image_slabs_ + 2U), nvme_->frame_count() / 8U);
+                const std::uint32_t reserve = frame_reserve(image_slabs_, nvme_->frame_count());
                 const std::uint32_t keep    = image_slabs_ + (pages > full ? 1U : 0U) + reserve;
                 const std::uint32_t framed  = ready > keep ? std::min(full - mirrored, ready - keep) : 0U;
                 const std::uint32_t split   = full - framed;
@@ -4788,6 +4795,8 @@ private:
                 tier.slabs        = disk_slabs;
                 tier.slab_bytes   = record;
                 tier.frames       = std::min(ram_slabs, disk_slabs); // frames past the file's slabs are unaddressable
+                tier.write_back   = nvme_write_back_requested();
+                tier.low_water    = frame_reserve(image_slabs_, tier.frames);
                 tier.bounce_slabs = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, options_.context_bounce_bytes / 2 / record));
                 // The drain's halves: a quarter of the bounce bytes each (the RAM ledger counts them, nvme_bounce_demand).
                 tier.drain_slabs  = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, options_.context_bounce_bytes / 4 / record));
@@ -4803,6 +4812,10 @@ private:
                     diagnostic(std::string("context cache: background checkpoint writes held ") +
                                (write_gate_mode() == WriteGate::Idle ? "until every lane is idle (NINFER_NVME_WRITE_GATE=idle)"
                                                                      : "never (NINFER_NVME_WRITE_GATE=never)"));
+                }
+                if (tier.write_back) {
+                    diagnostic("context cache: NVMe tier in write-back (keeps " + std::to_string(tier.low_water) +
+                               " frames free; NINFER_NVME_WRITE_BACK=1)");
                 }
                 slabs     = disk_slabs;
                 char line[400];

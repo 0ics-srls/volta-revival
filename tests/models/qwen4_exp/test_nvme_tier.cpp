@@ -344,6 +344,91 @@ void test_no_frames(cudaStream_t stream) {
     std::printf("ok: no RAM frames\n");
 }
 
+// A write-back tier (Options::write_back): a framed capture stays only in RAM until the frames run
+// short (free + clean below low_water) or something waits for it; a dirty slab restores from RAM;
+// flush writes every dirty frame; a discarded dirty slab is never written.
+NvmeTier write_back_tier(const char* name) {
+    return NvmeTier({.slabs = 128, .slab_bytes = kSlab, .frames = 16, .bounce_slabs = 4, .write_back = true, .low_water = 4},
+                    open_scratch_tier_file(scratch(name), 128ULL * kSlab));
+}
+
+void test_write_back_keeps_a_framed_capture_in_ram(cudaStream_t stream) {
+    NvmeTier tier = write_back_tier("wb1");
+    Harness h{tier, stream};
+    h.capture(range(0, 2), pattern(region_bytes(2), 21));
+    const auto stats = tier.stats();
+    require(stats.slabs_written == 0 && stats.dirty == 2, "a write-back tier with frames to spare keeps a framed capture in RAM");
+    std::printf("ok: write-back keeps a framed capture in RAM\n");
+}
+
+void test_write_back_writes_the_oldest_to_make_room(cudaStream_t stream) {
+    NvmeTier tier = write_back_tier("wb2");
+    Harness h{tier, stream};
+    std::vector<std::vector<std::byte>> captured;
+    for (std::uint32_t slab = 0; slab < 18; ++slab) {
+        captured.push_back(pattern(region_bytes(1), 100 + slab));
+        h.capture({slab}, captured.back());
+    }
+    require(tier.stats().slabs_written >= 2, "a write-back tier writes dirty frames to make room");
+    const auto before = tier.stats();
+    require(same(h.restore({17}), captured[17]), "the last-captured slab restores its bytes");
+    const auto after = tier.stats();
+    require(after.slabs_from_ram == before.slabs_from_ram + 1 && after.slabs_read == before.slabs_read,
+            "the last-captured slab restores from RAM");
+    for (std::uint32_t slab = 0; slab < 18; ++slab) {
+        require(same(h.restore({slab}), captured[slab]), "every slab of a write-back tier restores its captured bytes");
+    }
+    std::printf("ok: write-back writes the oldest frames to make room\n");
+}
+
+void test_write_back_restores_a_dirty_slab_from_ram(cudaStream_t stream) {
+    NvmeTier tier = write_back_tier("wb3");
+    Harness h{tier, stream};
+    const auto bytes = pattern(region_bytes(1), 31);
+    h.capture({5}, bytes);
+    const auto before = tier.stats();
+    require(same(h.restore({5}), bytes), "a dirty slab restores its captured bytes");
+    const auto after = tier.stats();
+    require(after.slabs_from_ram == before.slabs_from_ram + 1 && after.slabs_read == 0, "a dirty slab restores from RAM");
+    std::printf("ok: write-back restores a dirty slab from RAM\n");
+}
+
+void test_write_back_flush_writes_every_dirty_frame(cudaStream_t stream) {
+    NvmeTier tier = write_back_tier("wb4");
+    Harness h{tier, stream};
+    h.capture(range(10, 3), pattern(region_bytes(3), 41));
+    const std::uint32_t dirty = tier.stats().dirty;
+    tier.flush();
+    const auto stats = tier.stats();
+    require(dirty == 3 && stats.slabs_written == dirty && stats.dirty == 0, "flush writes every dirty frame of a write-back tier");
+    std::printf("ok: write-back flush writes every dirty frame\n");
+}
+
+void test_write_back_discard_of_a_dirty_slab_writes_nothing(cudaStream_t stream) {
+    NvmeTier tier = write_back_tier("wb5");
+    Harness h{tier, stream};
+    h.capture(range(20, 2), pattern(region_bytes(2), 51));
+    tier.discard(20);
+    tier.discard(21);
+    tier.flush();
+    const auto stats = tier.stats();
+    require(stats.slabs_written == 0 && stats.dirty == 0 && stats.cached == 0,
+            "a discarded dirty slab frees its frame without being written");
+    std::printf("ok: write-back discards a dirty slab without writing it\n");
+}
+
+void test_frame_reserve() {
+    struct Case {
+        std::uint32_t image_slabs, frames, expected;
+    };
+    for (const Case c : {Case{28, 1024, 128}, Case{28, 64, 60}, Case{0, 8, 4}}) {
+        require(frame_reserve(c.image_slabs, c.frames) == c.expected,
+                "frame_reserve(" + std::to_string(c.image_slabs) + ", " + std::to_string(c.frames) + ") is " +
+                    std::to_string(c.expected));
+    }
+    std::printf("ok: frame_reserve\n");
+}
+
 // A capture too large for the frames drains in the background (write_async): it returns at once, a
 // restore of its slabs waits for it and reads its bytes, a later capture of one of its slabs (direct
 // or through a frame) lands after it, a failed drain makes its slabs unreadable until rewritten,
@@ -517,6 +602,12 @@ int main(int argc, char** argv) {
         test_failing_disk(stream);
         test_no_frames(stream);
         test_background_drain(stream);
+        test_frame_reserve();
+        test_write_back_keeps_a_framed_capture_in_ram(stream);
+        test_write_back_writes_the_oldest_to_make_room(stream);
+        test_write_back_restores_a_dirty_slab_from_ram(stream);
+        test_write_back_flush_writes_every_dirty_frame(stream);
+        test_write_back_discard_of_a_dirty_slab_writes_nothing(stream);
         cudaStreamDestroy(stream);
         std::printf("qwen4_exp NVMe tier tests passed\n");
         return 0;
