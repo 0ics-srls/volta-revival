@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -690,6 +691,70 @@ int test_deferred_tools() {
     return failures;
 }
 
+// NINFER_DEFERRED_TOOLS_IN_PROMPT=1 for the duration of a scope (POSIX setenv; _putenv_s on Windows).
+class DeferredToolsInPrompt {
+public:
+    DeferredToolsInPrompt() { set("1"); }
+    ~DeferredToolsInPrompt() { set(""); }
+    DeferredToolsInPrompt(const DeferredToolsInPrompt&)            = delete;
+    DeferredToolsInPrompt& operator=(const DeferredToolsInPrompt&) = delete;
+
+private:
+    static void set(const char* value) {
+#if defined(_WIN32)
+        (void)_putenv_s("NINFER_DEFERRED_TOOLS_IN_PROMPT", value);
+#else
+        if (*value == '\0') {
+            (void)::unsetenv("NINFER_DEFERRED_TOOLS_IN_PROMPT");
+        } else {
+            (void)::setenv("NINFER_DEFERRED_TOOLS_IN_PROMPT", value, 1);
+        }
+#endif
+    }
+};
+
+// With NINFER_DEFERRED_TOOLS_IN_PROMPT=1 every tool, deferred ones too, is declared in the system
+// prompt's tool block, and a tool_reference only names the tool: a model trained on tools in the
+// system prompt calls a tool it found far more reliably there than from a definition deep in the
+// history (Swift-Qwen4, 19/12: 6/6 against 2/6).
+int test_deferred_tools_in_prompt() {
+    int failures = 0;
+    const DeferredToolsInPrompt in_prompt;
+
+    const GenerationRequest loaded =
+        parse(deferred_tools_request(Json::array({tool_reference("get_forecast")}))).generation;
+    failures += check(loaded.tools.size() == 3 && loaded.tools[0].name == "search" &&
+                          loaded.tools[1].name == "get_forecast" && loaded.tools[2].name == "other" &&
+                          std::none_of(loaded.tools.begin(), loaded.tools.end(),
+                                       [](const auto& tool) { return tool.loaded_on_demand; }),
+                      "the deferred tools were not declared in the prompt, in request order");
+    failures += check(tool_message_text(loaded, 2) == "Already available: get_forecast",
+                      "a tool_reference did not just name a tool the prompt declares");
+    const ninfer::PromptInput loaded_prompt = prompt(loaded);
+    failures += check(loaded_prompt.options.tool_jsons.size() == 3 &&
+                          loaded_prompt.options.loaded_tool_jsons.empty(),
+                      "the deferred tools did not reach the rendered tool block");
+
+    // The tool block does not move when a tool is discovered: the cached prefix holds.
+    Json undiscovered = deferred_tools_request(Json::array({tool_reference("get_forecast")}));
+    undiscovered["messages"] = Json::array({message("user", "find a weather tool")});
+    failures += check(prompt(parse(undiscovered).generation).options.tool_jsons ==
+                          loaded_prompt.options.tool_jsons,
+                      "discovering a tool changed the rendered tool block");
+
+    // The Anthropic API's own rules still hold.
+    Json all_deferred = base_request();
+    all_deferred["tools"] = Json::array({named_tool("a", true), named_tool("b", true)});
+    failures += check(api_code([&] { (void)parse(all_deferred); }) == "all_tools_deferred",
+                      "a request with every tool deferred was accepted");
+    Json cached = base_request();
+    cached["tools"] = Json::array({named_tool("a", false), named_tool("b", true)});
+    cached["tools"][1]["cache_control"] = Json{{"type", "ephemeral"}};
+    failures += check(api_code([&] { (void)parse(cached); }) == "deferred_tool_cache_control",
+                      "cache_control on a deferred tool was accepted");
+    return failures;
+}
+
 int test_prompt_object_order() {
     const auto parse_raw = [](std::string_view input) {
         const std::string body =
@@ -1273,6 +1338,7 @@ int main() {
     failures += test_tool_history();
     failures += test_tools();
     failures += test_deferred_tools();
+    failures += test_deferred_tools_in_prompt();
     failures += test_prompt_object_order();
     failures += test_thinking_and_count_tokens();
     failures += test_thinking_history_transport_metadata();

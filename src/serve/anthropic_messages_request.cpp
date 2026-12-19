@@ -800,9 +800,21 @@ std::vector<ParsedTool> parse_tool_definitions(const Json& body) {
     return result;
 }
 
+// NINFER_DEFERRED_TOOLS_IN_PROMPT=1 declares deferred tools in the system prompt's tool block like
+// the others, and a tool_reference then only names its tool ("Already available"). A model trained
+// on tools in the system prompt calls a tool it found far more reliably there than from a
+// definition rendered deep in the history: Swift-Qwen4 on the same request called the tool it had
+// loaded 6 times out of 6 this way, 2 out of 6 with the definition inline (19/12). The block is
+// fixed for the whole conversation, so the cached prefix holds as well. Read per request.
+bool deferred_tools_in_prompt() {
+    const char* value = std::getenv("NINFER_DEFERRED_TOOLS_IN_PROMPT");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
 // Parses the request's tools into request.tools (the tools the model sees in its system prompt).
 // Tools declared with defer_loading stay out of the prompt and are returned instead: a later
-// tool_reference in the history loads one (see expand_tool_references).
+// tool_reference in the history loads one (see expand_tool_references), unless
+// deferred_tools_in_prompt().
 std::vector<ToolDefinition> lower_tools(const Json& body, GenerationRequest& request) {
     const ToolSelection selection       = parse_tool_choice(body);
     std::vector<ParsedTool> definitions = parse_tool_definitions(body);
@@ -827,7 +839,9 @@ std::vector<ToolDefinition> lower_tools(const Json& body, GenerationRequest& req
     request.tool_choice.parallel = !selection.disable_parallel;
     const bool tools_disabled    = selection.kind == ToolSelectionKind::None;
 
+    const bool in_prompt = deferred_tools_in_prompt();
     std::vector<ToolDefinition> deferred;
+    std::size_t declared_deferred = 0;
     for (ParsedTool& tool : definitions) {
         if (tools_disabled) {
             // The tools stay declared in the prompt but are never called, so only the ones the
@@ -860,12 +874,16 @@ std::vector<ToolDefinition> lower_tools(const Json& body, GenerationRequest& req
                             "the breakpoint on a tool that is not deferred",
                             "tools", "deferred_tool_cache_control");
             }
-            deferred.push_back(std::move(tool.definition));
-        } else {
-            request.tools.push_back(std::move(tool.definition));
+            ++declared_deferred;
+            if (!in_prompt) {
+                deferred.push_back(std::move(tool.definition));
+                continue;
+            }
         }
+        request.tools.push_back(std::move(tool.definition));
     }
-    if (!deferred.empty() && request.tools.empty()) {
+    // Every kept tool deferred: wherever they are rendered, the Anthropic API refuses it.
+    if (declared_deferred != 0 && request.tools.size() + deferred.size() == declared_deferred) {
         // Without a tool in the prompt the model has no tool-call syntax to follow, and nothing
         // could ever discover the deferred ones.
         bad_request("At least one tool must have defer_loading=false. All tools cannot be "

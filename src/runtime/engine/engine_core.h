@@ -3599,14 +3599,16 @@ private:
                 request->model_state = EngineRequestState::Materializing;
                 materializing_.emplace(
                     MaterializingRequest{request, LaneId{*lane}, begin, restoring, choice});
+                // `choice` and `source` live in the decision's sources: read before the reset frees them.
+                const std::uint32_t reused_tokens = source.reused_tokens;
                 admission_decision_.reset();
                 if (!restoring) {
-                    settle_hydration(request, source.reused_tokens);
+                    settle_hydration(request, reused_tokens);
                     finish_source_wait(request, binding_started);
                     request->admission.revoked_checkpoints =
                         resources_.source_revocations(request->id);
                     request->admitted_at = binding_started;
-                    request->prefill_deadline = prefill_deadline_for(*request, source.reused_tokens);
+                    request->prefill_deadline = prefill_deadline_for(*request, reused_tokens);
                     request->host_timing.queue_wait_ns =
                         elapsed_ns(request->submitted, *request->admitted_at);
                     request->queue_wait_recorded = true;
