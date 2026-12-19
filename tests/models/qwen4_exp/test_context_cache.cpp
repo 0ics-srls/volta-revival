@@ -712,10 +712,106 @@ void test_steered_images() {
     std::printf("ok: steered checkpoint images\n");
 }
 
+// ParkedLanes: the finished conversations kept in VRAM (pages[i] mirrored by slabs[i]).
+void test_parked_resident_prefix_is_the_common_prefix() {
+    ParkedLanes parked;
+    parked.park({0, 1, 2}, {7, 8, 9});
+    const std::vector<std::uint32_t> source{7, 8, 5};
+    require(parked.resident_prefix(source) == 2, "the resident prefix is the common prefix with a parked conversation");
+    std::printf("ok: parked resident prefix\n");
+}
+
+void test_parked_resident_prefix_is_zero_without_a_match() {
+    ParkedLanes empty;
+    const std::vector<std::uint32_t> source{7, 8, 9};
+    require(empty.resident_prefix(source) == 0, "an empty registry has no resident prefix");
+    ParkedLanes parked;
+    parked.park({0, 1, 2}, {7, 8, 9});
+    const std::vector<std::uint32_t> other{3, 8, 9};
+    require(parked.resident_prefix(other) == 0, "a source whose first slab no parked conversation starts with has none");
+    std::printf("ok: parked resident prefix without a match\n");
+}
+
+void test_parked_resident_prefix_takes_the_longer_of_two() {
+    ParkedLanes parked;
+    parked.park({0, 1}, {7, 8});
+    parked.park({4, 5, 6, 10}, {7, 8, 9, 11});
+    const std::vector<std::uint32_t> source{7, 8, 9, 11, 12};
+    require(parked.resident_prefix(source) == 4, "the resident prefix is the longer common prefix of two conversations");
+    std::printf("ok: parked resident prefix of two conversations\n");
+}
+
+void test_parked_claim_takes_the_best_match_out() {
+    ParkedLanes parked;
+    parked.park({0, 1}, {7, 8});
+    parked.park({4, 5, 6}, {7, 8, 9});
+    const std::vector<std::uint32_t> source{7, 8, 9, 12};
+    const auto claimed = parked.claim(source);
+    require(claimed.has_value() && claimed->pages == std::vector<std::uint32_t>{4, 5, 6} &&
+                claimed->slabs == std::vector<std::uint32_t>{7, 8, 9},
+            "claim returns the conversation with the longest common prefix, as it was parked");
+    require(parked.resident_prefix(source) == 2 && parked.page_count() == 2, "the claimed conversation leaves the registry");
+    std::printf("ok: parked claim\n");
+}
+
+void test_parked_claim_without_a_match_changes_nothing() {
+    ParkedLanes parked;
+    parked.park({0, 1}, {7, 8});
+    const std::vector<std::uint32_t> source{3, 4};
+    require(!parked.claim(source).has_value(), "a claim matching nothing returns no conversation");
+    require(parked.page_count() == 2 && !parked.empty(), "a claim matching nothing leaves the registry unchanged");
+    std::printf("ok: parked claim without a match\n");
+}
+
+void test_parked_evict_oldest_takes_the_first_parked() {
+    ParkedLanes empty;
+    require(!empty.evict_oldest().has_value(), "an empty registry evicts nothing");
+    ParkedLanes parked;
+    parked.park({0, 1}, {7, 8});
+    parked.park({4, 5, 6}, {10, 11, 12});
+    const auto oldest = parked.evict_oldest();
+    require(oldest.has_value() && oldest->pages == std::vector<std::uint32_t>{0, 1}, "evict_oldest returns the conversation parked first");
+    require(parked.page_count() == 3, "the evicted conversation leaves the registry");
+    std::printf("ok: parked evict oldest\n");
+}
+
+void test_parked_park_refuses_mismatched_or_empty() {
+    struct Case {
+        std::vector<std::uint32_t> pages, slabs;
+    };
+    for (const auto& c : {Case{{0, 1}, {7}}, Case{{}, {}}, Case{{0}, {}}}) {
+        ParkedLanes parked;
+        bool refused = false;
+        try {
+            parked.park(c.pages, c.slabs);
+        } catch (const std::invalid_argument&) { refused = true; }
+        require(refused && parked.empty(), "park refuses pages and slabs of different or zero length");
+    }
+    std::printf("ok: parked park refusals\n");
+}
+
+void test_parked_release_all_empties_the_registry() {
+    ParkedLanes parked;
+    parked.park({0, 1}, {7, 8});
+    parked.park({4, 5, 6}, {10, 11, 12});
+    require(parked.page_count() == 5, "page_count counts every parked page");
+    const auto released = parked.release_all();
+    require(released.size() == 2 && parked.empty() && parked.page_count() == 0, "release_all returns every conversation and empties the registry");
+    std::printf("ok: parked release all\n");
+}
+
 } // namespace
 
 int main() {
     try {
+        test_parked_resident_prefix_is_the_common_prefix();
+        test_parked_resident_prefix_is_zero_without_a_match();
+        test_parked_resident_prefix_takes_the_longer_of_two();
+        test_parked_claim_takes_the_best_match_out();
+        test_parked_claim_without_a_match_changes_nothing();
+        test_parked_evict_oldest_takes_the_first_parked();
+        test_parked_park_refuses_mismatched_or_empty();
+        test_parked_release_all_empties_the_registry();
         test_slab_pool();
         test_ngram_ram_fit();
         test_shared_pages_and_release_quotes();

@@ -192,6 +192,37 @@ struct MediaCost {
 [[nodiscard]] runtime::PrefillWork prefill_work_between(std::uint32_t begin, std::uint32_t end, std::uint32_t chunk,
                                                         std::span<const MediaCost> media);
 
+// A finished conversation kept in VRAM for its next turn: its KV pool pages and the Host slabs that mirror
+// them (pages[i] <-> slabs[i], the lane's mirror), and when it was parked.
+struct ParkedLane {
+    std::vector<std::uint32_t> pages;
+    std::vector<std::uint32_t> slabs;
+    std::uint64_t order = 0; // lower is older
+};
+
+// The finished conversations whose KV pages stay in VRAM until a binding needs the room (the other engines'
+// criterion: the live conversation stays where it resumes without copies; its copy is already in RAM). Bookkeeping
+// only: the Program moves its pages' states and the slabs' references.
+class ParkedLanes {
+public:
+    // Throws std::invalid_argument when pages and slabs differ in length or are empty.
+    void park(std::vector<std::uint32_t> pages, std::vector<std::uint32_t> slabs);
+    // The longest count of leading positions where a parked conversation's slabs equal `source_slabs`.
+    [[nodiscard]] std::uint32_t resident_prefix(std::span<const std::uint32_t> source_slabs) const noexcept;
+    // Removes and returns the conversation with that longest common prefix (ties: the newest); none when it is 0.
+    [[nodiscard]] std::optional<ParkedLane> claim(std::span<const std::uint32_t> source_slabs);
+    // Removes and returns the conversation parked first; none when the registry is empty.
+    [[nodiscard]] std::optional<ParkedLane> evict_oldest();
+    // Removes and returns every conversation.
+    [[nodiscard]] std::vector<ParkedLane> release_all();
+    [[nodiscard]] std::size_t page_count() const noexcept;
+    [[nodiscard]] bool empty() const noexcept { return lanes_.empty(); }
+
+private:
+    std::vector<ParkedLane> lanes_;
+    std::uint64_t next_order_ = 0;
+};
+
 class HostCheckpointStore;
 
 // Owns one reference to each of its slabs and releases them when destroyed, unless taken: the

@@ -276,6 +276,67 @@ void HostTier::copy_async(std::span<const SlabCopy> copies, std::size_t buffer, 
     any_async_ = true;
 }
 
+namespace {
+
+std::uint32_t common_prefix(std::span<const std::uint32_t> parked, std::span<const std::uint32_t> source) noexcept {
+    const std::size_t n = std::min(parked.size(), source.size());
+    std::size_t i       = 0;
+    while (i < n && parked[i] == source[i]) { ++i; }
+    return static_cast<std::uint32_t>(i);
+}
+
+} // namespace
+
+void ParkedLanes::park(std::vector<std::uint32_t> pages, std::vector<std::uint32_t> slabs) {
+    if (pages.empty() || pages.size() != slabs.size()) {
+        throw std::invalid_argument("a parked conversation needs as many slabs as pages, and at least one");
+    }
+    lanes_.push_back(ParkedLane{.pages = std::move(pages), .slabs = std::move(slabs), .order = next_order_++});
+}
+
+std::uint32_t ParkedLanes::resident_prefix(std::span<const std::uint32_t> source_slabs) const noexcept {
+    std::uint32_t best = 0;
+    for (const auto& lane : lanes_) { best = std::max(best, common_prefix(lane.slabs, source_slabs)); }
+    return best;
+}
+
+std::optional<ParkedLane> ParkedLanes::claim(std::span<const std::uint32_t> source_slabs) {
+    auto best           = lanes_.end();
+    std::uint32_t found = 0;
+    for (auto it = lanes_.begin(); it != lanes_.end(); ++it) {
+        const std::uint32_t prefix = common_prefix(it->slabs, source_slabs);
+        if (prefix > found || (prefix == found && prefix > 0 && best != lanes_.end() && it->order > best->order)) {
+            found = prefix;
+            best  = it;
+        }
+    }
+    if (best == lanes_.end()) { return std::nullopt; }
+    ParkedLane out = std::move(*best);
+    lanes_.erase(best);
+    return out;
+}
+
+std::optional<ParkedLane> ParkedLanes::evict_oldest() {
+    if (lanes_.empty()) { return std::nullopt; }
+    const auto oldest = std::min_element(lanes_.begin(), lanes_.end(),
+                                         [](const ParkedLane& a, const ParkedLane& b) { return a.order < b.order; });
+    ParkedLane out = std::move(*oldest);
+    lanes_.erase(oldest);
+    return out;
+}
+
+std::vector<ParkedLane> ParkedLanes::release_all() {
+    std::vector<ParkedLane> out = std::move(lanes_);
+    lanes_.clear();
+    return out;
+}
+
+std::size_t ParkedLanes::page_count() const noexcept {
+    std::size_t count = 0;
+    for (const auto& lane : lanes_) { count += lane.pages.size(); }
+    return count;
+}
+
 std::vector<std::uint32_t> prefill_splits(std::span<const std::uint32_t> capture_frontiers,
                                           std::span<const std::uint32_t> execution_frontiers,
                                           std::uint32_t prompt_tokens, std::uint32_t min_execution_gap) {
