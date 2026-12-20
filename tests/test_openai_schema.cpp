@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -1050,6 +1051,16 @@ int test_reasoning_and_extensions() {
     failures += check(semantics(parse(body).generation).reasoning_effort ==
                           ninfer::ReasoningEffort::Low,
                       "request effort minimal did not select the low rung");
+    // NINFER_EFFORT_HIGH_IS_HIGH=1 (Qwen4's template has a high rung of its own): high stays high, the efforts above
+    // it still select xhigh.
+    setenv("NINFER_EFFORT_HIGH_IS_HIGH", "1", 1);
+    body["reasoning_effort"] = "high";
+    failures += check(semantics(parse(body).generation).reasoning_effort == ninfer::ReasoningEffort::High,
+                      "with NINFER_EFFORT_HIGH_IS_HIGH request effort high did not stay high");
+    body["reasoning_effort"] = "max";
+    failures += check(semantics(parse(body).generation).reasoning_effort == ninfer::ReasoningEffort::XHigh,
+                      "with NINFER_EFFORT_HIGH_IS_HIGH request effort max did not select xhigh");
+    unsetenv("NINFER_EFFORT_HIGH_IS_HIGH");
 
     // --reasoning-effort fills in for thinking requests that state no effort, collapsed alike.
     ServeOptions server;

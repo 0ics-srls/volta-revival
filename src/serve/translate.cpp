@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -111,7 +113,14 @@ ninfer::ReasoningEffort template_reasoning_effort(RequestedReasoningEffort effor
         return ninfer::ReasoningEffort::Low;
     case RequestedReasoningEffort::Medium:
         return ninfer::ReasoningEffort::Medium;
-    case RequestedReasoningEffort::High:
+    case RequestedReasoningEffort::High: {
+        // NINFER_EFFORT_HIGH_IS_HIGH=1: the template has a high rung of its own (Qwen4: xhigh, high, low, off), and
+        // collapsing Claude Code's 'high' onto xhigh made it think as at max (Swift: ~25k characters of reasoning
+        // for a test file where high writes ~2k).
+        const char* v = std::getenv("NINFER_EFFORT_HIGH_IS_HIGH");
+        if (v != nullptr && std::strcmp(v, "1") == 0) { return ninfer::ReasoningEffort::High; }
+        return ninfer::ReasoningEffort::XHigh;
+    }
     case RequestedReasoningEffort::XHigh:
     case RequestedReasoningEffort::Max:
         return ninfer::ReasoningEffort::XHigh;

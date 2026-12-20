@@ -185,19 +185,23 @@ args=(
   --config "$repo/scripts/profiles/qwen4-35b-a3b-tuned.json"
   --max-concurrency "$lanes"
   --max-context "$context" --kv-capacity "$context"
-  --spec mtp --draft-tokens 7
-  --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts
-  --cpu-verify-misses
   --ngram-ram-mib "${NINFER_NGRAM_RAM_MIB:-auto}" --ngram-volume "$ngram"
   --partial-ram-residency --no-expert-state
   --host-context-mib "${NINFER_HOST_CONTEXT_MIB:-4096}"
   --allow-unlocked-host-memory
   --ram-headroom-mib 1024
   --hot-embedding-rows 8192
-  --cpu-verify-workers "${NINFER_CPU_WORKERS:-16}"
-  --hc-int8 --moe-fused-route
+  --moe-fused-route
   --prefill-chunk 1024
 )
+# For measuring what the speed paths change in the output (the model's own distribution is the run without them):
+# NINFER_SPEC=none decodes without MTP drafts, NINFER_NGRAM_COPIES=0 without the n-gram copy drafts, NINFER_HC_INT8=0
+# reads the hyper-connection mixers in their own precision. Unset, the served arrangement.
+[ "${NINFER_SPEC:-mtp}" = none ] \
+  || args+=(--spec mtp --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts
+            --cpu-verify-misses --cpu-verify-workers "${NINFER_CPU_WORKERS:-16}")
+[ "${NINFER_HC_INT8:-1}" = 0 ] || args+=(--hc-int8)
+[ "${NINFER_NGRAM_COPIES:-1}" = 0 ] && copies=0
 # NINFER_EXPERT_CACHE_MIB caps the primary's expert cache: the experts it does not hold are computed by the peer at the
 # same time as its own, so a smaller cache moves expert reads from the primary's memory bus to the peer's.
 [ -n "${NINFER_EXPERT_CACHE_MIB:-}" ] && args+=(--expert-cache-mib "$NINFER_EXPERT_CACHE_MIB")
